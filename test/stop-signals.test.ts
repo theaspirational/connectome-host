@@ -43,6 +43,8 @@ export function register(api, config) {
 `;
 
 interface Options {
+  /** `fastReply` streams without a pause, which keeps the host writing while a signal waits to be heard. */
+  fastReply?: boolean;
   hold?: boolean; timer?: boolean; webui?: boolean; fleet?: boolean; slowReply?: boolean; nohup?: boolean;
   /** The generation of the module whose stop throws, and the one whose start waits. */
   failStop?: number; holdStart?: number;
@@ -67,7 +69,7 @@ function startHost(mode: 'readline' | 'batch' | 'headless', options: Options = {
   writeFileSync(join(dir, 'probe.ts'), PROBE);
   const agent = {
     name: 'agent', provider: 'mock', systemPrompt: 'You are a mock agent for offline host testing.',
-    mock: { echoMode: false, defaultResponse: 'word '.repeat(2_000), streamChunkSize: 5, streamChunkDelayMs: options.slowReply ? 50 : 0 },
+    mock: { echoMode: false, defaultResponse: 'word '.repeat(options.fastReply ? 200_000 : 2_000), streamChunkSize: 5, streamChunkDelayMs: options.slowReply ? 50 : 0 },
   };
   const childRecipe = join(dir, 'child.json');
   writeFileSync(childRecipe, JSON.stringify({ name: 'Child', agent, modules: MODULES_OFF }));
@@ -298,6 +300,17 @@ test('a batch whose output is closed during its stop still stops cleanly', async
   host.closeOutput();
   await Bun.sleep(100);
   host.release();
+  expect(await host.end()).toEqual(cleanBy('SIGINT'));
+}, 90_000);
+
+test('a batch whose output closes just before the signal is heard stops cleanly, as at Ctrl+C with `| tee`', async () => {
+  const host = startHost('batch', { fastReply: true });
+  await host.ready();
+  host.type('hello\n');
+  host.endInput();
+  await host.until(() => host.shown().includes('word word'), 'reply');
+  host.closeOutput();
+  host.signal('SIGINT');
   expect(await host.end()).toEqual(cleanBy('SIGINT'));
 }, 90_000);
 

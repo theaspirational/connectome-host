@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs';
 
 const NUMBERS = { SIGTERM: 15, SIGINT: 2, SIGHUP: 1 } as const;
 
+/** How long a failed write to a pipe waits for the signal that may have ended the pipe's reader too. */
+const SIGNAL_GRACE_MS = 250;
+
 export type StopSignal = keyof typeof NUMBERS;
 
 /** Runs the process's exit handlers and ends it by `signal`, given back its default action, as though it had never been
@@ -44,13 +47,7 @@ export function hearStopSignals(batch: boolean): StopSignals {
   let heard: StopSignal | null = null;
   let resolve!: () => void;
   const first = new Promise<void>((done) => { resolve = done; });
-  const hear = (signal: StopSignal): void => {
-    if (heard !== null) return;
-    heard = signal;
-    // Ctrl+C also ends what the host's output is piped to. Unheard, the failed write would end the process mid-stop.
-    for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
-    resolve();
-  };
+  const hear = (signal: StopSignal): void => { heard ??= signal; resolve(); };
   const signals = (Object.keys(NUMBERS) as StopSignal[])
     .filter((signal) => batch && signal === 'SIGHUP' ? hearsHangup() : startedIgnoring(signal) !== true);
   for (const signal of signals) process.on(signal, hear);
@@ -58,6 +55,11 @@ export function hearStopSignals(batch: boolean): StopSignals {
   // would end the process, so this one is heard for good.
   for (const stream of [process.stdin, process.stdout, process.stderr]) {
     if (stream.isTTY) stream.on('error', () => { hear('SIGHUP'); });
+  }
+  // Ctrl+C also ends what the output is piped to, and the failed write can come before the signal is heard. It mustn't
+  // cut the stop short. With no signal, it ends the process as an unheard error does.
+  for (const stream of [process.stdout, process.stderr]) {
+    if (!stream.isTTY) stream.on('error', (error) => { setTimeout(() => { if (heard === null) throw error; }, SIGNAL_GRACE_MS); });
   }
   return { heard: () => heard, first, end: () => { for (const signal of signals) process.off(signal, hear); } };
 }
