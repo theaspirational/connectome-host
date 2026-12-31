@@ -429,8 +429,8 @@ Under `$DATA_DIR` (default `./data`):
 | `observers.json`, `identity-key.pem` | WebUI observer grants; identity keypair, with its registration's record `identity-key.json`, which names the home the pair belongs to. Every other home's pair (`modules.identity.home` and `homes`) is `identity-key.<home>.pem` and `.json`. |
 | `ipc.sock`, `headless.log`, `headless.log.1`, `headless.pid` | Headless mode; `headless.log.1` is the log rolled over past 64 MiB. |
 | `mcpl-servers.agent.child.json` | A fleet child's own agent overlay, named to it by `MCPL_AGENT_OVERLAY_FILE`. |
-| `tui-error.log` | TUI-mode stderr. |
-| `readline-error.log` | Readline-mode stderr, on a terminal. |
+| `tui-error.log`, `tui-error.log.1` | TUI-mode stderr; `.1` is the log rolled over past 64 MiB. |
+| `readline-error.log`, `readline-error.log.1` | Readline-mode stderr, on a terminal; `.1` is the log rolled over past 64 MiB. |
 
 Relative to the CWD: `mcpl-servers.json`, `mcpl-servers.agent.json`,
 `sleep-privileged.json`, `logs/failures.log`, the default workspace mounts

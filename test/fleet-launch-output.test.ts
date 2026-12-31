@@ -2,12 +2,13 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
 import {
   appendFileSync, chmodSync, closeSync, constants, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync,
-  realpathSync, rmSync, symlinkSync, writeFileSync,
+  realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync,
 } from 'node:fs';
 const realOpenSync = fs.openSync;
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LOG_MAX_BYTES } from '../src/log-rollover.js';
 import { FleetModule, type FleetModuleConfig } from '../src/modules/fleet-module.js';
 
 type Child = ReturnType<FleetModule['getChildren']> extends ReadonlyMap<string, infer C> ? C : never;
@@ -301,6 +302,19 @@ describe('a failed launch quotes the child\'s own output', () => {
     expect(result.error).not.toContain('a line the child never wrote');
   });
 
+  test('a startup.log past the cap is moved to startup.log.1 at the next launch, whose output is quoted from the new file', async () => {
+    const { launch, log } = setup();
+    await launch({ stderr: 'FIRST_LAUNCH\n', crashBeforeSocket: true });
+    truncateSync(log, LOG_MAX_BYTES);
+    const result = await launch({ stderr: 'SECOND_LAUNCH\n', crashBeforeSocket: true });
+    expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['SECOND_LAUNCH'])}`);
+    expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES);
+    expect(readFileSync(log, 'utf8')).toMatch(new RegExp(
+      `^\\n--- launch .* ---\\nstartup\\.log was over ${LOG_MAX_BYTES} bytes and was moved to startup\\.log\\.1\\nSECOND_LAUNCH\\n$`));
+    await launch({ stderr: 'THIRD_LAUNCH\n', crashBeforeSocket: true });
+    expect(readFileSync(log, 'utf8')).toMatch(/SECOND_LAUNCH\n\n--- launch .* ---\nTHIRD_LAUNCH\n$/);
+  });
+
   test('a link at startup.log when the launch starts is followed, and its target quoted', async () => {
     const { dataDir, launch, log } = setup();
     mkdirSync(dataDir, { recursive: true });
@@ -311,6 +325,20 @@ describe('a failed launch quotes the child\'s own output', () => {
     expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['LINKED_MARKER'])}`);
     expect(readFileSync(target, 'utf8')).toContain('--- launch ');
     expect(lstatSync(log).isSymbolicLink()).toBe(true);
+  });
+
+  test('a link at startup.log stays when its target is past the cap, and the target is moved beside itself', async () => {
+    const { dataDir, launch, log } = setup();
+    mkdirSync(dataDir, { recursive: true });
+    const target = join(realpathSync(join(dataDir, '..')), 'linked.log');
+    writeFileSync(target, '');
+    truncateSync(target, LOG_MAX_BYTES);
+    symlinkSync(target, log);
+    const result = await launch({ stderr: 'LINKED_MARKER\n', crashBeforeSocket: true });
+    expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['LINKED_MARKER'])}`);
+    expect(lstatSync(log).isSymbolicLink()).toBe(true);
+    expect(statSync(`${target}.1`).size).toBe(LOG_MAX_BYTES);
+    expect(readFileSync(target, 'utf8')).toContain(`linked.log was over ${LOG_MAX_BYTES} bytes and was moved to linked.log.1\n`);
   });
 
   test('a child stopped for a ready timeout has what it wrote quoted', async () => {

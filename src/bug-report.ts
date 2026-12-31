@@ -216,8 +216,10 @@ export interface HostErrorShape {
   signature: string;
 }
 
+type ErrorLogName = 'tui-error.log' | 'headless.log' | 'readline-error.log';
+
 export interface HostErrorSummary {
-  log: 'tui-error.log' | 'headless.log' | 'headless.log.1 + headless.log' | 'readline-error.log';
+  log: ErrorLogName | `${ErrorLogName}.1 + ${ErrorLogName}`;
   readable: boolean;
   truncated: boolean;
   tags: Array<[string, number]>;
@@ -541,8 +543,8 @@ export function ourFrame(path: string, line: string, scope: FrameScope): string 
   return `${located}:${line}`;
 }
 
-/** A headless.log session that opened at a live rollover: its first lines
- *  after the marker carry the notice headless.ts writes there. */
+/** A log's session that opened at a live rollover: its first lines after the
+ *  marker carry the notice the host writes there. */
 export function rolledOverLive(session: string): boolean {
   return session.split('\n', 3).some((line) => ROLLOVER_NOTICE.test(line.trim()));
 }
@@ -888,26 +890,26 @@ export function gatherBugReportFacts(opts: GatherOptions): BugReportFacts {
     let session = currentSession((read?.lines ?? []).join('\n'));
     let log: HostErrorSummary['log'] = errorLogName;
     let truncated = read ? read.truncated : false;
-    // A headless.log rolled over live opens its session with a notice: the
-    // run's earlier lines (its boot lines among them) are in headless.log.1,
+    // A log rolled over live opens its session with a notice: the run's
+    // earlier lines (its boot lines among them) are in the log's `.1`,
     // back to that file's own marker, so they are read too, within the same
     // window, or the report would say little of a run that just rolled over.
-    if (errorLogName === 'headless.log' && read && rolledOverLive(session)) {
-      const earlier = tailLines(join(opts.dataDir, 'headless.log.1'), Math.max(0, LOG_WINDOW - Buffer.byteLength(session)));
+    if (read && rolledOverLive(session)) {
+      const earlier = tailLines(join(opts.dataDir, `${errorLogName}.1`), Math.max(0, LOG_WINDOW - Buffer.byteLength(session)));
       if (earlier?.readable) {
         session = `${currentSession(earlier.lines.join('\n'))}\n${session}`;
-        log = 'headless.log.1 + headless.log';
-        // Cut short where the run's part of headless.log.1 outran the window:
+        log = `${errorLogName}.1 + ${errorLogName}`;
+        // Cut short where the run's part of the `.1` outran the window:
         // its tail then holds no marker, and the report says so, as it does
-        // for headless.log alone.
+        // for the log alone.
         if (earlier.truncated && !earlier.lines.some((line) => SESSION_MARKER.test(line))) truncated = true;
       } else {
-        // The notice says the run's earlier lines are in headless.log.1, and
+        // The notice says the run's earlier lines are in the `.1`, and
         // that file can't be read (gone, or unreadable): the report holds the
         // part after the rollover alone, and says it is cut (R4-5).
         truncated = true;
       }
-    } else if (errorLogName === 'headless.log' && read && reopenedLive(session)) {
+    } else if (read && reopenedLive(session)) {
       // The session opened after a reopen with no rollover: the run's earlier
       // lines were in a file something else moved, or went to stderr. This
       // file holds the part after the reopen alone, and the report says so (R5-4).

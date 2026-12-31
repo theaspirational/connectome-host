@@ -2,6 +2,7 @@ import { closeSync, openSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { format } from 'node:util';
 import { sessionMarker } from './session-marker.js';
+import { rollOverAtOpen } from './log-rollover.js';
 
 export const READLINE_LOG = 'readline-error.log';
 
@@ -24,6 +25,7 @@ const describe = (error: unknown): string => error instanceof Error ? error.mess
 
 export function openReadlineTerminal(dataDir: string, prompt: ShownPrompt): ReadlineTerminal {
   const logPath = join(dataDir, READLINE_LOG);
+  const rollover = rollOverAtOpen(logPath, 0o600);
   const stdoutWrite = process.stdout.write;
   const stderrWrite = process.stderr.write;
   const saved = { error: console.error, warn: console.warn, log: console.log, info: console.info, debug: console.debug };
@@ -48,6 +50,7 @@ export function openReadlineTerminal(dataDir: string, prompt: ShownPrompt): Read
     if (fd === null) return false;
     const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     try {
+      fd = rollover.live(fd);
       for (let at = 0; at < bytes.length;) {
         const wrote = writeSync(fd, bytes, at);
         if (wrote <= 0) throw new Error('the log took none of a write');
@@ -71,7 +74,7 @@ export function openReadlineTerminal(dataDir: string, prompt: ShownPrompt): Read
   } catch (error) {
     logFailed(error);
   }
-  append(`\n${sessionMarker(new Date())}\n`);
+  append(`\n${sessionMarker(new Date())}\n${rollover.said}`);
 
   process.stdout.write = function (this: unknown, chunk: string | Uint8Array, ...rest: unknown[]): boolean {
     if (chunk.length > 0) {

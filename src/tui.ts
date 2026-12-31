@@ -12,8 +12,9 @@ import {
   decodePasteBytes,
   stripAnsiSequences,
 } from '@opentui/core';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { sessionMarker } from './session-marker.js';
+import { createLogStream, rollOverAtOpen } from './log-rollover.js';
 import type { AgentFramework, SessionUsage } from '@animalabs/agent-framework';
 import { continuesBody, type AutobiographicalStrategy, type StoredMessage } from '@animalabs/context-manager';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
@@ -353,8 +354,9 @@ export async function runTui(app: AppContext): Promise<void> {
   const logDir = process.env.DATA_DIR || './data';
   mkdirSync(logDir, { recursive: true });
   const logPath = `${logDir}/tui-error.log`;
-  const logStream = createWriteStream(logPath, { flags: 'a' });
-  logStream.write(`\n${sessionMarker(new Date())}\n`);
+  const rollover = rollOverAtOpen(logPath);
+  const logStream = createLogStream(logPath, rollover.live);
+  logStream.write(`\n${sessionMarker(new Date())}\n${rollover.said}`);
   for (const warning of takeRecipeWarnings()) logStream.write(`warning: ${warning}\n`);
   const origStderrWrite = process.stderr.write.bind(process.stderr);
   process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {

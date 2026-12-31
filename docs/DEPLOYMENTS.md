@@ -259,6 +259,13 @@ under the working directory):
   `startup.log` in the child's data directory (by default `./data/<child>/`
   under the parent's working directory). The parent opens that file when it
   spawns the child.
+- `readline-error.log`, `tui-error.log` and `startup.log` roll over to
+  `<name>.1` past 64 MiB, as `headless.log` does, with one generation kept. The
+  first two do so at a start and while the host runs. `startup.log` does so only
+  when the parent launches the child, since a running child keeps the file it
+  was given: until its next launch, a child's `startup.log` can pass 64 MiB.
+  Leave these out of `logrotate` too: the host notices a file moved from under it
+  only once that file reaches 64 MiB.
 - **Inference failures** (agent-framework). When a turn's inference fails after
   its retries, the framework does three things. It prints
   `[inference-failed] agent=… consecutive=N type=… status=… code=…: <reason>`
