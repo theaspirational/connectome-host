@@ -1144,7 +1144,7 @@ describe('the store audit', () => {
     const held = new Promise<string>((done) => holder.stdout.once('data', (chunk) => done(String(chunk).trim())));
     expect(await Promise.race([held, ended])).toBe('held');
     const during = await audit([dir]);
-    const line = `Couldn't audit ${stores[0]}: another process, such as a running host, holds it open, so it wasn't opened. Stop that process, then audit again.`;
+    const line = `Couldn't audit ${stores[0]}: another process holds it open. Stop a running host cleanly or let the other job finish, then retry the audit.`;
     expect(during.lines).toEqual([line, ...opens(stores[1]!)]);
     expect(during.failed).toEqual([line]);
     expect(during.status).toBe(1);

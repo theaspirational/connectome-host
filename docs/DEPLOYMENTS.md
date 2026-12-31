@@ -678,10 +678,9 @@ it, and what has to happen first. A pull doesn't stop for it. So:
   an install" says
   what else the audit covers and what each line it prints asks of you; for
   a store it refused or couldn't audit, that's going back, below, or a
-  repair or correction and the audit again. A store another process holds,
-  or a busy data directory, asks for neither going back nor a repair, but
-  for what that section says of it. Then start the servers you stopped, and
-  the agents.
+  repair or correction and the audit again. For a store another process
+  holds, a busy data directory or a pending restore, do what that section
+  says of it instead. Then start the servers you stopped, and the agents.
 - **To go back,** stop the agents again, with any fleet children still
   running, the daemon if its checkout moved, and the MCPL servers reached
   by `url` that you stopped before the copy. Check the noted commits out
@@ -944,8 +943,10 @@ while a clone installs from its tag's `bun.lock`. So:
     fleet child that the recipe's `modules.fleet.children` names and whose data
     directory exists. It audits each such child in a process of its own, as the
     fleet launches it: under the recipe that the child's entry names, and in the
-    environment that the fleet starts it with. The child's audit has 5 minutes
-    to end, or the minutes that `CONNECTOME_FLEET_CHILD_AUDIT_MINUTES` gives in
+    environment that the fleet starts it with. So pass the parent's directory
+    alone, not its configured children's in the same command. The child's audit
+    has 5 minutes to end, or the minutes that
+    `CONNECTOME_FLEET_CHILD_AUDIT_MINUTES` gives in
     the audit's environment. A number above 0 gives that many minutes, and a
     number larger than a timer holds (about 35,791 minutes, Infinity included)
     gives the longest that a timer holds. A value of 0 or below, or one that
@@ -965,15 +966,18 @@ while a clone installs from its tag's `bun.lock`. So:
     that volume. So copy what each agent keeps again, beside the first copy, and
     then run the audit again. If the session is to begin empty instead, remove
     the directory.
-    A line that says that another process holds a store, or that the data
-    directory is busy, says nothing against a store. Something still uses it,
-    most often a running host. Don't go back or repair a store for such a line.
-    Stop the host if it runs. Let anything else, such as another audit, a backup
-    or a restore, finish. If the host ran while you copied, or since, make a
-    second copy now that it's stopped, beside the first, and keep both. The first
-    can lack what the host wrote, or hold only a part of it. The second has all
-    of it, but can also hold stores that an audit has already changed. Then run
-    the audit again.
+    A line can say that another process holds a store, or that the data
+    directory is busy. Don't go back or repair a store because of that line
+    alone. Stop a running host cleanly, or let the other job finish. If anything
+    but this audit wrote to the agent's files during or after the copy, keep that
+    copy, and save a second one beside it with every writer stopped. Before you
+    go on, check that you have a consistent copy from before the new version
+    opened the stores, since that is the one to go back to. If you have none,
+    pause the update. Otherwise, act on the audit's other lines, and then run it
+    again.
+    If a restore is pending, keep the host stopped and follow [Apply or
+    recover](./OFFLINE.md#apply-or-recover) instead of going back or replacing
+    the data directory.
     Each other line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data
@@ -1142,9 +1146,9 @@ first: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`.
 6. **Run the store audit from the install.** See "By hand" for the whole audit.
    First export each variable that the old service sets. Then run
    `bun node_modules/@animalabs/connectome-host/src/index.ts --audit-stores --recipe <recipe> <data directory>`.
-   - If a line says that another process holds a store, or that the data
-     directory is busy, do what "By hand" says for such a line, and run this
-     step again.
+   - If a line says that another process holds a store, that the data directory
+     is busy or that a restore is pending, do what "By hand" says for it. Act on
+     this run's other lines, as below, before you run this step again.
    - If the command exits with a status other than 0 for anything else, go back
      by step 12. Look for lines that say `refused` or start with
      `Couldn't audit`. Each such line names a cause.

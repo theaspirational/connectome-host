@@ -544,8 +544,8 @@ async function auditStore(path: string, resident: Resident): Promise<Outcome> {
   return repairs.length > 0 ? { ...outcome, repairs } : outcome;
 }
 
-const HELD_OPEN = "another process, such as a running host, holds it open, so it wasn't opened. Stop that process, " +
-  'then audit again.';
+const HELD_OPEN = 'another process holds it open. Stop a running host cleanly or let the other job finish, ' +
+  'then retry the audit.';
 
 function withClosing(line: string, closing: string): string {
   return `${line.replace(/\.$/, '')}; ${closing}`;
