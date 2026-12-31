@@ -1180,6 +1180,7 @@ async function main() {
     ? new LoggingBedrockAdapter(
         { baseURL: process.env.BEDROCK_BASE_URL || undefined },
         llmLogPath,
+        () => settingsModule.getReasoning(),
       )
     : undefined;
   const mockAdapter = provider === 'mock'

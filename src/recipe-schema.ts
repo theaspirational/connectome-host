@@ -675,11 +675,14 @@ const thinkingShape = {
    * (LoggingAnthropicAdapter.withProgressNotes). So there, with
    * reasoning_enabled off, a 'summarized' goes as 'updates' too wherever
    * membrane builds no config from this block, as for a display alone on
-   * Fable and Mythos. */
+   * Fable and Mythos. Through the Bedrock adapter, reasoning_enabled
+   * replaces this block's config in the same way, and neither the control
+   * nor 'updates' is added. */
   display: oneOf(['summarized', 'omitted']).optional(),
   /** Anthropic streaming effort baseline, independent of enabled. Explicit agent
    * settings override it until reset, from the point where they were set;
-   * compression calls are unaffected. Other providers ignore this field;
+   * compression calls are unaffected. Bedrock takes it too; other providers
+   * ignore this field;
    * OpenAI uses responses.reasoningEffort. */
   effort: oneOf(REASONING_EFFORTS).optional(),
 };

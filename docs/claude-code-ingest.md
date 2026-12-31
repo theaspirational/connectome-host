@@ -486,7 +486,7 @@ made all of them but the Web UI.
   model.
 - **`agent.thinking`**: `{ "enabled": true, "type": "adaptive", "display": "summarized" }`
   — the resident goes on thinking the way the session did. An optional
-  `"effort": "medium"` sets the Anthropic streaming baseline. An effort that the agent
+  `"effort": "medium"` sets the streaming baseline on Anthropic and Bedrock. An effort that the agent
   sets explicitly overrides it from the point where it was set, until it is reset.
   Compression calls are unaffected. Other providers ignore this field; OpenAI recipes
   use `agent.responses.reasoningEffort`.

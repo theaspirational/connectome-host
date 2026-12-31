@@ -157,7 +157,7 @@ decorator, so every call lands in `llm-calls.<iso>.jsonl`.
 | Provider | Adapter | Auth |
 |---|---|---|
 | `anthropic` (default) | `LoggingAnthropicAdapter` | `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` (Claude subscription; wins when set — adds the OAuth beta header and the required identity block). `ANTHROPIC_BASE_URL` for a gateway. Cache keepalive, call ledger, gate telemetry headers and the quota meter apply here. |
-| `bedrock` | `LoggingBedrockAdapter` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (`AWS_REGION`), `BEDROCK_BASE_URL` for a gateway. Prompt caching gated per model. Used to keep models alive after they leave the first-party API. |
+| `bedrock` | `LoggingBedrockAdapter` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (`AWS_REGION`), `BEDROCK_BASE_URL` for a gateway. Prompt caching gated per model. The reasoning settings apply, without the `updates` display or the drop control. Used to keep models alive after they leave the first-party API. |
 | `openai-codex` | `CodexSubscriptionAdapter` | ChatGPT subscription via the Codex CLI's login (`CODEX_BINARY`, `CODEX_HOME`, `CODEX_BASE_URL`). `/fast` toggle; quota meter. |
 | `openai-responses` | membrane `OpenAIResponsesAPIAdapter` | `OPENAI_API_KEY`, `OPENAI_BASE_URL`. |
 | `openrouter` | membrane `OpenRouterAdapter` | `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL` for a gateway. |

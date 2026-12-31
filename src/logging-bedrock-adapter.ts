@@ -3,7 +3,8 @@
 // Anthropic path uses. Request summaries always include tool NAMES,
 // message/system sizes, and the stop sequences; the full raw request is
 // retained only on errors. Responses log stop_reason, usage, and
-// content-block shape (type + size per block) on every call.
+// content-block shape (type + size per block) on every call. A request that
+// carries output_config.effort has it in its summary, as on the Anthropic path.
 //
 // Each line: { type: 'call'|'error', kind: 'complete'|'stream', timestamp,
 //   durationMs, requestSummary, response?, rawRequest?, error?, errorType?,
@@ -23,12 +24,26 @@ import type {
   StreamCallbacks,
 } from '@animalabs/membrane';
 import { appendFileSync } from 'node:fs';
+import { modelAcceptsEffort, withReasoningConfig, type ReasoningGetter } from './logging-adapter.js';
 import { describeErrorObject } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
 
 type BedrockConfig = ConstructorParameters<typeof BedrockAdapter>[0];
 
-function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
+/** AWS's docs have Opus 4.5 take `output_config.effort` only with this beta. */
+const EFFORT_BETA = 'effort-2025-11-24';
+
+/** AWS's docs have thinking take no custom temperature, top_p or top_k.
+ *  membrane's Bedrock adapter sends them on beside it, where its Anthropic
+ *  adapter leaves out those that the API refuses. */
+function withoutSampling(request: ProviderRequest): ProviderRequest {
+  const { temperature: _t, topP: _p, topK: _k, ...rest } = request;
+  const { temperature: _et, top_p: _ep, top_k: _ek, ...extra } = (request.extra ?? {}) as Record<string, unknown>;
+  return { ...rest, extra };
+}
+
+function summarizeRequest(request: ProviderRequest, rawRequest: unknown): Record<string, unknown> {
+  const effort = (rawRequest as { output_config?: { effort?: unknown } } | undefined)?.output_config?.effort;
   const msgs = (request.messages ?? []) as Array<{ role?: string; content?: unknown }>;
   const last = msgs[msgs.length - 1];
   const lastPreview = typeof last?.content === 'string'
@@ -41,6 +56,7 @@ function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
   return {
     model: request.model,
     maxTokens: request.maxTokens,
+    ...(typeof effort === 'string' ? { effort } : {}),
     messageCount: msgs.length,
     systemChars: typeof request.system === 'string'
       ? request.system.length
@@ -70,10 +86,47 @@ function summarizeResponse(response: ProviderResponse): Record<string, unknown> 
 
 export class LoggingBedrockAdapter extends BedrockAdapter {
   private readonly logPath: string;
+  private readonly getReasoning?: ReasoningGetter;
+  private readonly warnedThinking = new Set<string>();
+  private readonly warnedEffort = new Set<string>();
 
-  constructor(config: BedrockConfig, logPath: string) {
+  constructor(config: BedrockConfig, logPath: string, getReasoning?: ReasoningGetter) {
     super(config);
     this.logPath = logPath;
+    this.getReasoning = getReasoning;
+  }
+
+  /** The Anthropic path's 'updates' display and drop control aren't sent here:
+   *  this host has tried neither on Bedrock, though AWS's docs list 'updates'. */
+  private withReasoning(request: ProviderRequest): ProviderRequest {
+    const thinking = withReasoningConfig(request, this.getReasoning?.(), this.warnedThinking);
+    return thinking === request ? request : withoutSampling(thinking);
+  }
+
+  private withEffort(request: ProviderRequest): ProviderRequest {
+    const effort = this.getReasoning?.()?.effort;
+    if (!effort || effort === 'default') return request;
+    const { model } = request;
+    if (!modelAcceptsEffort(model, effort)) {
+      const key = `${model}:${effort}`;
+      if (!this.warnedEffort.has(key)) {
+        this.warnedEffort.add(key);
+        console.error(
+          `[reasoning-effort] ${model} does not accept effort=${effort} — not sent ` +
+            `(reasoning_effort stays set; the model default applies).`,
+        );
+      }
+      return request;
+    }
+    const extra = (request.extra ?? {}) as { output_config?: Record<string, unknown>; anthropic_beta?: string[] };
+    return {
+      ...request,
+      extra: {
+        ...extra,
+        output_config: { ...extra.output_config, effort },
+        ...(/claude-opus-4-5/.test(model) ? { anthropic_beta: [...(extra.anthropic_beta ?? []), EFFORT_BETA] } : {}),
+      },
+    };
   }
 
   private log(record: Record<string, unknown>): void {
@@ -100,8 +153,8 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
       let record: Record<string, unknown>;
       try {
         record = 'response' in outcome
-          ? { ...head, requestSummary: summarizeRequest(request), response: summarizeResponse(outcome.response) }
-          : { ...head, requestSummary: summarizeRequest(request), rawRequest, ...errorFields };
+          ? { ...head, requestSummary: summarizeRequest(request, rawRequest), response: summarizeResponse(outcome.response) }
+          : { ...head, requestSummary: summarizeRequest(request, rawRequest), rawRequest, ...errorFields };
       } catch {
         record = { ...head, summaryUnavailable: true, ...errorFields };
       }
@@ -122,7 +175,7 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
     };
     let response: ProviderResponse;
     try {
-      response = await super.complete(request, opts);
+      response = await super.complete(this.withReasoning(request), opts);
     } catch (error) {
       this.recordCall('complete', request, started, rawRequest, { error });
       throw error;
@@ -144,7 +197,7 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
     };
     let response: ProviderResponse;
     try {
-      response = await super.stream(request, callbacks, opts);
+      response = await super.stream(this.withEffort(this.withReasoning(request)), callbacks, opts);
     } catch (error) {
       this.recordCall('stream', request, started, rawRequest, { error });
       throw error;

@@ -487,6 +487,53 @@ export function createOffPathRefusalCallback(getFramework: () => {
   };
 }
 
+/** `request` with the thinking config of agent_settings' `reasoning_enabled`
+ *  and `reasoning_display`, as the Anthropic and Bedrock adapters send it: in
+ *  `request.extra`, whose params membrane's two adapters forward. A model that
+ *  doesn't take the config gets none, and stderr says so once (`warned`). */
+export function withReasoningConfig(
+  request: ProviderRequest,
+  r: ReturnType<ReasoningGetter> | undefined,
+  warned: Set<string>,
+): ProviderRequest {
+  if (!r || !r.enabled) return request;
+  if (!modelAcceptsAdaptiveThinking(request.model)) {
+    if (!warned.has(request.model)) {
+      warned.add(request.model);
+      const read = modelFacts(request.model);
+      const by = read?.thinking?.adaptive === false
+        ? `Anthropic's Models API lists no adaptive thinking type for it, read ${read.readAt}`
+        : read
+          ? `by the host's own list; the Models API's facts for it, read ${read.readAt}, say nothing of adaptive thinking`
+          : 'by the host\'s own list; no Models API facts for it';
+      const carried = ((request.extra as { thinking?: unknown } | undefined)?.thinking ?? request.thinking) as { type?: unknown } | null | undefined;
+      const went = carried?.type === 'adaptive'
+        ? "the recipe's agent.thinking config goes as written, and reasoning_enabled adds nothing to it"
+        : 'not sent';
+      console.error(
+        `[reasoning] ${request.model} does not accept adaptive thinking — ${went} ` +
+          `(${by}; reasoning stays enabled for models that do).`,
+      );
+    }
+    return request;
+  }
+  // Use ADAPTIVE thinking, not the legacy { type:'enabled', budget_tokens }
+  // form. Current Anthropic models (opus-4-6/4-7/4-8, …) reject the legacy
+  // form with: `"thinking.type.enabled" is not supported for this model.
+  // Use "thinking.type.adaptive"`. Under adaptive the model sizes its own
+  // thinking, so `budgetTokens` is no longer sent.
+  //
+  // `display`: models 4.7+ default to 'omitted' (empty `thinking` text,
+  // signature only).
+  return {
+    ...request,
+    extra: {
+      ...request.extra,
+      thinking: { type: 'adaptive', display: r.display ?? 'summarized' },
+    },
+  };
+}
+
 export class LoggingAnthropicAdapter extends AnthropicAdapter {
   private readonly logPath: string;
   private readonly getReasoning?: ReasoningGetter;
@@ -542,46 +589,8 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     };
   }
 
-  /** The Anthropic adapter forwards provider-specific params carried in
-   *  `request.extra`. */
   private withReasoning(request: ProviderRequest): ProviderRequest {
-    const r = this.getReasoning?.();
-    if (!r || !r.enabled) return request;
-    if (!modelAcceptsAdaptiveThinking(request.model)) {
-      if (!this.warnedThinking.has(request.model)) {
-        this.warnedThinking.add(request.model);
-        const read = modelFacts(request.model);
-        const by = read?.thinking?.adaptive === false
-          ? `Anthropic's Models API lists no adaptive thinking type for it, read ${read.readAt}`
-          : read
-            ? `by the host's own list; the Models API's facts for it, read ${read.readAt}, say nothing of adaptive thinking`
-            : 'by the host\'s own list; no Models API facts for it';
-        const carried = ((request.extra as { thinking?: unknown } | undefined)?.thinking ?? request.thinking) as { type?: unknown } | null | undefined;
-        const went = carried?.type === 'adaptive'
-          ? "the recipe's agent.thinking config goes as written, and reasoning_enabled adds nothing to it"
-          : 'not sent';
-        console.error(
-          `[reasoning] ${request.model} does not accept adaptive thinking — ${went} ` +
-            `(${by}; reasoning stays enabled for models that do).`,
-        );
-      }
-      return request;
-    }
-    // Use ADAPTIVE thinking, not the legacy { type:'enabled', budget_tokens }
-    // form. Current Anthropic models (opus-4-6/4-7/4-8, …) reject the legacy
-    // form with: `"thinking.type.enabled" is not supported for this model.
-    // Use "thinking.type.adaptive"`. Under adaptive the model sizes its own
-    // thinking, so `budgetTokens` is no longer sent.
-    //
-    // `display`: models 4.7+ default to 'omitted' (empty `thinking` text,
-    // signature only).
-    return {
-      ...request,
-      extra: {
-        ...request.extra,
-        thinking: { type: 'adaptive', display: r.display ?? 'summarized' },
-      },
-    };
+    return withReasoningConfig(request, this.getReasoning?.(), this.warnedThinking);
   }
 
   /** Membrane applies request.extra after the config it builds, so the
