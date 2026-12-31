@@ -743,10 +743,10 @@ untracked. These checks narrow races but are not a cross-process lock.
 **No subfleets.** Every launch path first loads the child recipe in the parent,
 with the environment the child would get, including the `env` of its fleet
 entry where the launch applies it. If the recipe declares `modules.fleet`
-(`true` or an object), no process is started: a launch that finds the child's
-earlier process running may still reattach to it (§4.5), so that it can
-be stopped, and any other is refused. If the recipe can't be loaded at all, the
-check is skipped and the normal spawn-time failure surfaces instead. Depth-1 keeps the
+(`true` or an object), the launch starts no process. It may still reattach to
+the child's earlier process (§4.5), so that it can be stopped, and is refused
+otherwise. If the recipe can't be loaded at all, the check is skipped and the
+normal spawn-time failure surfaces instead. Depth-1 keeps the
 cross-process agent tree tractable; rationale in
 [`history/UNIFIED-TREE-PLAN.md`](./history/UNIFIED-TREE-PLAN.md) §6.
 

@@ -210,7 +210,7 @@ describe('FleetModule — no-subfleets invariant', () => {
       expect(fleet.getChildren().get(name)!.exitReason).toStartWith('adoption unresolved;');
       const call = async (tool: string) => await fleet.handleToolCall({ id: tool, name: tool, input: { name } }) as ToolResultLike;
 
-      expect((await call('restart')).error).toContain('nested fleets are not supported');
+      expect((await call('restart')).error).toContain("couldn't reattach to a child there");
       expect(processEnded(running.pid)).toBe(false);
 
       renameSync(`${socketPath}.away`, socketPath);

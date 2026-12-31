@@ -1280,9 +1280,8 @@ export class FleetModule implements Module {
     const subscription = input.subscription ?? this.config.defaultSubscription;
     const staleAtLaunch = staleReason();
     if (staleAtLaunch) return staleRefusal('loaded the recipe', staleAtLaunch);
-    const sameChild = existing !== undefined && existing.dataDir === dataDir && existing.socketPath === socketPath &&
-      existing.recipePath === recipePath;
-    if (sameChild) {
+    if (existing && existing.dataDir === dataDir && existing.socketPath === socketPath &&
+        existing.recipePath === recipePath) {
       if (existing.adopting) {
         return {
           success: false, isError: true,
@@ -1325,25 +1324,8 @@ export class FleetModule implements Module {
           existing.adopting = false;
         }
       }
+      await this.cleanupStaleChildFiles(existing);
     }
-    // Only a new process is refused: reattaching to one that runs starts none,
-    // and lets fleet--kill stop it.
-    if (nested) {
-      const again = sameChild && existing.env !== undefined
-        ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
-        : input.env !== undefined
-          ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
-          : 'call fleet--launch again';
-      return {
-        success: false,
-        isError: true,
-        error:
-          `Nothing was launched: the recipe at ${recipePath} declares a 'fleet' module of its own, and a fleet ` +
-          `child can't run one, since nested fleets are not supported. Remove 'fleet' from that recipe's ` +
-          `modules, then ${again}.`,
-      };
-    }
-    if (sameChild) await this.cleanupStaleChildFiles(existing);
     const staleAtReconciliation = staleReason();
     if (staleAtReconciliation) return staleRefusal('checked the files an earlier run left', staleAtReconciliation);
     const others = [...this.children.values()].filter((c) => c.name !== name && c.dataDir === dataDir);
@@ -1403,6 +1385,24 @@ export class FleetModule implements Module {
           `be running there, and a launch now would leave that process running untracked. fleet--restart for ` +
           `'${name}' reattaches to it once it answers on its socket, and fleet--kill can stop it then. If it keeps ` +
           `refusing, pid ${existing.pid} may belong to another process: ask whoever runs this host to check it.`,
+      };
+    }
+
+    // Refused only here, where a new process would start: an earlier one that
+    // may still run is reattached to or named above, so that it can be stopped.
+    if (nested) {
+      const again = existing?.env !== undefined && existing.dataDir === dataDir && existing.recipePath === recipePath
+        ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
+        : input.env !== undefined
+          ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
+          : 'call fleet--launch again';
+      return {
+        success: false,
+        isError: true,
+        error:
+          `Nothing was launched: the recipe at ${recipePath} declares a 'fleet' module of its own, and a fleet ` +
+          `child can't run one, since nested fleets are not supported. Remove 'fleet' from that recipe's ` +
+          `modules, then ${again}.`,
       };
     }
 
