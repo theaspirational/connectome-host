@@ -9,7 +9,7 @@ import { withoutDotenv } from '../setup/secrets.js';
 import { ended, realWorld, type SetupWorld } from '../setup/world.js';
 import { writeTextAtomic } from '../update/contract.js';
 import type { CliCommand, CliContext } from './connectome.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { installCommandAt } from '../update/install-command-name.js';
 import { shownToPerson } from './shown.js';
 
 export const SHELL_USAGE = 'connectome shell install';
@@ -32,7 +32,7 @@ export const shellCommand: CliCommand = {
 
 export async function shell(given: CliContext, world: ShellWorld = realWorld()): Promise<number> {
   const ctx = shownToPerson(given, world.env);
-  const line = `${shellWord(join(ctx.root!, INSTALL_COMMAND))} shell install`;
+  const line = `${installCommandAt(ctx.root!)} shell install`;
   if (ctx.argv.length !== 1 || ctx.argv[0] !== 'install') {
     ctx.err(`Usage: ${line}`);
     return 2;

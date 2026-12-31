@@ -9,7 +9,7 @@ import { macSessionCheck, ended, realWorld, withoutKeys, type SetupWorld } from 
 import { WRITE_RECORD_AGAIN, missingDataDir, readCurrent, readRecord, releaseDir, type InstallRecord } from '../update/contract.js';
 import { HOST_ENTRY, RELEASE_HOST } from '../update/launcher.js';
 import type { CliContext } from './connectome.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { installCommandAt } from '../update/install-command-name.js';
 
 export const SETUP_USAGE = 'connectome setup discord';
 export const SETUP_RECIPE = join(RELEASE_HOST, 'recipes', 'setup.json');
@@ -226,7 +226,7 @@ async function setupIn(ctx: CliContext & { root: string }, world: SetupWorld): P
       'right, run setup again.');
     return 1;
   }
-  const command = shellWord(join(root, INSTALL_COMMAND));
+  const command = installCommandAt(root);
   if (!residentBefore) out(`This install's own command is ${command}.`);
 
   const running = readCurrent(root);

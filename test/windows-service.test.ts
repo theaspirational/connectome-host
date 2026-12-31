@@ -7,7 +7,7 @@ import {
   type WindowsOps,
 } from '../src/cli/windows-service.js';
 import { windowsCommandText } from '../src/cli/install-command.js';
-import { shellWord } from '../src/update/install-command-name.js';
+import { INSTALL_COMMAND_FILE, shellWord } from '../src/update/install-command-name.js';
 import type { SupervisorState } from '../src/cli/windows-supervisor.js';
 
 const made: string[] = [];
@@ -120,8 +120,8 @@ test('words are quoted as Windows\' shells read them', () => {
 
 test('the install\'s command names Bun without letters that cmd.exe would misread', () => {
   if (process.platform === 'win32') {
-    expect(windowsCommandText('C:\\Users\\Василь\\.bun\\bin\\bun.exe', 'C:\\Users\\Василь')).toBe('@"%USERPROFILE%\\.bun\\bin\\bun.exe" "%~dp0connectome" %*\r\n');
+    expect(windowsCommandText('C:\\Users\\Василь\\.bun\\bin\\bun.exe', 'C:\\Users\\Василь')).toBe(`@"%USERPROFILE%\\.bun\\bin\\bun.exe" "%~dp0${INSTALL_COMMAND_FILE}" %*\r\n`);
   }
-  expect(windowsCommandText('D:\\Програми\\bun.exe', 'C:\\Users\\v')).toBe('@"bun.exe" "%~dp0connectome" %*\r\n');
-  expect(windowsCommandText('D:\\b\\bun.exe', 'C:\\Users\\v')).toBe('@"D:\\b\\bun.exe" "%~dp0connectome" %*\r\n');
+  expect(windowsCommandText('D:\\Програми\\bun.exe', 'C:\\Users\\v')).toBe(`@"bun.exe" "%~dp0${INSTALL_COMMAND_FILE}" %*\r\n`);
+  expect(windowsCommandText('D:\\b\\bun.exe', 'C:\\Users\\v')).toBe(`@"D:\\b\\bun.exe" "%~dp0${INSTALL_COMMAND_FILE}" %*\r\n`);
 });

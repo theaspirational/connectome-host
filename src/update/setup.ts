@@ -38,7 +38,7 @@ import { copyTree, exists, makeDirs, removeTree, syncPath } from './data-swap.js
 import { PACKAGE } from './install.js';
 import { HOST_ENTRY, LAUNCHER, isUnder } from './launcher.js';
 import { currentLines, writeInstallCommand } from '../cli/install-command.js';
-import { INSTALL_COMMAND, shellWord } from './install-command-name.js';
+import { INSTALL_COMMAND_FILE, installCommandAt, shellWord } from './install-command-name.js';
 import { serviceBun } from './service-bun.js';
 import { type ServiceUnits, systemdUnits } from './systemd-units.js';
 
@@ -228,7 +228,7 @@ export function setup(options: SetupOptions): void {
   }
   const writtenAfterRecord: [string, string][] = [
     [paths.journal, `${basename(paths.journal)}, its update journal,`],
-    ...[ENTRY_POINT, INSTALL_COMMAND, `${ENTRY_POINT}.tmp`, `${INSTALL_COMMAND}.tmp`].map((name): [string, string] =>
+    ...[ENTRY_POINT, INSTALL_COMMAND_FILE, `${ENTRY_POINT}.tmp`, `${INSTALL_COMMAND_FILE}.tmp`].map((name): [string, string] =>
       [join(root, name), `${name}, which setup writes only after the record,`]),
   ];
   const shown = existing !== null ? undefined : writtenAfterRecord.find(([path]) => exists(path))?.[1];
@@ -315,7 +315,7 @@ export function setup(options: SetupOptions): void {
       `host was started with if that isn't ${dataDir}, and --extra-state PATH added for each place of state kept ` +
       'outside the data directory that\'s there now. Setup then makes the install afresh there, serving that data ' +
       'directory, with no journal or copy, so with no Go back. Starting the service again starts the new install, ' +
-      `since its path is the same, and \`${shellWord(join(root, INSTALL_COMMAND))} service install <recipe>\` then writes ` +
+      `since its path is the same, and \`${installCommandAt(root)} service install <recipe>\` then writes ` +
       'the service again, if that\'s what set it up. Those places: a setup run that finished printed them after ' +
       `"${EXTRA_STATE_LINE}", and the moved root's copy/copy.json, if it has updated, ${copyShows('which aren\'t given')} ` +
       'If setup didn\'t make it, choose another --root.');

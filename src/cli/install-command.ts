@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { delimiter, join, resolve, sep } from 'node:path';
 import { realOrResolved, writeTextAtomic } from '../update/contract.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { INSTALL_COMMAND, INSTALL_COMMAND_FILE, shellWord } from '../update/install-command-name.js';
 import { serviceBun } from '../update/service-bun.js';
 
 export const CLI_IN_RELEASE = ['node_modules', '@animalabs', 'connectome-host', 'src', 'cli', 'connectome.ts'];
@@ -25,7 +25,7 @@ export function windowsCommandText(bun: string, home: string = homedir()): strin
   const at = bun.toLowerCase().startsWith(home.toLowerCase() + sep) ? bun.slice(home.length) : null;
   const word = (path: string): string => path.replace(/%/g, '%%');
   const run = at !== null ? `%USERPROFILE%${word(at)}` : word(bun);
-  return `@"${/^[\x20-\x7e]+$/.test(run) ? run : 'bun.exe'}" "%~dp0${INSTALL_COMMAND}" %*\r\n`;
+  return `@"${/^[\x20-\x7e]+$/.test(run) ? run : 'bun.exe'}" "%~dp0${INSTALL_COMMAND_FILE}" %*\r\n`;
 }
 
 export function installCommandText(): string {
@@ -64,7 +64,7 @@ export function installCommandText(): string {
 export function writeInstallCommand(root: string, path: string | undefined = process.env.PATH):
   { path: string; pathLine: string | null } {
   const at = join(root, INSTALL_COMMAND);
-  writeTextAtomic(at, installCommandText(), 0o755);
+  writeTextAtomic(join(root, INSTALL_COMMAND_FILE), installCommandText(), 0o755);
   if (process.platform === 'win32') writeTextAtomic(`${at}.cmd`, windowsCommandText(serviceBun(process.execPath, path ?? '')));
   const real = (dir: string) => {
     try {
