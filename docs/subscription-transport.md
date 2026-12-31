@@ -114,12 +114,13 @@ stream, and decides where and how loudly each alert kind is told.
 - `reply` kinds (by default: `hard-down`, `quota-spent`, `auth-expired`,
   `auth-rejected`, `auth-login-required`, `provider-hold`) mean the agent
   cannot answer. A person who writes to it in a channel matching `reply.in`
-  gets one canned host-attributed line per episode ("cannot respond right
-  now: its subscription quota is spent. Expected back after …"), the channel
-  whose message triggered the failing turn is told the same, and when the
-  outage ends the host tries to tell each channel it warned that the agent
-  "can respond again". `reply.in` / `reply.not` are channel-id patterns, so "notify on
-  Zulip, never on Discord" is one line. Public channels never see error text.
+  gets a canned host-attributed warning, which can repeat after the announced
+  end and renotify interval ("cannot respond right now: its subscription quota
+  is spent. Expected back after …"), the channel whose message triggered the
+  failing turn is told the same, and when the outage ends the host tries to
+  tell each channel it warned that the agent "can respond again". `reply.in` /
+  `reply.not` are channel-id patterns, so "notify on Zulip, never on Discord"
+  is one line. Public channels never see error text.
 - `status` kinds (`context-refusal`, `mcpl-down`, `quota-unreadable`,
   `auth-expiring`, `credential-unsaved`, …) and all `reply` kinds also go to
   `statusChannels`, as the kind and a fixed line saying what happened
@@ -161,13 +162,14 @@ Agent inference success does not establish recovery of an auxiliary call.
 Other episodes close on the kind's `-clear` alert, or, for framework kinds with no
 clear (`hard-down`, agent refusals), on the agent's next completed inference; an
 `mcpl-down` episode closes when that server reconnects. Channel ids are opaque
-and resolved at post time: a notice whose chat server is itself down is parked
-on the episode and delivered if the server comes back while the outage is
-still on, else dropped. Where the last repeat of a notice failed before the
-outage ended, the host still tries to send the channel its recovery line, after
-everything else it has to post. The publish path carries no topic, so on Zulip a
-notice lands in the stream's default topic. One chronicle marker per episode
-tells the agent, on recovery, that the host spoke in its channel.
+and resolved at post time. Warnings that find the chat server down are parked on
+the episode. Reconnect retries against the current outage; deleting the episode
+discards pending warnings. A repeat that fails before recovery no longer erases
+the earlier warning. The host can attempt an extra recovery line for it once no
+ordinary clear is owed to any channel and no status notice is parked. The
+publish path carries no topic, so on Zulip a notice lands in the stream's
+default topic. One chronicle marker per episode tells the agent, on recovery,
+that the host spoke in its channel.
 
 ### Behind an inference gateway
 

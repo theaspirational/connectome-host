@@ -44,7 +44,7 @@ function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?:
         calls.n++;
         const id = String(channelId);
         const server = id.slice(0, id.indexOf(':'));
-        const absentAtCall = broken.has(server);
+        const absentAtCall = broken.has(server) || broken.has(id); // A whole server, or one channel.
         const before = lastAnswer.get(server);
         let answered = () => {};
         if (opts.serial && !absentAtCall) lastAnswer.set(server, new Promise((r) => { answered = r; }));
@@ -431,6 +431,78 @@ describe('reactive replies', () => {
       ['zulip:dev', replyClearText('clerk')],
     ]);
   });
+
+  /** One server, answering one request at a time: `zulip:a` was told and its
+   *  repeat got an error, while `others` are not registered for the moment. */
+  async function failedRepeatBeside(others: string[], cfg: Partial<NoticesModuleConfig>, meanwhile: (h: Awaited<ReturnType<typeof started>>) => Promise<void>) {
+    const h = await started(cfg, {
+      serial: true,
+      refusal: (_, ch) => (ch === 'zulip:a' ? { error: 'timed out' } : { error: 'not registered', reason: 'channel-not-registered' }),
+    });
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:a');
+    await meanwhile(h);
+    for (const ch of others) h.broken.add(ch);
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip:a');
+    await h.incoming('zulip:a');
+    h.broken.delete('zulip:a');
+    const flush = () => h.emit({ type: 'module:added', moduleName: 'other' });
+    return { ...h, before: h.posts.length, flush, since: (n: number) => h.posts.slice(n).map((p) => [p.channelId, p.text]) };
+  }
+
+  test("a recovery line after a failed repeat waits for other channels' owed ones, and costs them no later notice", async () => {
+    const h = await failedRepeatBeside(['zulip:b', 'zulip:c'], {}, async (h) => {
+      for (const ch of ['zulip:b', 'zulip:c']) await h.incoming(ch);
+    });
+    const release = h.hold('zulip:a');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(Object.keys(h.module.owedState())).toEqual(['zulip:b', 'zulip:c']);
+    for (const ch of ['zulip:b', 'zulip:c']) h.broken.delete(ch);
+    h.flush();
+    await h.settle();
+    h.alert('auth-rejected', 'rejected');
+    release();
+    await h.settle();
+    await h.incoming('zulip:c');
+    expect(h.since(h.before)).toEqual([
+      ['zulip:b', replyClearText('clerk')],
+      ['zulip:c', replyClearText('clerk')],
+      ['zulip:a', replyClearText('clerk')],
+      ['zulip:c', replyNoticeText('clerk', { kind: 'auth-rejected' })],
+    ]);
+  });
+
+  for (const end of ['delivered', 'dropped with their outage'] as const) {
+    test(`a recovery line after a failed repeat waits until parked status notices are ${end}`, async () => {
+      const status = ['zulip:b', 'zulip:c'];
+      const h = await failedRepeatBeside(status, { statusChannels: status, quietMs: 60_000 }, async (h) => {
+        for (const ch of status) h.broken.add(ch);
+        h.alert('credential-unsaved', 'unsaved');
+        h.setTime(60_000);
+        await h.fireTimers();
+      });
+      const release = h.hold('zulip:a');
+      h.alert('quota-spent-clear', 'ok');
+      await h.settle();
+      expect(h.module.episodeState()[0]!.pending).toEqual(expect.arrayContaining(status));
+      expect(h.since(h.before)).toEqual([]);
+      for (const ch of status) h.broken.delete(ch);
+      if (end === 'delivered') h.flush();
+      await h.settle();
+      h.alert('credential-unsaved-clear', 'ok');
+      await h.settle();
+      release();
+      await h.settle();
+      const each = (text: string) => status.map((ch) => [ch, text]);
+      expect(h.since(h.before)).toEqual(end === 'delivered' ? [
+        ...each(statusNoticeText('clerk', { kind: 'credential-unsaved' })),
+        ['zulip:a', replyClearText('clerk')],
+        ...each(statusClearText('clerk', 'credential-unsaved')),
+      ] : [['zulip:a', replyClearText('clerk')]]);
+    });
+  }
 
   test('recovery lines after failed repeats go out one at a time, the next one not while a new outage is on', async () => {
     const h = await started();

@@ -267,7 +267,7 @@ export class NoticesModule implements Module {
   private owedLines = new Map<string, OwedLine[]>();
   private flushChain: Promise<void> = Promise.resolve();
   /** Recovery lines for channels whose last repeat failed, one a channel, kept
-   *  apart from `owedLines` so that everything else goes first (`sendLast`).
+   *  apart from `owedLines` so that what already waits goes first (`sendLast`).
    *  `tried` is the reconnect epoch of the last attempt. */
   private lastLines = new Map<string, { text: string; tried?: number }>();
   private lastChain: Promise<void> = Promise.resolve();
@@ -544,6 +544,7 @@ export class NoticesModule implements Module {
       this.cancelQuiet(ep);
       this.episodes.delete(ep.id);
       ep.pending.clear();
+      this.sendLast(); // It may have waited for those.
     }
     const subject = ep.key || this.config.agentName || 'the agent';
     const still = open ? primaryKind(ep).kind : undefined;
@@ -727,21 +728,24 @@ export class NoticesModule implements Module {
     return run;
   }
 
-  /** Sends `lastLines` one at a time, each only while no other post is open and
-   *  no reply outage is on. Called again after each post, recovery and
-   *  reconnect. A line that can't have been posted is kept for the next
-   *  reconnect. */
+  /** Sends `lastLines` one at a time, each only while no other post is open, no
+   *  reply outage is on, and nothing waits in `owedLines` or, for a status
+   *  channel, in an episode's `pending`; if that never empties, neither does
+   *  this. Called again after each post, recovery, reconnect and episode end. A
+   *  line that can't have been posted is kept for the next reconnect. */
   private sendLast(): void {
     if (this.lastLines.size === 0) return;
     this.lastChain = this.lastChain.then(async () => {
       for (const [ch, line] of [...this.lastLines]) {
         // A flush, or whoever else awaited a post that just ended, opens its
-        // next post before this resumes, so none open means nothing is left.
+        // next post before this resumes, so none open means none is running.
         await new Promise((r) => setImmediate(r));
         if (this.postsOpen > 0) return;
-        if ([...this.episodes.values()].some((ep) => episodeTier(ep) === 'reply')) return;
+        if (this.owedLines.size > 0) return;
+        // A reply channel left in `pending` under a status-only outage is stale.
+        if ([...this.episodes.values()].some((ep) => episodeTier(ep) === 'reply' ||
+            [...ep.pending].some((c) => this.statusChannels.includes(c)))) return;
         if (this.lastLines.get(ch) !== line || line.tried === this.reconnectEpoch) continue;
-        if (this.owedLines.has(ch)) continue; // That one will do.
         line.tried = this.reconnectEpoch;
         const r = await this.post(ch, line.text, undefined, { track: true });
         if (!r.unsent) this.lastLines.delete(ch);

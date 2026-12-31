@@ -1,3 +1,4 @@
-- A repeat of a "cannot respond right now" notice that fails before the outage
-  ends, as while the chat server is down, no longer makes the host forget the
-  first one: it still tries to send the channel "can respond again" (#405).
+- A repeat of a "cannot respond right now" notice that fails before recovery, as
+  while the chat server is down, no longer erases the earlier warning. The host
+  can attempt an extra "can respond again" line for that channel, once no
+  ordinary recovery line is owed and no status notice is parked (#405).
