@@ -865,6 +865,11 @@ describe("the TUI's branch moves, through runTui", () => {
     expect(during).toContain('still counting');
     expect(during).not.toContain('stored on late');
     expect(steps.get('turn ended')!.frame).toContain('stored on late');
+    // A message sent keeps its line: the draw waits until the message is stored.
+    expect(steps.get('sent, not stored yet')!.frame).not.toContain('stored on sent');
+    expect(steps.get('sent, not stored yet')!.pushed).toEqual(['first: half a mess']);
+    expect(steps.get('sent and stored')!.frame).toContain('stored on sent');
+    for (const at of ['sent, not stored yet', 'sent and stored']) expect(times(steps.get(at)!.frame, 'half a mess'), at).toBe(1);
     // The question still waits for its answer, so it is shown again.
     const asked = steps.get('quit question')!.frame;
     expect(asked).toContain('stored on asked');

@@ -133,6 +133,7 @@ function fakeFramework(name: string) {
       // agent-framework's queue throws once it is closed (a stop's).
       if (refusePush) throw new Error('Queue is closed');
       pushed.push(`${name}: ${event.content}`);
+      lastPushed = event;
     },
     stop: async () => {},
     getStore: () => ({ currentBranch: () => ({ name: storeBranch }) }),
@@ -171,6 +172,7 @@ const QUIT_DRAFTS: Record<string, string> = {
 };
 /** The messages each framework took. */
 const pushed: string[] = [];
+let lastPushed: unknown;
 /** While set, the framework refuses a send, as its closed queue does. */
 let refusePush = false;
 /** In `async-branch-turn`, lets the moved store's answer go. */
@@ -782,6 +784,13 @@ async function play(): Promise<void> {
     await step('during a turn');
     first.send('inference:completed');
     await step('turn ended');
+    // A move that lands before the framework has stored a message just sent.
+    await pressed(() => mockInput.pressEnter(), 'Enter');
+    movedTo('sent', 'checkout');
+    await step('sent, not stored yet');
+    history.push({ id: 'u9', participant: 'user', content: [{ type: 'text', text: 'half a mess' }] });
+    first.send('process:completed', { agentName: undefined, processEvent: lastPushed });
+    await step('sent and stored');
     await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
     await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
     movedTo('asked', 'checkout');

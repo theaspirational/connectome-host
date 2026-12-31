@@ -851,6 +851,10 @@ export async function runTui(app: AppContext): Promise<void> {
   let drawnBranch: string | undefined;
   /** A suppression has taken rows out since that history was drawn. */
   let rowsSuppressed = false;
+  /** The message sent last, until the framework has stored it, and whether
+   *  another client's move landed meanwhile: a redraw at that move would take
+   *  the message's line down with no row to draw it from. */
+  let sendWaiting: { event: unknown; moved: boolean } | undefined;
   /** Async commands whose answer hasn't come: one of them can have moved
    *  the store already, and its answer draws the branch. */
   let commandsAnswering = 0;
@@ -2398,7 +2402,16 @@ export async function runTui(app: AppContext): Promise<void> {
         // suppression's branch with those rows, so it is drawn again.
         if (!BRANCH_MOVES.has(event.kind) || event.result === undefined) break;
         if (event.kind === 'suppress') rowsSuppressed = true;
-        branchMovedElsewhere();
+        if (sendWaiting) sendWaiting.moved = true;
+        else branchMovedElsewhere();
+        break;
+      }
+
+      case 'process:completed': {
+        if (!sendWaiting || event.processEvent !== sendWaiting.event) break;
+        const { moved } = sendWaiting;
+        sendWaiting = undefined;
+        if (moved) branchMovedElsewhere();
         break;
       }
     }
@@ -2849,7 +2862,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
   function showQuitQuestion(running = runningChildren()): void {
     if (running.length === 0) {
-      addLine('  No children are running any more. Exit? [y/N]  — y=exit, anything else cancels', YELLOW);
+      addLine('  No children are running any more. Exit? [y/N]  — y or d=exit, anything else cancels', YELLOW);
       return;
     }
     addLine(`  ${running.length} child${running.length > 1 ? 'ren' : ''} still running: ${running.map(c => c.name).join(', ')}`, YELLOW);
@@ -2873,6 +2886,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
   function resetTurn(): void {
     interrupts.reset();
+    sendWaiting = undefined;
     rootTurnShowing = false;
     turnFailures = createTurnFailures();
     failureLines.clear();
@@ -3136,11 +3150,14 @@ export async function runTui(app: AppContext): Promise<void> {
       state.status = agentBusy ? 'queued' : 'thinking';
       updateStatus();
       try {
-        app.framework.pushEvent({
-          type: 'external-message', source: 'tui',
+        const event = {
+          type: 'external-message' as const, source: 'tui',
           content: text, metadata: {}, triggerInference: true,
-        });
+        };
+        sendWaiting = { event, moved: sendWaiting?.moved ?? false };
+        app.framework.pushEvent(event);
       } catch (err) {
+        sendWaiting = undefined;
         // A send the framework refused (its queue closed by a stop) is never
         // stored: its echo is no row's, so a later message in the same words
         // takes its own.
