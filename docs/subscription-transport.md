@@ -90,8 +90,8 @@ keeps its existing automatic app-server refresh on that retry.
   `credential-unsaved`. A write keeps the other keys of a file it can read
   and parse. If the file no longer parses as JSON, the host first copies it
   as it is to `<file>.unparsed` beside it (`.unparsed-2` and so on when that
-  name is taken), mode 0600, and raises `credential-file-copied`. A file it
-  can't read is replaced without a copy.
+  name is taken), mode 0600, and raises `credential-file-copied`. An empty
+  file, or one it can't read, is replaced without a copy.
   Point it at a COPY of `~/.claude/.credentials.json`,
   never at that file: refresh tokens may be single-use, and two processes
   refreshing from one file invalidate each other. The refresh exchange follows
