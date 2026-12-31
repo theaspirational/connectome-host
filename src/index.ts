@@ -679,10 +679,8 @@ agents: [agentConfig],
 
     if (fleetModule) {
       fleetModule.setStoreSync(() => framework.getStore().sync());
+      fleetModule.setStopClaimed(() => extensionWork.stopClaimed);
     }
-    // The recipe's fleet, or one that an extension registered.
-    const fleet = framework.getModule('fleet');
-    if (fleet instanceof FleetModule) fleet.setStopClaimed(() => extensionWork.stopClaimed);
 
     if (webUiModule) {
       (framework as unknown as Record<symbol, WebUiModule>)[webUiModuleSymbol] = webUiModule;

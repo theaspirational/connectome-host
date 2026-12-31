@@ -1,9 +1,9 @@
-import { existsSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { Module } from '@animalabs/agent-framework';
 import type { ExtensionApi } from '../../src/extensions.ts';
-import { FleetModule, type FleetModuleConfig } from '../../src/modules/fleet-module.ts';
+import { FleetModule } from '../../src/modules/fleet-module.ts';
 import { noticeHomeDirectory } from '../../src/modules/notice-home.ts';
 import { NoticesModule } from '../../src/modules/notices-module.ts';
 import { selfRestart } from '../../src/self-restart.ts';
@@ -38,9 +38,15 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
 
   let strategies = 0;
   let due: string | null = null;
+  let shutdownSeen = false;
   class ReportingStrategy extends PassthroughStrategy {
     readonly review = `review-${load}-${++strategies}`;
     readonly timer = setInterval(() => {
+      // As a shutdown begins, before its 50 ms flush; stop() below tries again after it.
+      if (!shutdownSeen && existsSync(at('headless.log')) && readFileSync(at('headless.log'), 'utf8').includes('] shutdown: ')) {
+        shutdownSeen = true;
+        due = `late-${load}`;
+      }
       if (due !== null) {
         void work(due);
         due = null;
@@ -68,7 +74,7 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
       await Bun.sleep(50);
     },
   }));
-  if (config.registers === 'fleet') api.registerModule(() => new FleetModule(config.fleet as FleetModuleConfig | undefined));
+  if (config.registers === 'fleet') api.registerModule(() => new FleetModule());
   if (config.registers === 'notices') {
     api.registerModule(() => new NoticesModule({
       agentName: 'agent', home: NOTICE_HOME,

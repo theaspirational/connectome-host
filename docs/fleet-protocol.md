@@ -370,8 +370,8 @@ the ordinary way, the agent cancels it, or, for an update, a person's own Restar
 takes its place. A fleet child tells an armed update of its own extensions' work, as of
 its other work in flight, each time it is asked; work that starts there after the
 last ask isn't waited for. A parent's armed self-restart and its
-`--exit-when-idle` don't ask its children. When any of these stops goes ahead,
-the parent's `shutdown` tells each child that the stop is claimed
+`--exit-when-idle` don't ask its children. When any of these three goes ahead,
+the parent's `shutdown` tells each connected child that the stop is claimed
 (`stopClaimed`, §2.1), and the child's extensions read `api.stopClaimed` as
 true from then on. Work already under way in the child then has only the child's
 own stop to finish in: a module's `stop()` can wait for it, until the parent
@@ -510,9 +510,10 @@ What the author must keep to:
   `shutdown`, which is after the parent's own extensions saw it, and whether or
   not the child has work under way. No other stop does: not `fleet--kill` or
   `fleet--restart`, nor a parent's ordinary stop or session switch, nor a
-  person's own Restart of the parent. It also stays false where the parent has no
-  connection to the child and stops it by signal alone, and where either host is
-  too old for the field.
+  person's own Restart of the parent. It also stays false in a child stopped by
+  signal alone, in a child of a fleet that an extension makes itself rather than
+  the parent recipe's `modules.fleet`, and where either host is too old for the
+  field.
 
 A module's `stop()` comes too late for that last rule. agent-framework 0.38.0
 first waits for streams, scripts, a maintenance pass, its event loop and
@@ -889,8 +890,8 @@ restarting is disabled for that child. A child's self-restart (exit 75) is a
 non-zero exit like any other: the parent restarts it only with `autoRestart`
 set, and counts it toward the cap. A child the parent adopted (§4.5) has no
 exit the parent sees, so it stays down after a self-restart. A parent's own
-self-restart stops its children as any shutdown does, but for what it tells
-their extensions (§1.3): the restarted parent
+self-restart stops its children without waiting for their work, and tells
+their extensions that the stop is claimed (§1.3). The restarted parent
 starts its `autoStart` entries again, and any other child stays down until
 it is launched again.
 

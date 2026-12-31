@@ -13,7 +13,7 @@ const EXTENSION = fileURLToPath(new URL('./fixtures/reporting-extension.ts', imp
 
 function start(
   reports: 'counter' | 'rejects' | 'nothing',
-  { modules, registers, fleet, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'notices'; fleet?: object; prepare?: (dir: string) => void } = {},
+  { modules, registers, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'notices'; prepare?: (dir: string) => void } = {},
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'extension-work-')));
   prepare?.(dir);
@@ -22,7 +22,7 @@ function start(
     name: 'Extension work test',
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
     modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, ...modules },
-    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers, fleet } } },
+    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers } } },
   }));
   const host = Bun.spawn([process.execPath, INDEX, recipe, '--headless'], {
     cwd: dir, env: { ...process.env, DATA_DIR: dir, CONNECTOME_IDLE_STOP: '1' }, stdout: 'ignore', stderr: 'pipe',
@@ -70,7 +70,12 @@ function start(
     command: (command: string) => lineFrom('ipc.sock', { type: 'command', command, corrId: 'c1' }, (line) => line.type === 'command-done'),
     kidRow: async () => String((await lineFrom('ipc.sock', { type: 'command', command: '/fleet list', corrId: 'k1' },
       (line) => line.corrId === 'k1' && (line.type === 'command-done' || String(line.text).includes('kid ')))).text),
-    finish: async () => {
+    finish: async ({ withChild = false } = {}) => {
+      // The host's own stop ends its child however far that got; a SIGKILL of the host would leave it running.
+      if (withChild && host.exitCode === null) {
+        host.kill('SIGTERM');
+        await Promise.race([host.exited, Bun.sleep(18_000)]);
+      }
       if (host.exitCode === null) host.kill('SIGKILL');
       await host.exited;
       rmSync(dir, { recursive: true, force: true });
@@ -132,18 +137,15 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
   }
 }, 40_000);
 
-for (const { how, claimed, code, stop, byExtension } of [
+for (const { how, claimed, code, stop } of [
   { how: 'its parent\'s armed restart', claimed: true, code: 75, stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
-  { how: 'the armed restart of a parent whose extension registered the fleet', claimed: true, code: 75, byExtension: true,
-    stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
   { how: 'its parent\'s ordinary stop', claimed: false, code: 0, stop: (run: ReturnType<typeof start>) => run.host.kill('SIGTERM') },
   { how: 'a kill of it alone', claimed: false, code: null, stop: (run: ReturnType<typeof start>) => run.command('/fleet kill kid') },
 ]) {
   test(`a real fleet child stopped by ${how}: its extensions see stopClaimed ${claimed}${claimed ? ' and start nothing new' : ''}`, async () => {
     const kid = (dir: string): string => join(dir, 'kid');
-    const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
     const run = start('counter', {
-      ...(byExtension ? { registers: 'fleet' as const, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
+      modules: { fleet: { children: [{ name: 'kid', recipe: './kid.json', dataDir: './kid' }] } },
       prepare: (dir) => {
         mkdirSync(kid(dir));
         writeFileSync(join(dir, 'kid.json'), JSON.stringify({
@@ -169,10 +171,7 @@ for (const { how, claimed, code, stop, byExtension } of [
       expect(run.read('kid/stop-1')).toBe(String(claimed));
       expect([run.has('kid/late-1-turned-away'), run.has('kid/late-1-started')]).toEqual([claimed, !claimed]);
     } finally {
-      // SIGKILL skips the parent's exit handler, which stops its child; a child that has stopped has no pid file.
-      const pid = run.has('kid/headless.pid') ? Number(run.read('kid/headless.pid')) : 0;
-      if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch { }
-      await run.finish();
+      await run.finish({ withChild: true });
     }
   }, 40_000);
 }
