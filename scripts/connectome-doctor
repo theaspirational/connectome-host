@@ -196,10 +196,12 @@ def working_directory(manager, shown):
     where = shown.get("WorkingDirectory", "").lstrip("!") or ("/" if manager == "system" else "~")
     if where == "~" and manager == "system":
         owner = shown.get("User") or "root"
-        try:
-            return pwd.getpwuid(int(owner)).pw_dir
-        except (KeyError, ValueError, OverflowError):  # a name, or an id that no user has
-            where += owner
+        where += owner
+        if re.fullmatch("0|[1-9][0-9]*", owner):  # what systemd takes for an id: 1_0 is a name, though int reads it as 10
+            try:
+                return pwd.getpwuid(int(owner)).pw_dir
+            except (KeyError, ValueError, OverflowError):  # an id that no user has
+                return where
     return os.path.expanduser(where)
 
 

@@ -989,7 +989,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     // systemd starts a unit whose directory may be missing in / when it is.
     const gone = join(at.work, 'gone');
     expect(checked(gone, `!${gone}`)).toContain(`${NAMED}${gone}, which can't be resolved${CHECK}`);
-    for (const user of ['no-such-user', '4242424242']) {
+    for (const user of ['no-such-user', '4242424242', '0_0']) { // systemd takes 0_0 for a name, and int() for root's id
       systemctl(at, NO_UNIT, { runsIn: '~', user });
       expect(foundIn(ladder(at).out)).toContain(`${NAMED}~${user}, which can't be resolved${CHECK}`);
     }
