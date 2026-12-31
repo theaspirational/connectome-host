@@ -38,7 +38,7 @@ import { copyTree, exists, makeDirs, removeTree, syncPath } from './data-swap.js
 import { PACKAGE } from './install.js';
 import { HOST_ENTRY, LAUNCHER, isUnder } from './launcher.js';
 import { currentLines, writeInstallCommand } from '../cli/install-command.js';
-import { INSTALL_COMMAND_FILE, installCommandAt, shellWord } from './install-command-name.js';
+import { INSTALL_COMMAND_FILE, installCommandAt, shellWord, withDataDir } from './install-command-name.js';
 import { serviceBun } from './service-bun.js';
 import { type ServiceUnits, systemdUnits } from './systemd-units.js';
 
@@ -75,8 +75,8 @@ export function entryPointText(): string {
 }
 
 function setupCommand(install: string, dataDir: string, root: string): string {
-  return `cd ${shellWord(install)} && DATA_DIR=${shellWord(dataDir)} bun --no-env-file ` +
-    `${join('node_modules', PACKAGE, 'src', 'update', 'setup.ts')} --root ${shellWord(root)}`;
+  return `cd ${shellWord(install)}${process.platform === 'win32' ? ';' : ' &&'} ` + withDataDir(dataDir,
+    `bun --no-env-file ${join('node_modules', PACKAGE, 'src', 'update', 'setup.ts')} --root ${shellWord(root)}`);
 }
 
 export function installHolding(hostRoot: string): string | null {
