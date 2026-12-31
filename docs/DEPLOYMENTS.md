@@ -977,7 +977,9 @@ while a clone installs from its tag's `bun.lock`. So:
     again.
     If a restore is pending, keep the host stopped and follow [Apply or
     recover](./OFFLINE.md#apply-or-recover) instead of going back or replacing
-    the data directory.
+    the data directory. A copy made while it was pending holds the unfinished
+    restore. So don't go back to that copy, and make another beside it after the
+    recovery, before you run the audit again.
     Each other line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data
