@@ -19,3 +19,9 @@ export function installCommandAt(root: string): string {
   const word = shellWord(join(root, INSTALL_COMMAND));
   return word.startsWith('"') ? `& ${word}` : word;
 }
+
+/** A command as it's typed to run with a data directory given. */
+export function withDataDir(dataDir: string, command: string): string {
+  return process.platform === 'win32' ? `$env:DATA_DIR = "${dataDir}"; ${command}`
+    : `DATA_DIR=${shellWord(dataDir)} ${command}`;
+}

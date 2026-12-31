@@ -14,7 +14,7 @@ import {
 } from '../web/update-text.js';
 import { STOPPED_READING_MS } from '../client-stall.js';
 import { openHost, type HostClient, type HostEvent, type NoHost } from './host-socket.js';
-import { INSTALL_COMMAND_FILE, installCommandAt, shellWord } from '../update/install-command-name.js';
+import { INSTALL_COMMAND_FILE, installCommandAt, shellWord, withDataDir } from '../update/install-command-name.js';
 import { serviceCommand, serviceCommands, serviceLines, unitElsewhere } from './service.js';
 import { serviceUnits } from './service-unit.js';
 import { ROOT_IN_WORKDIR, SETUP_RECIPE, SETUP_SUMMARY, SETUP_USAGE, firstLine, setup, setupDirectory } from './setup.js';
@@ -242,7 +242,7 @@ function setupAgain(root: string): string {
   } catch {
     return `Run setup again from ${dirname(root)}, with the DATA_DIR the service gives the host: \`${setup}\`.`;
   }
-  return `Run setup again from ${dirname(root)}: \`DATA_DIR=${shellWord(dataDir)} ${setup}\`.`;
+  return `Run setup again from ${dirname(root)}: \`${withDataDir(dataDir, setup)}\`.`;
 }
 
 export async function bare(ctx: CliContext, healthWaitMs = HEALTH_WAIT_MS): Promise<number> {
