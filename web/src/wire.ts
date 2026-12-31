@@ -74,7 +74,24 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
   function connect(): void {
     if (stopped) return;
     setStatus(socket ? 'reconnecting' : 'connecting');
-    socket = new WebSocket(url);
+    if (opts.url) open(url);
+    // Not every browser sends the page's password with a socket's upgrade, so the page brings a ticket for it. An observer's
+    // page gets none and connects without; where the host gave no answer, a socket would look like an observer's to it.
+    else void ticket().then((got) => {
+      if (stopped) return;
+      if (got === null) later();
+      else open(got ? `${url}?ticket=${got}` : url);
+    });
+  }
+
+  function later(): void {
+    setStatus('reconnecting');
+    reconnectTimer = setTimeout(connect, delay);
+    delay = Math.min(delay * 2, maxDelay);
+  }
+
+  function open(address: string): void {
+    socket = new WebSocket(address);
     ackedThisSocket = false;
     setFullAuthority(false);
 
@@ -128,9 +145,7 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
         setStatus('closed');
         return;
       }
-      setStatus('reconnecting');
-      reconnectTimer = setTimeout(connect, delay);
-      delay = Math.min(delay * 2, maxDelay);
+      later();
     });
 
     socket.addEventListener('error', () => {
@@ -166,6 +181,19 @@ export function createWireClient(opts: WireOptions = {}): WireClient {
       setStatus('closed');
     },
   };
+}
+
+/** A ticket; '' where the host has none for this page; null when it gave no answer. */
+async function ticket(): Promise<string | null> {
+  try {
+    // The whole address: a page opened as http://login:password@host refuses to fetch a relative one.
+    const answer = await fetch(`${window.location.origin}/auth/ticket`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+    if (answer.status === 401) return '';
+    if (!answer.ok) return null;
+    return /^[0-9a-f]{64}$/.exec(await answer.text())?.[0] ?? '';
+  } catch {
+    return null;
+  }
 }
 
 function defaultWsUrl(): string {

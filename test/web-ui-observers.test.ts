@@ -1264,6 +1264,32 @@ describe('WebUiModule observer flow (e2e)', () => {
     ws.close();
   }, 25_000);
 
+  test('a ticket of the page opens one socket with full access, once, and only the password gives one', async () => {
+    const ask = (headers: Record<string, string> = {}) => fetch(`${base()}/auth/ticket`, { headers });
+    const given = await ask({ authorization: BASIC }), ticket = await given.text();
+    expect([given.status, given.headers.get('set-cookie'), given.headers.get('cache-control'), /^[0-9a-f]{64}$/.test(ticket)]).toEqual([200, null, 'no-store', true]);
+    /** Whether the socket has full access: one without is asked for an observer's key at once. */
+    const full = (query: string) => new Promise<boolean>((done) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws${query}`);
+      const end = (is: boolean) => { done(is); ws.close(); };
+      ws.addEventListener('message', (ev) => end(!String((ev as MessageEvent).data).includes('observer-auth-required')));
+      ws.addEventListener('close', () => done(false));
+      setTimeout(() => end(ws.readyState === WebSocket.OPEN), 1000);
+    });
+    expect([await full(`?ticket=${ticket}`), await full(`?ticket=${ticket}`), await full(`?ticket=${'0'.repeat(64)}`), await full('?ticket=')]).toEqual([true, false, false, false]);
+    // Spent also by a socket that brought the password.
+    const second = await (await ask({ authorization: BASIC })).text();
+    const both = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${second}`, { headers: { authorization: BASIC } } as never);
+    await new Promise((done) => { both.addEventListener('open', done); });
+    both.close();
+    expect(await full(`?ticket=${second}`)).toBe(false);
+    // The page asks again and again: no browser is to raise its password prompt for that.
+    for (const headers of [{}, { authorization: `Basic ${btoa('admin:wrong')}` }] as Array<Record<string, string>>) {
+      const refused = await ask(headers);
+      expect([refused.status, refused.headers.get('www-authenticate')]).toEqual([401, null]);
+    }
+  }, 15_000);
+
   test('password sign-in mints a full-session cookie the WS upgrade honors', async () => {
     const res = await fetch(`${base()}/auth/basic`, { headers: { authorization: BASIC }, redirect: 'manual' });
     expect(res.status).toBe(302);

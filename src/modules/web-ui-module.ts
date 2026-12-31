@@ -25,7 +25,7 @@ import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join, resolve, normalize, dirname, sep as pathSep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Recipe } from '../recipe.js';
 import type { SessionManager } from '../session-manager.js';
 import type { BranchState, CommandResult } from '../commands.js';
@@ -440,6 +440,8 @@ interface SharedServerState {
   nextClientId: number;
   observers: ObserverRegistry | null;
   observerSessions: ObserverSessions;
+  /** Tickets of /auth/ticket that no socket has used yet, and until when each is good. */
+  tickets: Map<string, number>;
   latestUsage: TokenUsage;
   parentUsage: TokenUsage;
   childUsage: Map<string, TokenUsage>;
@@ -465,6 +467,19 @@ interface SharedServerState {
 }
 
 let sharedServer: SharedServerState | null = null;
+
+/** Good for one socket, within half a minute. */
+function issueTicket(): string {
+  const now = Date.now(), { tickets } = sharedServer!, ticket = randomBytes(32).toString('hex');
+  for (const [each, until] of tickets) if (until < now) tickets.delete(each);
+  tickets.set(ticket, now + 30_000);
+  return ticket;
+}
+function takeTicket(ticket: string | null): boolean {
+  if (ticket === null) return false;
+  const until = sharedServer!.tickets.get(ticket);
+  return sharedServer!.tickets.delete(ticket) && until! >= Date.now();
+}
 
 export function interruptPage(
   agentNames: readonly string[],
@@ -542,6 +557,7 @@ export class WebUiModule implements Module {
       nextClientId: 1,
       observers: this.config.observersPath ? new ObserverRegistry(this.config.observersPath, this.observerPollMs) : null,
       observerSessions: new ObserverSessions(),
+      tickets: new Map(),
       latestUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       parentUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       childUsage: new Map(),
@@ -1106,7 +1122,8 @@ export class WebUiModule implements Module {
       // Full authority: basic auth, or the full session cookie /auth/basic
       // mints.
       const wsSession = sharedServer!.observerSessions.lookup(sessionTokenFromRequest(req));
-      const basicOk = this.checkAuth(req) || (wsSession?.full ?? false);
+      // The ticket first: it is spent also where the password came along.
+      const basicOk = takeTicket(url.searchParams.get('ticket')) || this.checkAuth(req) || (wsSession?.full ?? false);
       if (!basicOk && !observersActive) return this.unauthorized();
       if (sharedServer!.refusing) return Response.json({ error: STOPPING }, { status: 503 });
       const id = sharedServer!.nextClientId++;
@@ -1140,6 +1157,13 @@ export class WebUiModule implements Module {
         });
       }
       return this.unauthorized();
+    }
+    // The page asks for a ticket before each socket: not every browser sends the password with an upgrade (Safari doesn't). It is in
+    // an answer that only this origin can read, where a cookie would go to every port of the computer.
+    if (url.pathname === '/auth/ticket') {
+      if (basicOk) return new Response(issueTicket(), { headers: { 'cache-control': 'no-store', 'content-type': 'text/plain' } });
+      // No challenge: the page asks again and again, and the browser would raise its password prompt each time.
+      return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
     }
     const isStatic = !url.pathname.startsWith('/debug/')
       && url.pathname !== '/curve'

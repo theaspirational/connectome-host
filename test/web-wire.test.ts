@@ -143,6 +143,29 @@ describe("the page's wire", () => {
     expect(wire.send({ type: 'ping' })).toBe(false);
   });
 
+  test('the page brings a ticket to each connection, tries again where the host gives no answer, and connects without where it has none', async () => {
+    const good = 'c'.repeat(64);
+    const answers = [new Response('down', { status: 502 }), new Response(good), new Response('no', { status: 401 }), new Response('<a href="#">')];
+    const asked: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch: (req, srv) => {
+        const { pathname, search } = new URL(req.url);
+        asked.push(pathname + search);
+        if (pathname === '/auth/ticket') return answers.shift() ?? new Response('no', { status: 401 });
+        return srv.upgrade(req) ? undefined : new Response('no', { status: 400 });
+      },
+      websocket: { open(ws) { ws.close(); }, message() {} },
+    });
+    const scope = globalThis as { window?: unknown };
+    scope.window = { location: { protocol: 'http:', host: `127.0.0.1:${server.port}`, origin: `http://127.0.0.1:${server.port}` } };
+    cleanups.push(() => { delete scope.window; void server.stop(true); });
+    const wire = createWireClient({ initialDelayMs: 10, maxDelayMs: 20 });
+    cleanups.push(() => wire.close());
+    await until('four tries', () => asked.length >= 7);
+    expect(asked.slice(0, 7)).toEqual(['/auth/ticket', '/auth/ticket', `/ws?ticket=${good}`, '/auth/ticket', '/ws', '/auth/ticket', '/ws']);
+  });
+
   test('a page that closes its wire is no longer full-authority, at once', async () => {
     const { wire } = connect(null);
     await until("the full client's welcome", () => wire.fullAuthority());
