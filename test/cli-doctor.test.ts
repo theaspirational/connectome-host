@@ -225,7 +225,7 @@ describe('connectome doctor: the frame', () => {
 
 describe('connectome doctor: check 1, the service', () => {
   test('where no service can be installed, it is not checked', async () => {
-    const at = { ...install({ unit: false }), platform: 'win32' as NodeJS.Platform };
+    const at = { ...install({ unit: false }), platform: 'freebsd' as NodeJS.Platform };
     const r = await run(at);
     expect(r.lines[1]).toBe('– Not checked: no service can be installed here.');
   });
@@ -343,7 +343,7 @@ describe('connectome doctor: check 2, the host', () => {
   });
 
   test('where the install record can\'t be read, the next step is to put that right, not a start line without the data directory', async () => {
-    const at = { ...install({ unit: false }), platform: 'win32' as NodeJS.Platform };
+    const at = { ...install({ unit: false }), platform: 'freebsd' as NodeJS.Platform };
     rmSync(join(at.root, 'install.json'));
     const r = await run(at, { env: { PATH: '/nonexistent' } });
     expect(r.lines[2]).toStartWith('✗ No host answers: ');
@@ -352,7 +352,7 @@ describe('connectome doctor: check 2, the host', () => {
   });
 
   test('where no service can be installed, the next step starts the host with its own start line', async () => {
-    const at = { ...install({ unit: false }), platform: 'win32' as NodeJS.Platform };
+    const at = { ...install({ unit: false }), platform: 'freebsd' as NodeJS.Platform };
     const r = await run(at, { env: { PATH: '/nonexistent' } });
     expect(r.lines[2]).toStartWith('✗ No host answers: ');
     expect(r.lines[3]).toBe(`  Next: no service can be installed here. Start the host from ${at.work}, the way this machine runs its other programs: ` +
@@ -362,7 +362,7 @@ describe('connectome doctor: check 2, the host', () => {
   test('where the data directory isn\'t the host\'s own default, the start line sets it', async () => {
     const top = mkdtempSync(join(tmpdir(), 'chost-doctor5-moved-'));
     dirs.push(top);
-    const at = { ...install({ unit: false, dataDir: join(top, 'elsewhere') }), platform: 'win32' as NodeJS.Platform };
+    const at = { ...install({ unit: false, dataDir: join(top, 'elsewhere') }), platform: 'freebsd' as NodeJS.Platform };
     const r = await run(at, { env: { PATH: '/nonexistent' } });
     expect(r.lines[3]).toBe(`  Next: no service can be installed here. Start the host from ${at.work}, the way this machine runs its other programs: ` +
       `\`DATA_DIR=${join(top, 'elsewhere')} ${process.execPath} ${join(at.root, 'start.js')} <recipe> --headless\``);

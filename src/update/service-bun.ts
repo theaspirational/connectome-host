@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 export interface BunLookup {
   which(name: string, path: string): string | null;
@@ -21,7 +21,7 @@ export const lookup: BunLookup = {
 // link to the running bun.
 export function lastingPath(path: string, execPath: string, look: BunLookup = lookup): string {
   const runs = look.realpath(execPath);
-  return path.split(':').filter((entry) => runs === null || look.realpath(join(entry, 'node')) !== runs).join(':');
+  return path.split(delimiter).filter((entry) => runs === null || look.realpath(join(entry, 'node')) !== runs).join(delimiter);
 }
 
 // Homebrew's execPath is its versioned Cellar file, which an upgrade removes, while its link on PATH stays.

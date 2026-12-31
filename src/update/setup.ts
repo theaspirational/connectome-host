@@ -23,21 +23,22 @@
  * without, those recorded stay.
  */
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync,
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ContractError, ENTRY_POINT, EXTRA_STATE_LINE, LIST_A_PLACE, RESTART_EXIT_CODE, WRITE_RECORD_AGAIN, installPaths, moveCurrent,
-  copyShows, readCurrent, readJournal,
+  copyShows, currentDir, currentTarget, pointCurrent, readCurrent, readJournal,
   readRecord, realOrResolved, releaseDir, writeJsonAtomic, writeTextAtomic,
   type InstallRecord, type JournalLine,
 } from './contract.js';
+import { renamePath } from '../rename-path.js';
 import { copyTree, exists, makeDirs, removeTree, syncPath } from './data-swap.js';
 import { PACKAGE } from './install.js';
 import { HOST_ENTRY, LAUNCHER, isUnder } from './launcher.js';
-import { writeInstallCommand } from '../cli/install-command.js';
-import { INSTALL_COMMAND } from './install-command-name.js';
+import { currentLines, writeInstallCommand } from '../cli/install-command.js';
+import { INSTALL_COMMAND, shellWord } from './install-command-name.js';
 import { serviceBun } from './service-bun.js';
 import { type ServiceUnits, systemdUnits } from './systemd-units.js';
 
@@ -51,18 +52,20 @@ export function entryPointText(): string {
     '// service starts the host here with the arguments it would give the host:',
     '// the launcher of the release this install\'s data last committed on decides what',
     '// runs, and then becomes the host of the release it decided on.',
-    "import { realpathSync } from 'node:fs';",
+    `import { ${process.platform === 'win32' ? 'readFileSync, ' : ''}realpathSync } from 'node:fs';`,
     "import { dirname, join } from 'node:path';",
     "import { fileURLToPath } from 'node:url';",
     '',
     'const root = dirname(realpathSync(fileURLToPath(import.meta.url)));',
-    `const launcher = join(root, 'current', ${LAUNCHER.split(sep).map((part) => `'${part}'`).join(', ')});`,
+    ...currentLines(),
+    `const launcher = join(current, ${LAUNCHER.split(sep).map((part) => `'${part}'`).join(', ')});`,
     'let launch;',
     'try {',
     '  ({ launch } = await import(launcher));',
     '} catch (error) {',
     "  console.error(`connectome-host: the launcher of the release this install runs doesn't load (${launcher}): ` +",
-    "    `${error instanceof Error ? error.message : error}. If ${join(root, 'current')} isn't there, or isn't a link to a ` +",
+    `    \`\${error instanceof Error ? error.message : error}. If \${join(root, 'current')} isn't there, or isn't a ${
+      process.platform === 'win32' ? 'file that names' : 'link to'} a \` +`,
     "    'release, run setup again in the directory the service runs the host in: it says how to put it right.');",
     '  process.exit(1);',
     '}',
@@ -149,16 +152,12 @@ function lookAdvice(error: unknown, permission: string): string {
     : 'Repair what that path runs through, and run setup again.';
 }
 
-function shellWord(path: string): string {
-  return /^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
-}
-
 /** The release `current` names, read from its link alone, so a link whose release is gone still says it: only a
  *  target of the form `releases/<version>`, which is how a switch writes it. */
-function linkedRelease(current: string): string | null {
+function linkedRelease(root: string): string | null {
   let target: string;
   try {
-    target = readlinkSync(current);
+    target = currentTarget(root);
   } catch {
     return null;
   }
@@ -254,7 +253,7 @@ export function setup(options: SetupOptions): void {
     const journalThere = lstatSync(paths.journal, { throwIfNoEntry: false }) !== undefined;
     const end = lines.at(-1);
     const committed = end !== undefined && end.step === 'commit' && end.outcome === 'ok' ? end.to : null;
-    const linked = linkedRelease(paths.current);
+    const linked = linkedRelease(root);
     const named = linked === null ? 'It has no current that names a release.' : `Its current names ${linked}.`;
     const backUp = 'and a fresh install starts with no journal to finish one from. Don\'t start any release on that ' +
       `data, and don't move ${root} aside and run setup again. If you have ${paths.releases} in a backup, put it back: ` +
@@ -273,10 +272,9 @@ export function setup(options: SetupOptions): void {
     }
     const there = lstatSync(paths.current, { throwIfNoEntry: false });
     const pointAt = (release: string): string => {
-      const ln = `${shellWord(join('releases', release))} ${shellWord(paths.current)}`;
-      return there === undefined ? `point current at it with \`ln -s ${ln}\``
-        : there.isSymbolicLink() ? `point current at it with \`ln -sfn ${ln}\``
-        : `move ${paths.current} aside, and point current at it with \`ln -s ${ln}\``;
+      const names = there !== undefined && (process.platform === 'win32' ? there.isFile() : there.isSymbolicLink());
+      return there === undefined || names ? `point current at it with \`${pointCurrent(root, release, names)}\``
+        : `move ${paths.current} aside, and point current at it with \`${pointCurrent(root, release, false)}\``;
     };
     const afresh = 'and run setup again as before: it then says how to make the install afresh from exactly that ' +
       'release.';
@@ -322,24 +320,24 @@ export function setup(options: SetupOptions): void {
       `"${EXTRA_STATE_LINE}", and the moved root's copy/copy.json, if it has updated, ${copyShows('which aren\'t given')} ` +
       'If setup didn\'t make it, choose another --root.');
   }
-  const link = `\`ln -sfn ${shellWord(join('releases', '<that release>'))} ${shellWord(paths.current)}\``;
+  const link = `\`${pointCurrent(root, '<that release>')}\``;
   const current = (): string | null => {
     try {
       const name = readCurrent(root);
       if (name !== null) releaseDir(root, name);
       return name;
     } catch (error) {
-      // readlink's EINVAL: it's there, and not a link.
+      // readlink's EINVAL: it's there, and not a link. On Windows, reading's EISDIR: it's there, and not a file.
       const isLink = error instanceof ContractError;
-      if (!isLink && (error as NodeJS.ErrnoException).code !== 'EINVAL') {
+      if (!isLink && !['EINVAL', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
         throw new ContractError(`${paths.current} can't be looked at: ${errorText(error)}. ` +
           lookAdvice(error, `Give this user search on each directory on the way to ${root}`));
       }
-      throw new ContractError(`${paths.current} ${isLink ? `is a link to ${readlinkSync(paths.current)}, which names no ` +
+      throw new ContractError(`${paths.current} ${isLink ? `is a link to ${currentTarget(root)}, which names no ` +
         'release' : 'is there and isn\'t a link'}, so it can't say which release this install runs. ` +
         (isLink ? `Point it at the release the data last committed on with ${link}`
-          : `Move it aside, and point current at the release the data last committed on with \`ln -s ` +
-            `${shellWord(join('releases', '<that release>'))} ${shellWord(paths.current)}\``) + ', and run setup again.');
+          : `Move it aside, and point current at the release the data last committed on with ` +
+            `\`${pointCurrent(root, '<that release>', false)}\``) + ', and run setup again.');
     }
   };
   if (existing !== null && realOrResolved(existing.dataDir) !== dataDir) {
@@ -382,8 +380,8 @@ export function setup(options: SetupOptions): void {
       if (releases.length === 0) {
         throw new ContractError(`The install at ${root} has its record and no ${paths.current}, and the journal has no ` +
           `line, so it's the release setup installed, and ${paths.releases} holds no release. Put that release back in ` +
-          `${paths.releases} from a backup, point current at it with \`ln -s ` +
-          `${shellWord(join('releases', '<that release>'))} ${shellWord(paths.current)}\`, and run setup again.`);
+          `${paths.releases} from a backup, point current at it with ` +
+          `\`${pointCurrent(root, '<that release>', false)}\`, and run setup again.`);
       }
       named = `the release setup installed, since the journal has no line, which unless it's gone is ` +
         `${releases.length === 1 ? releases[0] : `one of ${releases.join(', ')}`}, in ${paths.releases}`;
@@ -393,8 +391,8 @@ export function setup(options: SetupOptions): void {
       `way. By the journal, that release is ${named}` +
       (maybe.length > 0 ? `, or ${maybe.join(' or ')} if its trial committed: a commit moves current before it writes ` +
         'its line, and no line after that trial says how it ended' : '') +
-      `. Point current at it with \`ln -s ${shellWord(join('releases', '<that release>'))} ` +
-      `${shellWord(paths.current)}\`, and run setup again.`);
+      `. Point current at it with ` +
+      `\`${pointCurrent(root, '<that release>', false)}\`, and run setup again.`);
   }
   if (existing === null && !setupsOwn(root)) {
     throw new ContractError(`${root} isn't empty, and holds no install record, so setup doesn't take it for an install it made. ` +
@@ -454,7 +452,7 @@ export function setup(options: SetupOptions): void {
         throw new ContractError(`The copy of ${install} as ${version} has no host at ${HOST_ENTRY}.`);
       }
       syncPath(tmp);
-      renameSync(tmp, release);
+      renamePath(tmp, release);
     }
     // Also when an earlier run renamed it: its sync may not have happened.
     syncPath(paths.releases);
@@ -480,12 +478,12 @@ export function setup(options: SetupOptions): void {
     if (!host) {
       throw new ContractError(`${paths.current} names ${running}, and there's no host at ${join(release, HOST_ENTRY)}, ` +
         `so the entry point would start nothing. Put ${release} back as it was, or point current at the release the ` +
-        `data last committed on with \`ln -sfn ${shellWord(join('releases', '<that release>'))} ` +
-        `${shellWord(paths.current)}\`, and run setup again.`);
+        `data last committed on with ` +
+        `\`${pointCurrent(root, '<that release>')}\`, and run setup again.`);
     }
     let leads: string | null = null;
     try {
-      leads = realpathSync(paths.current);
+      leads = realpathSync(currentDir(root));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EACCES' || code === 'EPERM') {
@@ -498,9 +496,9 @@ export function setup(options: SetupOptions): void {
       }
     }
     if (leads !== realpathSync(release)) {
-      throw new ContractError(`${paths.current} names ${running} but leads to ${readlinkSync(paths.current)}, not ` +
-        `${release}, where the launcher starts ${running} from. Point it there with \`ln -sfn ` +
-        `${shellWord(join('releases', running))} ${shellWord(paths.current)}\`, and run setup again.`);
+      throw new ContractError(`${paths.current} names ${running} but leads to ${currentTarget(root)}, not ` +
+        `${release}, where the launcher starts ${running} from. Point it there with ` +
+        `\`${pointCurrent(root, running)}\`, and run setup again.`);
     }
   }
   writeJsonAtomic(paths.install, { v: 1, dataDir: existing?.dataDir ?? dataDir, extraState } satisfies InstallRecord);
@@ -527,15 +525,17 @@ export function setup(options: SetupOptions): void {
     `the arguments it gives the host${settingUp ? ' now; set that, and restart it' : ''}.`);
   say(`This install's own command is ${command.path}.`);
   if (command.pathLine !== null) {
-    say('To type it as `connectome` from anywhere, put its directory on your PATH, and in ~/.bashrc (or your ' +
-      'shell\'s own file) to keep it there:');
+    say('To type it as `connectome` from anywhere, put its directory on your PATH, and ' + (process.platform === 'win32'
+      ? 'in "Edit environment variables for your account" to keep it there. For this PowerShell window:'
+      : 'in ~/.bashrc (or your shell\'s own file) to keep it there:'));
     say(`  ${command.pathLine}`);
   }
   const units = options.units(options.cwd);
   const needed = `The service must restart the host when it exits with ${RESTART_EXIT_CODE}, as a switch's restart does, ` +
     'and with 1, as a trial that ends before its commit does, so its fallback runs: under systemd, each of the two ' +
     'restarted, by Restart=always, by Restart=on-failure while it isn\'t in SuccessExitStatus=, or by ' +
-    'RestartForceExitStatus=, and neither in RestartPreventExitStatus=; or launchd\'s KeepAlive.';
+    'RestartForceExitStatus=, and neither in RestartPreventExitStatus=; or launchd\'s KeepAlive. On Windows, the ' +
+    'service that `connectome service install <recipe>` sets up does.';
   const one = units.unresolved.length === 1;
   const scoped = (['user', 'system'] as const).flatMap((scope) => {
     const ids = units.unresolved.filter((unit) => unit.scope === scope).map((unit) => unit.id);

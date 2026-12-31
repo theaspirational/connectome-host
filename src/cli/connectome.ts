@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { ENTRY_POINT, readCurrent } from '../update/contract.js';
+import { ENTRY_POINT, currentDir, readCurrent } from '../update/contract.js';
 import { EXACT_VERSION } from '../update/install.js';
 import {
   KEEP_DATA_FLAG, goBackFromShell, goBackOffer, machineOps, readInstallRecord, type LauncherOps,
@@ -197,7 +197,7 @@ async function fromPackage(argv: string[]): Promise<number> {
   const root = word === 'setup' ? join(setupDirectory(process.cwd(), process.env.HOME), ROOT_IN_WORKDIR)
     : resolve(ROOT_IN_WORKDIR);
   const command = join(root, INSTALL_COMMAND);
-  if (existsSync(command) && (word !== 'setup' || existsSync(join(root, 'current', SETUP_RECIPE)))) {
+  if (existsSync(command) && (word !== 'setup' || existsSync(join(currentDir(root), SETUP_RECIPE)))) {
     const ran = spawnSync(process.execPath, [command, ...argv], { stdio: 'inherit' });
     if (ran.error !== undefined) {
       io.err(`connectome: ${command} couldn't be run: ${ran.error.message}`);

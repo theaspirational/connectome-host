@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { realOrResolved } from '../update/contract.js';
 import type { Manager, ServiceUnit } from './service-unit.js';
+import { readWindowsUnit } from './windows-unit.js';
 
 export interface Ran {
   status: number | null;
@@ -51,6 +52,10 @@ export function runsHere(directory: string | null, work: string): boolean {
 
 export function fileDirectory(sys: ManagerSystem, env: Record<string, string>, manager: Manager,
   unit: ServiceUnit, text: string): string | null {
+  if (manager === 'windows') {
+    const read = readWindowsUnit(text);
+    return 'why' in read ? null : realOrResolved(read.workingDirectory);
+  }
   const set = manager === 'systemd-user'
     ? [...text.matchAll(/^WorkingDirectory=(.*)$/gm)].at(-1)?.[1]?.replace(/^-/, '').replace(/%%/g, '%') ?? null
     : plistField(sys, env, unit.file, 'WorkingDirectory');
