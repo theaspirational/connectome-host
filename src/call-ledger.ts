@@ -11,6 +11,9 @@ import { ANTHROPIC_PRICING_VERSION, priceAnthropicCall } from './call-pricing.js
 export interface ProviderCallRecord {
   timestamp: string;
   kind: 'complete' | 'stream' | 'keepalive';
+  /** Set on a successful call read back from a Bedrock log row. AWS bills it,
+   *  so it gets no price here, and its prompt cache isn't the Anthropic API's. */
+  provider?: 'bedrock';
   durationMs: number;
   model: string;
   messages: number;
@@ -51,7 +54,7 @@ export class CallLedger {
   private readonly maxRows: number;
   private readonly defaultTtl: '5m' | '1h';
   private readonly listeners = new Set<Listener>();
-  private lastCacheActivityAt: number | null = null;
+  private readonly lastCacheActivityByProvider = new Map<ProviderCallRecord['provider'], number>();
   private readonly lastCacheActivityByLineage = new Map<string, number>();
   private sequence = 0;
 
@@ -124,9 +127,9 @@ export class CallLedger {
     const hasKnownFlags = call.cacheBreakpoints !== undefined;
     const hasCacheControls = (call.cacheBreakpoints ?? 0) > 0;
     const ownCacheAt = call.lineage !== undefined ? this.lastCacheActivityByLineage.get(call.lineage) : undefined;
-    const priorCacheAt = ownCacheAt ?? this.lastCacheActivityAt;
+    const priorCacheAt = ownCacheAt ?? this.lastCacheActivityByProvider.get(call.provider);
     const gapFromAnyLineage = call.lineage !== undefined && ownCacheAt === undefined;
-    const gapSeconds = priorCacheAt !== null && Number.isFinite(at)
+    const gapSeconds = priorCacheAt !== undefined && Number.isFinite(at)
       ? Math.max(0, Math.round((at - priorCacheAt) / 1000))
       : undefined;
 
@@ -145,7 +148,7 @@ export class CallLedger {
     const splitMismatch = call.cacheWriteTokens > 0 && (
       !call.cacheWriteBucketsAuthoritative || reportedSplit !== call.cacheWriteTokens
     );
-    const cost = call.error !== undefined ? undefined : priceAnthropicCall(call.model, call.timestamp, {
+    const cost = call.error !== undefined || call.provider === 'bedrock' ? undefined : priceAnthropicCall(call.model, call.timestamp, {
       inputTokens: call.inputTokens,
       outputTokens: call.outputTokens,
       cacheReadTokens: call.cacheReadTokens,
@@ -199,7 +202,7 @@ export class CallLedger {
   private noteCacheActivity(call: ProviderCallRecord): void {
     const at = Date.parse(call.timestamp);
     if (!(call.cacheReadTokens > 0 || call.cacheWriteTokens > 0) || !Number.isFinite(at)) return;
-    this.lastCacheActivityAt = at;
+    this.lastCacheActivityByProvider.set(call.provider, at);
     if (call.lineage === undefined) return;
     this.lastCacheActivityByLineage.delete(call.lineage);
     this.lastCacheActivityByLineage.set(call.lineage, at);
@@ -322,27 +325,37 @@ export function parseLoggedCall(record: Record<string, unknown>): ProviderCallRe
   const rawResponse = record.rawResponse as Record<string, unknown> | null | undefined;
   const usage = rawResponse?.usage as Record<string, unknown> | undefined;
   const cacheCreation = usage?.cache_creation as Record<string, unknown> | undefined;
+  // LoggingBedrockAdapter's rows hold a summary in membrane's names in place of
+  // the raw response. The generic wrapper's rows have one too, but name their
+  // provider.
+  const bedrock = record.provider === undefined
+    ? record.response as Record<string, unknown> | null | undefined
+    : undefined;
+  const bedrockUsage = bedrock?.usage as Record<string, unknown> | null | undefined;
   const rawRequest = record.rawRequest;
   const summarized = rawRequest ? summarizeCacheControls(rawRequest) : undefined;
   const error = record.error as Record<string, unknown> | string | undefined;
   return {
     timestamp,
     kind,
+    ...(bedrock ? { provider: 'bedrock' as const } : {}),
     durationMs: number(record.durationMs),
     model: string(summary.model),
-    messages: number(summary.messages),
-    inputTokens: number(usage?.input_tokens),
-    outputTokens: number(usage?.output_tokens),
-    cacheReadTokens: number(usage?.cache_read_input_tokens),
-    cacheWriteTokens: number(usage?.cache_creation_input_tokens),
+    messages: number(summary.messages ?? summary.messageCount),
+    inputTokens: number(usage?.input_tokens ?? bedrockUsage?.inputTokens),
+    outputTokens: number(usage?.output_tokens ?? bedrockUsage?.outputTokens),
+    cacheReadTokens: number(usage?.cache_read_input_tokens ?? bedrockUsage?.cacheReadTokens),
+    cacheWriteTokens: number(usage?.cache_creation_input_tokens ?? bedrockUsage?.cacheCreationTokens),
     cacheWrite5mTokens: optionalNumber(cacheCreation?.ephemeral_5m_input_tokens),
     cacheWrite1hTokens: optionalNumber(cacheCreation?.ephemeral_1h_input_tokens),
     cacheWriteBucketsAuthoritative: cacheCreation !== undefined,
     inferenceGeo: optionalString(usage?.inference_geo) ?? optionalString(rawResponse?.inference_geo),
     serviceTier: optionalString(usage?.service_tier) ?? optionalString(rawResponse?.service_tier),
     cacheBreakpoints: optionalNumber(summary.cacheBreakpoints) ?? summarized?.count,
-    cacheTtls: stringArray(summary.cacheTtls) ?? summarized?.ttls,
-    stopReason: typeof rawResponse?.stop_reason === 'string' ? rawResponse.stop_reason : undefined,
+    cacheTtls: stringArray(summary.cacheTtls) ?? summarized?.ttls
+      // membrane sends Bedrock its cache markers without a TTL.
+      ?? (bedrock ? ['default'] : undefined),
+    stopReason: typeof rawResponse?.stop_reason === 'string' ? rawResponse.stop_reason : optionalString(bedrock?.stopReason),
     lineage: optionalString(summary.lineage),
     error: typeof error === 'string'
       ? error

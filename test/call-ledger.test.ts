@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CallLedger, parseLoggedCall, summarizeCacheControls, type ProviderCallRecord } from '../src/call-ledger.js';
+import { LoggingBedrockAdapter } from '../src/logging-bedrock-adapter.js';
+import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
 import { MAX_RECORD_BYTES } from '../src/logging-record.js';
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
@@ -322,6 +324,94 @@ describe("the ledger's restore reads whole lines within the call logs' budget", 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the ledger's restore reads the Bedrock writer's rows", () => {
+  // The real adapter against a loopback server, its lines read back by a new ledger.
+  async function restored(
+    respond: () => Response,
+    opts: { append?: string[]; defaultTtl?: '5m' | '1h' } = {},
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), 'call-ledger-bedrock-'));
+    const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: respond });
+    try {
+      const path = join(dir, 'llm-calls.test.jsonl');
+      const adapter = new LoggingBedrockAdapter({
+        region: 'us-east-1', accessKeyId: 'unit-test', secretAccessKey: 'unit-test',
+        baseURL: `http://127.0.0.1:${server.port}`,
+      }, path);
+      await adapter.complete({
+        // A bare id, which the Anthropic rate card has a price for.
+        model: 'claude-haiku-4-5-20251001', maxTokens: 64,
+        messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
+      }).catch(() => {});
+      if (opts.append) appendFileSync(path, opts.append.join('\n') + '\n');
+      return new CallLedger({ dataDir: dir, defaultTtl: opts.defaultTtl }).snapshot();
+    } finally {
+      await server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const message = (usage: Record<string, number>) => () => Response.json({
+    id: 'msg_test', type: 'message', role: 'assistant', model: 'unit-test', stop_reason: 'end_turn',
+    content: [{ type: 'text', text: 'hi' }], usage,
+  });
+
+  test('a call keeps its tokens, stop reason and message count, and gets no Anthropic price', async () => {
+    const snap = await restored(message({
+      input_tokens: 1200, output_tokens: 34, cache_read_input_tokens: 1000, cache_creation_input_tokens: 50,
+    }));
+    expect(snap.rows).toHaveLength(1);
+    expect(snap.rows[0]).toMatchObject({
+      messages: 3, stopReason: 'end_turn', verdict: 'hit+extend',
+      tokens: { input: 1200, output: 34, cacheRead: 1000, cacheWrite: 50 },
+    });
+    const uncached = await restored(message({ input_tokens: 1200, output_tokens: 34 }));
+    expect(uncached.rows[0]!.tokens).toEqual({ input: 1200, output: 34, cacheRead: 0, cacheWrite: 0 });
+    expect(uncached.rows[0]!.cost).toBeUndefined();
+    expect(uncached.summary.cost).toMatchObject({ total: 0, pricedCalls: 0, unpricedCalls: 1 });
+  });
+
+  test('a failed call keeps its message count and its error', async () => {
+    const [row] = (await restored(() => new Response('{"message":"no access"}', { status: 403 }))).rows;
+    expect(row).toMatchObject({ messages: 3, verdict: 'ERROR' });
+    expect(row!.cost).toBeUndefined();
+  });
+
+  test("another provider's row, which also has a response summary, isn't taken for Bedrock's", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'call-ledger-generic-'));
+    try {
+      const path = join(dir, 'llm-calls.test.jsonl');
+      const response = {
+        content: [], stopReason: 'end_turn', model: 'unit-test', raw: { usage: { prompt_tokens: 1200 } },
+        usage: { inputTokens: 1200, outputTokens: 34 },
+      };
+      const inner = { name: 'openrouter', supportsModel: () => true, complete: async () => response, stream: async () => response };
+      await new LoggingProviderAdapter(inner as never, path).complete({
+        model: 'unit-test', maxTokens: 64, messages: [{ role: 'user', content: 'a' }],
+      });
+      const parsed = parseLoggedCall(JSON.parse(readFileSync(path, 'utf8')))!;
+      expect(parsed.provider).toBeUndefined();
+      expect(parsed.messages).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("its cache is Bedrock's: a 5-minute TTL, and no gap for an Anthropic call to be measured from", async () => {
+    const soon = new Date(Date.now() + 60_000).toISOString();
+    const snap = await restored(message({
+      input_tokens: 2, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 5000,
+    }), {
+      defaultTtl: '1h',
+      append: [JSON.stringify({
+        type: 'call', kind: 'stream', timestamp: soon, durationMs: 1,
+        requestSummary: { model: 'claude-haiku-4-5', messages: 1, cacheBreakpoints: 1, cacheTtls: ['1h'] },
+        rawResponse: { stop_reason: 'end_turn', usage: { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 5000 } },
+      })],
+    });
+    expect(snap.rows.map((r) => [r.verdict, r.cache.effectiveTtl])).toEqual([['first-write', '5m'], ['first-write', '1h']]);
   });
 });
 
