@@ -4,15 +4,17 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { toWireEntry } from '../src/web/history.js';
+import type { WebUiClientMessage } from '../src/web/protocol.js';
 import { createChat, createChildChat } from '../web/src/chat.js';
 import { entryToMessage } from '../web/src/transcript.js';
 
 // The chat's components, compiled as the web build compiles them, but to HTML text: bun has no DOM.
+// Only these two: the hook stays for the test files that run after this one.
 const web = createRequire(join(import.meta.dir, '../web/package.json'));
 plugin({
   name: 'solid-to-html',
   setup(build) {
-    build.onLoad({ filter: /\/web\/src\/\w+\.tsx$/ }, ({ path }) => ({
+    build.onLoad({ filter: /\/web\/src\/(ChatPane|Surgery)\.tsx$/ }, ({ path }) => ({
       loader: 'ts',
       contents: web('@babel/core').transformSync(readFileSync(path, 'utf8'), {
         filename: path, babelrc: false, configFile: false, parserOpts: { plugins: ['jsx', 'typescript'] },
@@ -39,7 +41,7 @@ async function shown(pane: object): Promise<{ closed: string[]; open: string[] }
     const html: string = renderToString(() => ChatPane({ empty: null, ...pane } as Parameters<typeof ChatPane>[0]));
     return [...html.matchAll(/<img[^>]* src="([^"]*)"|two shots|none(?=<)/g)].map((m) => m[1] ?? m[0]);
   };
-  const had = globalThis.ResizeObserver;
+  const had = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   try {
     const closed = read();
@@ -50,7 +52,8 @@ async function shown(pane: object): Promise<{ closed: string[]; open: string[] }
       toggleKind('tool:camera');
     }
   } finally {
-    globalThis.ResizeObserver = had;
+    if (had) Object.defineProperty(globalThis, 'ResizeObserver', had);
+    else Reflect.deleteProperty(globalThis, 'ResizeObserver');
   }
 }
 
@@ -70,15 +73,24 @@ test("an opened call of the host's own chat shows its result's images, asked for
   expect((await shown({ chat, session: 's1' })).closed.filter((x) => x.startsWith('/'))).toEqual([
     '/media/m2/0.1?session=s1', '/media/m2/0.2?session=s1', '/media/m2/2.0?session=s1', own,
   ]);
+
+  // The page itself isn't rendered here, so its source is read for the session it passes, and for the batch.
+  const page = readFileSync(join(import.meta.dir, '../web/src/App.tsx'), 'utf8');
+  expect(page).toMatch(/<ChatPane\s+chat=\{parent\}\s+session=\{shownSession\(\) \?\? undefined\}/);
+  expect(page).toMatch(/const applyWelcome = \(msg: WelcomeMessage\): void => batch\(/);
 });
 
 test("a fleet child's chat asks and shows what it did before: an opened call has only its result's text", async () => {
-  const sent: Array<{ corrId?: string }> = [];
+  const sent: WebUiClientMessage[] = [];
   const chat = createChildChat('kid', (message) => { sent.push(message); });
-  const answer = (...messages: Array<typeof results | typeof photo | typeof calls>): void => chat.takeNewest({
-    type: 'history-page', corrId: sent.at(-1)!.corrId!, agent: 'kid', sessionId: 's1', branchId: '1',
-    startIndex: 0, totalCount: messages.length, entries: messages.map((m, i) => toWireEntry(m, i)),
-  });
+  const answer = (...messages: Array<typeof results | typeof photo | typeof calls>): void => {
+    const asked = sent.at(-1);
+    if (asked?.type !== 'request-history') throw new Error('the chat asked for no history');
+    chat.takeNewest({
+      type: 'history-page', corrId: asked.corrId, agent: 'kid', sessionId: 's1', branchId: '1',
+      startIndex: 0, totalCount: messages.length, entries: messages.map((m, i) => toWireEntry(m, i)),
+    });
+  };
   chat.open();
   expect(sent).toEqual([{ type: 'request-history', scope: 'kid', corrId: expect.any(String) }]);
   answer(calls, results, photo);
@@ -88,9 +100,7 @@ test("a fleet child's chat asks and shows what it did before: an opened call has
   // With the call not loaded, the result's own row shows its images.
   chat.read();
   answer(results, photo);
-  const row = ['two shots', 'none', '/media/m2/0.1?scope=kid', '/media/m2/0.2?scope=kid', '/media/m2/2.0?scope=kid', own];
-  const { closed, open } = await shown({ chat, scope: 'kid' });
-  expect(closed.toSorted()).toEqual(row.toSorted());
-  expect(open).toEqual(closed);
+  const row = ['two shots', '/media/m2/0.1?scope=kid', '/media/m2/0.2?scope=kid', 'none', '/media/m2/2.0?scope=kid', own];
+  expect(await shown({ chat, scope: 'kid' })).toEqual({ closed: row, open: row });
   chat.dispose();
 });

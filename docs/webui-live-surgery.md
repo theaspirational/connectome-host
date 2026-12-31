@@ -77,7 +77,10 @@ opened; while the call isn't loaded, it shows in the result's row. A fleet
 child's chat shows it only in that row, and only the result's text under the
 call. A result stored as text alone has no image to show: agent-framework
 0.38 stores its agents' tool results so, `read_image`'s included, with a
-placeholder where the image was.
+placeholder where the image was. Nor has one whose image has its type under
+Anthropic's `media_type` instead of `mediaType`, as the import in
+[`claude-code-ingest.md`](./claude-code-ingest.md) leaves it: it shows
+`[image]`.
 The endpoint resolves that one message's blobs and streams bytes
 (`image/*` only, `nosniff`, sandboxed CSP; observer sessions need the
 `messages` scope, and `tools` too for an image inside a tool result;
