@@ -13,11 +13,13 @@ import { SHARED_BY_ALL } from './settings-module.js';
 import { shown } from './shown.js';
 import { settingsRoute, unknownToolResult } from './unknown-tool.js';
 
-/** agent-framework applies each agent_settings extension in turn and then
- *  the core patch, so an extension's throw leaves the ones before it applied
- *  and the core patch not. */
+/** agent-framework applies the core patch and then each agent_settings
+ *  extension in turn, so an extension's throw leaves the core patch and the
+ *  extensions before it applied. Its error names what changed, and the answer's
+ *  scope fields aren't in it. */
 const OTHER_SETTINGS =
-  'Other settings given in the same call may not all have been applied: agent_settings with action "get" shows each as it stands.';
+  'Other settings given in the same call may not all have been applied: agent_settings with action "get" shows each as it stands. ' +
+  'The reasoning_* settings are shared by every agent in this host, subagents included, so one that changed did so for all.';
 
 export interface SubscriptionGcConfig {
   defaultLimitChars?: number;
@@ -34,7 +36,7 @@ interface GcState {
   counters: Record<string, number>;
 }
 
-/** What clears the counters: every `inference:started`, whichever agent's. */
+/** What clears every counter: each `inference:started`, whichever agent's. */
 const COUNTED_SINCE = 'any agent in this host last started an inference';
 
 const FLUSH_DEBOUNCE_MS = 2000;
@@ -218,10 +220,11 @@ export class SubscriptionGcModule implements Module {
             `ambient traffic since ${COUNTED_SINCE}, before auto-close). ` +
             'Patches merge per entry; unmentioned channels are untouched. ' +
             'get also reports the read-only channel_idle_default, ' +
-            `channel_idle_counters (ambient chars since ${COUNTED_SINCE}), ` +
+            `channel_idle_counters (ambient chars since ${COUNTED_SINCE}; ` +
+            "a channel's own also starts again when it's auto-closed, or left open because it was opened explicitly or is tuned out), " +
             'and channel_idle_pinned (channels held open by a channel mode; ' +
             'not affected by update or reset — change the channel mode instead). ' +
-            SHARED_BY_ALL,
+            SHARED_BY_ALL + ' That is what the read-only channel_idle_scope "host" says.',
         },
       },
       keys: ['channel_idle_limits'],
@@ -293,7 +296,7 @@ export class SubscriptionGcModule implements Module {
       channel_idle_counters: { ...this.state.counters },
       channel_idle_pinned: Object.keys(this.state.pins),
       channel_idle_server: this.serverId,
-      channel_idle_scope: `${SHARED_BY_ALL} The counters count since ${COUNTED_SINCE}.`,
+      channel_idle_scope: 'host',
       ...(this.framework !== null && this.framework.listMcplServers().length > 0 && this.isInactive()
         ? {
             channel_idle_warning:
@@ -354,7 +357,7 @@ export class SubscriptionGcModule implements Module {
           this.ctx?.getAgents()[0]?.name ?? 'unknown',
           `subscription-gc auto-closed channel ${channelId} on server ${this.serverId} (over ${limit} ambient chars ` +
           `since ${COUNTED_SINCE}${hasConfiguredLease ? ', configured per-channel budget' : ', default budget'}). ` +
-          `Restore: channel_open ${channelId}, or agent_settings channel_idle_limits.`,
+          `Reopen: channel_open ${channelId}. Limit for later closes: agent_settings channel_idle_limits.`,
           {
             channelId,
             serverId: this.serverId,
@@ -374,8 +377,8 @@ export class SubscriptionGcModule implements Module {
                   text:
                     `[subscription-gc] Auto-closed channel ${channelId} on server ${this.serverId}: it emitted ` +
                     `over ${limit} characters of ambient traffic since ${COUNTED_SINCE}, without ` +
-                    `engagement. Direct addresses there still reach you. Reopen with channel_open, ` +
-                    `or raise/disable its limit via agent_settings (field channel_idle_limits); reach it with ` +
+                    `engagement. Direct addresses there still reach you. Reopen with channel_open. ` +
+                    `To keep it open later, raise/disable its limit via agent_settings (field channel_idle_limits); reach it with ` +
                     `${settingsRoute('agent_settings')}.`,
                 },
               ],

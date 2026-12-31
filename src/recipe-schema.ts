@@ -2371,9 +2371,11 @@ const modulesShape = {
    * surface starts tracking what's then missed). A channel the agent opened
    * itself stays open unless a limit is configured for it, and a tuned-out
    * channel is left alone.
-   * Each such start clears every channel's counter. Counters persist across
-   * restarts. An agent can override the per-channel limit at runtime via
-   * `agent_settings` (field `channel_idle_limits`), for every agent in the host.
+   * Each such start clears every channel's counter. A channel's own is also
+   * cleared when it's closed here, or left open for one of those two reasons.
+   * Counters persist across restarts. An agent can override the per-channel
+   * limit at runtime via `agent_settings` (field `channel_idle_limits`), for
+   * every agent in the host: its answers' `channel_idle_scope` is `"host"`.
    *
    * `false` disables entirely. `defaultLimitChars` sets the global default
    * (20000 if omitted). `serverId` names the one MCPL server that the module

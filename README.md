@@ -699,7 +699,7 @@ provider and [docs/subscription-transport.md](docs/subscription-transport.md).
 
 ### Anthropic effort
 
-For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. Every agent in the host, subagents included, shares this effort and the other `reasoning_*` settings: what one changes or resets changes for all. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
+For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. Every agent in the host, subagents included, shares this effort and the other `reasoning_*` settings: what one changes or resets changes for all. The tool's answers say so with `"reasoning_scope": "host"`. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
 
 ### OpenAI reasoning
 
@@ -1274,9 +1274,12 @@ agents stopped: "Updating an install" in
 Run one process per agent, each with its own recipe and its own `DATA_DIR`:
 
 ```bash
-DATA_DIR=./data/ada   bun src/index.ts recipes/ada.json   # terminal 1
-DATA_DIR=./data/boris bun src/index.ts recipes/boris.json # terminal 2
+DATA_DIR=./data-ada   bun src/index.ts recipes/ada.json   # terminal 1
+DATA_DIR=./data-boris bun src/index.ts recipes/boris.json # terminal 2
 ```
+
+The names are examples: use your own recipes, and leave an agent you already run
+in the data directory it has (`./data` if you never set one).
 
 The data directory holds an agent's sessions, memory, saved recipe and logs, so
 give each agent the same one at every start, and never one to two agents. On
@@ -1301,18 +1304,26 @@ Agents that start in the same folder still share:
 - **The rest:** `.env`, `mcpl-servers.json`, `logs/failures.log`, and fleet
   children's default `./data/<name>`.
 
-To keep these files apart, start each agent from a folder of its own. Two things
-still need care there:
+To keep these files apart, start each agent from a folder of its own. Ports and
+logins still need care there:
 
 - **Web UIs** on one machine need a port each.
 - **A Claude login** with a refresh token (`ANTHROPIC_OAUTH_CREDENTIALS_FILE`):
   one host's refresh can end the other's. Give each agent a login of its own.
+- **A ChatGPT login** (`openai-codex`): hosts under one OS user share
+  `~/.codex/auth.json`, and a new login from one host signs out the old one
+  first. For separate logins, give each agent its own `CODEX_HOME` and sign in
+  there.
 
 For one agent that launches and supervises the others, use a fleet
 ([`docs/fleet-protocol.md`](docs/fleet-protocol.md)). Each child gets a data
 directory of its own, `./data/<name>` unless its entry sets `dataDir`, and an
-agent overlay in it. Children run in the parent's folder, so they share the rest
-of the list above.
+agent overlay in it. Children run in the parent's folder and inherit its
+environment, so they share the rest of the first list above, and the logins
+unless an entry's `env` sets others.
+
+A supported offline backup needs data directories outside the checkout:
+[`docs/OFFLINE.md`](docs/OFFLINE.md) says what else it asks for.
 
 ## Web UI
 

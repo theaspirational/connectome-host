@@ -8,7 +8,7 @@ import { Membrane, MockAdapter, NativeFormatter } from '@animalabs/membrane';
 import { deprecatedSurfaceNotices, validateRecipe } from '../src/recipe.js';
 import { McplAdminModule } from '../src/modules/mcpl-admin-module.js';
 import { ObserversModule } from '../src/modules/observers-module.js';
-import { SettingsModule, SHARED_BY_ALL } from '../src/modules/settings-module.js';
+import { SettingsModule } from '../src/modules/settings-module.js';
 import { SubagentModule } from '../src/modules/subagent-module.js';
 import { SubscriptionGcModule } from '../src/modules/subscription-gc-module.js';
 import { buildMcplSnapshot } from '../src/web/panel-data.js';
@@ -109,7 +109,7 @@ describe('the settings that every agent in the host shares (issue #80)', () => {
       return result.data;
     };
     const act = (agent: string, args: Record<string, unknown>) => call(agent, 'toolsets--act', { tool: 'agent_settings', args });
-    const scopes = { reasoning_scope: SHARED_BY_ALL, channel_idle_scope: expect.stringContaining(SHARED_BY_ALL) };
+    const scopes = { reasoning_scope: 'host', channel_idle_scope: 'host' };
     try {
       await call('guest', 'toolsets--open', { toolset: 'settings' });
       await call('resident', 'toolsets--open', { toolset: 'settings' });
@@ -119,7 +119,10 @@ describe('the settings that every agent in the host shares (issue #80)', () => {
       expect(await act('resident', { action: 'reset', settings: ['reasoning_effort'] })).toMatchObject({ reasoning_effort: 'default', ...scopes });
       expect(await act('guest', { action: 'get' })).toMatchObject({ reasoning_effort: 'default' });
       const looked = JSON.stringify(await call('guest', 'toolsets--look', { tool: 'agent_settings' }));
-      expect(looked.split(SHARED_BY_ALL)).toHaveLength(6);
+      // One for each of the five fields.
+      expect(looked.split('Shared by every agent in this host, subagents included: what one changes or resets changes for all.')).toHaveLength(6);
+      expect(looked).toContain('reasoning_scope');
+      expect(looked).toContain('channel_idle_scope');
     } finally {
       await fw.stop().catch(() => {});
       rmSync(tmp, { recursive: true, force: true });

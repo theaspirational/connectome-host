@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, test, expect, spyOn } from 'bun:test';
-import { SHARED_BY_ALL } from '../src/modules/settings-module.js';
 import { SubscriptionGcModule } from '../src/modules/subscription-gc-module.js';
 import type { AgentFramework, ModuleContext, ProcessEvent, ProcessState } from '@animalabs/agent-framework';
 
@@ -95,7 +94,7 @@ describe('SubscriptionGcModule', () => {
     await m.stop();
   });
 
-  test("another agent's inference start clears the counts too, and the field, the answers and the close notice say so", async () => {
+  test("another agent's inference start clears the counts too, and the field and the close notice say so", async () => {
     const m = new SubscriptionGcModule({ defaultLimitChars: 10 });
     const { ctx, traceListeners } = mockCtx();
     await m.start(ctx);
@@ -108,7 +107,6 @@ describe('SubscriptionGcModule', () => {
     const since = 'since any agent in this host last started an inference';
     for (const text of [
       (ext.properties.channel_idle_limits as { description: string }).description,
-      ext.get('lena').channel_idle_scope,
       JSON.stringify(r.addMessages),
     ]) {
       expect(text).toContain(since);
@@ -178,9 +176,11 @@ describe('agent_settings extension (channel_idle_limits)', () => {
     expect(ext.get('b').channel_idle_limits).toEqual({ C1: 'off' });
     const reset = ext.reset('b');
     expect(ext.get('a').channel_idle_limits).toEqual({});
-    expect((ext.properties.channel_idle_limits as { description: string }).description).toContain(SHARED_BY_ALL);
+    expect((ext.properties.channel_idle_limits as { description: string }).description).toContain(
+      'Shared by every agent in this host, subagents included: what one changes or resets changes for all. That is what the read-only channel_idle_scope "host" says.',
+    );
     for (const answer of [ext.get('a'), ext.update('a', { channel_idle_limits: {} }), reset]) {
-      expect(answer.channel_idle_scope).toStartWith(SHARED_BY_ALL);
+      expect(answer.channel_idle_scope).toBe('host');
     }
     await mod.stop();
   });
@@ -202,7 +202,7 @@ describe('agent_settings extension (channel_idle_limits)', () => {
       channel_idle_counters: { 'discord:g1:c1': 3 },
       channel_idle_pinned: ['C9'],
       channel_idle_server: 'discord',
-      channel_idle_scope: `${SHARED_BY_ALL} The counters count since any agent in this host last started an inference.`,
+      channel_idle_scope: 'host',
     });
     await mod.stop();
   });
@@ -241,7 +241,8 @@ describe('agent_settings extension (channel_idle_limits)', () => {
       throw new Error('applied');
     };
     const rule = 'neither a positive number, "off", nor "default"/null (a number given as text is digits only)';
-    const others = 'Other settings given in the same call may not all have been applied: agent_settings with action "get" shows each as it stands.';
+    const others = 'Other settings given in the same call may not all have been applied: agent_settings with action "get" shows each as it stands. ' +
+      'The reasoning_* settings are shared by every agent in this host, subagents included, so one that changed did so for all.';
     expect(refusal({ channel_idle_limits: { A: 5000, B: -3, C: '5.5', '': 10 } })).toBe(
       "channel_idle_limits wasn't changed, and none of its entries were applied. " +
         `These entries are ${rule}: "B": -3, "C": "5.5". ` +

@@ -4,7 +4,7 @@ web/node_modules/
 web/dist/
 tmp-*/
 data/
-# The agents' data directories in docs/LIBRARY-PIPELINE.md.
+# Agents' data directories, as the README and docs/LIBRARY-PIPELINE.md name them.
 /data-*/
 .env
 .zuliprc

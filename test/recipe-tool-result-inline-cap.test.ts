@@ -16,7 +16,9 @@ const RECIPE = {
   modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
 };
 
-const CALL_ID = 'toolu_inline_cap_settings';
+type Call = [tool: string, input: Record<string, unknown>];
+
+const callId = (n: number) => `toolu_inline_cap_settings_${n}`;
 
 function stream(events: Array<Record<string, unknown>>): Response {
   const body = events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
@@ -25,12 +27,12 @@ function stream(events: Array<Record<string, unknown>>): Response {
 
 const opening = { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: RECIPE.agent.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } };
 
-/** The agent's first turn calls agent_settings get; the request after it carries the call's result. */
-function callsAgentSettings(): Response {
+/** The agent makes its `n`th call; the request after it carries the call's result. */
+function makes(n: number, [name, input]: Call): Response {
   return stream([
     opening,
-    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: CALL_ID, name: 'agent_settings', input: {} } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ action: 'get' }) } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: callId(n), name, input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } },
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 5 } },
     { type: 'message_stop' },
@@ -48,13 +50,13 @@ function endsTheTurn(): Response {
   ]);
 }
 
-/** The text of the agent_settings result in a request body, or undefined when the body carries none. */
-function settingsResult(body: unknown): string | undefined {
+/** The text of the `n`th call's result in a request body, or undefined when the body carries none. */
+function resultText(body: unknown, n: number): string | undefined {
   const messages = (body as { messages?: Array<{ content?: unknown }> }).messages ?? [];
   for (const message of messages) {
     if (!Array.isArray(message.content)) continue;
     for (const block of message.content as Array<Record<string, unknown>>) {
-      if (block.type !== 'tool_result' || block.tool_use_id !== CALL_ID) continue;
+      if (block.type !== 'tool_result' || block.tool_use_id !== callId(n)) continue;
       return typeof block.content === 'string'
         ? block.content
         : (block.content as Array<{ text?: string }>).map((part) => part.text ?? '').join('');
@@ -63,25 +65,26 @@ function settingsResult(body: unknown): string | undefined {
   return undefined;
 }
 
-/** The inline cap's four fields of `agent_settings get`, in the framework the host builds from `extra`'s recipe. */
-async function inlineCapReported(extra: Record<string, unknown>): Promise<Record<string, unknown>> {
+/** Each call's result as the next model request carries it, in a host started from `extra`'s recipe. */
+async function delivered(extra: Record<string, unknown>, calls: Call[]): Promise<string[]> {
   const dir = mkdtempSync(join(tmpdir(), 'inline-cap-'));
-  let result: ((text: string) => void) | undefined;
-  const reported = new Promise<string>((resolveReported) => { result = resolveReported; });
-  let calls = 0;
+  let done: ((texts: string[]) => void) | undefined;
+  const reported = new Promise<string[]>((resolveReported) => { done = resolveReported; });
+  const texts: string[] = [];
+  let made = 0;
   const model = Bun.serve({
     port: 0,
     fetch: async (request) => {
       const url = new URL(request.url);
       if (!url.pathname.endsWith('/messages')) return new Response('{}', { status: 404 });
       const body = await request.json();
-      const text = settingsResult(body);
-      if (text !== undefined) {
-        result!(text);
-        return endsTheTurn();
+      if (made > texts.length) {
+        const text = resultText(body, made - 1);
+        if (text === undefined) return endsTheTurn();
+        texts.push(text);
+        if (texts.length === calls.length) done!(texts);
       }
-      calls++;
-      return calls === 1 ? callsAgentSettings() : endsTheTurn();
+      return made < calls.length ? makes(made, calls[made++]) : endsTheTurn();
     },
   });
   let host: ChildProcess | undefined;
@@ -104,8 +107,8 @@ async function inlineCapReported(extra: Record<string, unknown>): Promise<Record
     gone = new Promise((resolveGone) => { started.once('exit', () => resolveGone()); });
     const failed = new Promise<never>((_, reject) => {
       started.once('error', reject);
-      started.once('exit', (code) => reject(new Error(`the host exited (${code}) before agent_settings answered`)));
-      deadline = setTimeout(() => reject(new Error('agent_settings gave no result within 40 s')), 40_000);
+      started.once('exit', (code) => reject(new Error(`the host exited (${code}) before every call was answered`)));
+      deadline = setTimeout(() => reject(new Error(`${texts.length} of ${calls.length} calls gave a result within 40 s`)), 40_000);
     });
     const asked = (async () => {
       socket = await connectWhenAccepting(join(dir, 'ipc.sock'), { timeoutMs: 20_000 });
@@ -128,9 +131,7 @@ async function inlineCapReported(extra: Record<string, unknown>): Promise<Record
       });
       return reported;
     })();
-    const settings = JSON.parse(await Promise.race([asked, failed])) as Record<string, unknown>;
-    const fields = ['tool_result_inline_max_chars', 'tool_result_inline_max_chars_effective', 'tool_result_inline_max_chars_source', 'tool_result_inline_max_chars_clamped_by'];
-    return Object.fromEntries(fields.map((field) => [field, settings[field]]));
+    return await Promise.race([asked, failed]);
   } finally {
     clearTimeout(deadline);
     socket?.destroy();
@@ -143,7 +144,39 @@ async function inlineCapReported(extra: Record<string, unknown>): Promise<Record
   }
 }
 
+/** The inline cap's four fields of `agent_settings get`, in the framework the host builds from `extra`'s recipe. */
+async function inlineCapReported(extra: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const [text] = await delivered(extra, [['agent_settings', { action: 'get' }]]);
+  const settings = JSON.parse(text) as Record<string, unknown>;
+  const fields = ['tool_result_inline_max_chars', 'tool_result_inline_max_chars_effective', 'tool_result_inline_max_chars_source', 'tool_result_inline_max_chars_clamped_by'];
+  return Object.fromEntries(fields.map((field) => [field, settings[field]]));
+}
+
 describe('toolResultInlineMaxChars', () => {
+  test("at the least cap, 1000, agent_settings' answers reach the agent whole, and say which settings the host's agents share (#80)", async () => {
+    const act = (args: Record<string, unknown>): Call => ['toolsets--act', { tool: 'agent_settings', args }];
+    const reasoning = { reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high' };
+    const [, get, update, resetOne, refused, resetAll] = await delivered({ toolResultInlineMaxChars: 1000 }, [
+      ['toolsets--open', { toolset: 'settings' }],
+      act({ action: 'get' }),
+      act({ action: 'update', ...reasoning }),
+      act({ action: 'reset', settings: ['reasoning_effort'] }),
+      act({ action: 'update', reasoning_display: 'summarized', channel_idle_limits: { C1: -1 } }),
+      act({ action: 'reset' }),
+    ]);
+    const defaults = { reasoning_enabled: false, reasoning_budget_tokens: 8192, reasoning_display: 'summarized', reasoning_effort: 'default' };
+    const rest = { reasoning_scope: 'host', channel_idle_limits: {}, channel_idle_default: 20_000, channel_idle_scope: 'host', tool_result_inline_max_chars_effective: 1000 };
+    // A cut answer isn't JSON.
+    expect(JSON.parse(get)).toMatchObject({ ...defaults, ...rest });
+    expect(JSON.parse(update)).toMatchObject({ ...reasoning, ...rest });
+    expect(JSON.parse(resetOne)).toMatchObject({ ...reasoning, reasoning_effort: 'default', ...rest });
+    // The longest: 997 characters with agent-framework 0.38.0.
+    expect(JSON.parse(resetAll)).toMatchObject({ ...defaults, ...rest });
+    // A refused update can have changed a shared setting, and its answer has no scope fields.
+    expect(refused).toContain('Changed before the refusal: reasoning_display');
+    expect(refused).toContain('The reasoning_* settings are shared by every agent in this host, subagents included');
+  }, 60_000);
+
   test("the framework the host builds takes the recipe's value: agent_settings get reports it, from framework-config", async () => {
     expect(await inlineCapReported({ toolResultInlineMaxChars: 30_000 })).toEqual({
       tool_result_inline_max_chars: null,

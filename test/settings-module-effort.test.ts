@@ -1,5 +1,5 @@
 import { describe, test, expect, spyOn } from 'bun:test';
-import { SettingsModule, SHARED_BY_ALL, type ReasoningEffort } from '../src/modules/settings-module.js';
+import { SettingsModule, type ReasoningEffort } from '../src/modules/settings-module.js';
 import { ModuleRegistry, type ModuleContext } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -330,11 +330,18 @@ test('the reasoning settings are one value for every agent, and each field and g
   ext.update('a', { reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high' });
   expect(ext.get('b')).toEqual({
     reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high',
-    reasoning_scope: SHARED_BY_ALL,
+    reasoning_scope: 'host',
   });
   ext.reset('b');
   expect(ext.get('a').reasoning_enabled).toBe(false);
+  const said = (key: string) => (ext.properties[key] as { description: string }).description;
+  expect(ext.keys).toHaveLength(4);
   for (const key of ext.keys) {
-    expect([key, (ext.properties[key] as { description: string }).description]).toEqual([key, expect.stringContaining(SHARED_BY_ALL)]);
+    expect([key, said(key)]).toEqual([key, expect.stringContaining(
+      'Shared by every agent in this host, subagents included: what one changes or resets changes for all.',
+    )]);
   }
+  expect(said('reasoning_enabled')).toContain('reasoning_scope "host"');
+  expect(said('reasoning_budget_tokens')).toContain("Stored, but the host doesn't use it.");
+  expect(said('reasoning_display')).toContain('Used only while reasoning_enabled is on.');
 });

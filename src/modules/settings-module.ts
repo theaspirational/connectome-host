@@ -27,9 +27,10 @@ const OWN_TOOL_DESCRIPTION =
   'comes from, what it takes, how to change it in your settings file, and what your file changes at the host\'s next ' +
   'start. It changes nothing.';
 
-/** Said of settings that aren't kept by agent (#80). A field's description is
- *  seen only with the whole schema, which the built-in toolset doesn't list, so
- *  the values an agent_settings call answers with say it too. */
+/** Said of settings that aren't kept by agent (#80), in their fields'
+ *  descriptions. Those are seen only with the whole schema, which the built-in
+ *  toolset doesn't list, so agent_settings' answers carry a scope of "host" too:
+ *  two short fields, since a recipe can cap an answer at 1000 characters. */
 export const SHARED_BY_ALL =
   'Shared by every agent in this host, subagents included: what one changes or resets changes for all.';
 
@@ -168,11 +169,12 @@ export class SettingsModule implements Module {
         reasoning_enabled: {
           type: 'boolean',
           description:
-            'Extended thinking (reasoning) on subsequent inference calls. ' + SHARED_BY_ALL,
+            'Extended thinking (reasoning) on subsequent inference calls. ' + SHARED_BY_ALL +
+            ' That is what the read-only reasoning_scope "host" says of all the reasoning_* settings.',
         },
         reasoning_budget_tokens: {
           type: 'number',
-          description: 'Token budget for thinking blocks (min 1024). Stored, but not sent to the model. ' + SHARED_BY_ALL,
+          description: "Token budget for thinking blocks (min 1024). Stored, but the host doesn't use it. " + SHARED_BY_ALL,
         },
         reasoning_display: {
           type: 'string',
@@ -199,7 +201,7 @@ export class SettingsModule implements Module {
         },
       },
       keys: ['reasoning_enabled', 'reasoning_budget_tokens', 'reasoning_display', 'reasoning_effort'],
-      get: () => ({ ...reasoningSettingsView(this.current().reasoning), reasoning_scope: SHARED_BY_ALL }),
+      get: () => ({ ...reasoningSettingsView(this.current().reasoning), reasoning_scope: 'host' }),
       update: (_agentName, patch) => {
         const { reasoning, effortOverride } = this.current();
         const next = { ...reasoning };
