@@ -915,7 +915,8 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
   });
 
   test('a failed unit gives its reason and that run\'s log lines, and clears the limit on starts before the start', async () => {
-    const at = await install({ listens: true });
+    const at = { ...await install({ listens: true }) };
+    at.started = at.now - 2;
     // As systemd 255 shows a loop that its limit ended: the last run's result, not start-limit-hit.
     for (const [unit, ended] of [
       [{ ...FAILED, restarts: '5' }, 'result exit-code, exit status 7, 5 restarts by systemd'],
@@ -926,6 +927,7 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
       const { out } = ladder(at);
       expect(foundIn(out)).toContain(`service is failed (${ended}). ${READ_WHY}. Then clear systemd's limit on starts, and start it: ${START}`);
       expect(out).toContain('  the port is taken\n');
+      expect(out).not.toContain('recent restart');
     }
     systemctl(at, FAILED, { active: 'inactive' });
     expect(foundIn(ladder(at).out)).toContain(`service is failed (result exit-code, exit status 7). ${READ_WHY}. Also, the system ` +
@@ -951,6 +953,11 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
     const empty = ladder(at).out;
     expect(empty).toContain('log lines of the run that ended: none found in the journal\n');
     expect(foundIn(empty)).toContainEqual(expect.stringContaining(elsewhere));
+    // As journalctl answers a user without rights to the system journal: no lines and exit 0, or with --system, exit 1.
+    const hidden = await install({ listens: true });
+    bin(hidden.bins, 'journalctl', 'case "$*" in *--system*) echo "insufficient permissions" >&2; exit 1 ;; esac');
+    systemctl(hidden, NO_UNIT, FAILED);
+    expect(ladder(hidden).out).toContain('log lines of the run that ended: not known: insufficient permissions\n');
     const unread = await install({ listens: true, journalFails: 'No journal files were found.' });
     systemctl(unread, LOOP);
     const { out } = ladder(unread);

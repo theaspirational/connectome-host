@@ -903,6 +903,8 @@ for where, found, why, unread in sources:
     else:
         print(f"recent failures in {where}: {C_GRN}none found{C_OFF}")
 if looping or active == "failed":
+    if not ended_lines and ended_why is None:
+        ended_why = hidden  # a system journal that this user can't read gives no lines, and no error
     if ended_why is not None:
         print(f"log lines of the run that ended: {C_YEL}not known: {printable(ended_why)}{C_OFF}")
     else:
