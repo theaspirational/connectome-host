@@ -268,7 +268,8 @@ interface Directory {
 interface Outcome {
   refused?: string;
   namespace?: string;
-  /** `refused` is for crossed summaries, and all it opened was closed. */
+  /** `refused` is for crossed summaries, no open called a model, and all it
+   *  opened was closed. */
   crossedAlone?: boolean;
   unaudited?: string;
   absent?: true;
@@ -439,11 +440,12 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
 function uncountedLine(dataDir: string, sessions: string[]): string {
   const one = sessions.length === 1;
   return `${dataDir}: ${sessions.length} inactive ${one ? "session's store was" : "sessions' stores were"} refused for ` +
-    `crossed summaries, as said above, and ${one ? "isn't" : "aren't"} counted as a failure, since a start doesn't open ` +
-    `${one ? 'it' : 'them'}: ${sessions.join(', ')}. ${one ? 'It' : 'They'} can stay as ${one ? 'it is' : 'they are'} ` +
-    `until you switch to ${one ? 'that session' : 'one of those sessions'}. Repair its store first: a \`/session switch\` ` +
+    `crossed summaries, as said above: ${sessions.join(', ')}. ${one ? "That refusal isn't counted as a failure" :
+      "Those refusals aren't counted as failures"}, since a start doesn't open ${one ? 'that store' : 'those stores'}; any ` +
+    `other failure said of ${one ? 'it' : 'them'} is. The repair can wait until you switch to ` +
+    `${one ? 'that session' : 'one of those sessions'}. Repair its store first: a \`/session switch\` ` +
     'to it, or the start after one, can be refused the same way. A refused switch can leave the host with no session, ' +
-    'and the next start then opens that session and fails too.';
+    'and the next start then opens that session and can fail too.';
 }
 
 function inside(path: string, places: string[]): boolean {
@@ -635,11 +637,13 @@ async function auditNamespace(store: JsStore, resident: Resident, repairs: LoadR
       opened.push(await open(model.membrane));
     } catch (error) {
       if (model.called() && !topologyRefused(error)) continue;
+      const crossed = topologyRefused(error);
+      const called = opens.some((each) => each.model.called());
       const closing = closeAll();
-      const refused = closing === undefined
-        ? refusal(error)
-        : withClosing(refusal(error), `closing what it had opened failed: ${closing}`);
-      const crossedAlone = closing === undefined && topologyRefused(error);
+      let refused = refusal(error);
+      if (crossed && called) refused = withClosing(refused, 'its strategy also called a model while opening it');
+      if (closing !== undefined) refused = withClosing(refused, `closing what it had opened failed: ${closing}`);
+      const crossedAlone = crossed && !called && closing === undefined;
       return { refused, crossedAlone, ...(namespace === resident.namespace ? {} : { namespace }) };
     }
   }

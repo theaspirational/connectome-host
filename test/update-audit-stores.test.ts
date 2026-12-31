@@ -146,11 +146,11 @@ async function makeSpanStore(path: string, run?: 'tuned-out' | 'injected' | 'own
 
 /** context-manager's ContextLog reads each entry's fields to index it
  *  (rebuildSourceIndex), so a null entry fails the open. */
-async function makeBrokenSubconsciousStore(path: string): Promise<void> {
-  await copyStore(path, 'agents/agent', false);
+async function makeBrokenSubconsciousStore(path: string, crossed = false, name = 'agent'): Promise<void> {
+  await copyStore(path, 'agents/agent', crossed);
   const store = JsStore.openOrCreate({ path });
-  store.registerState({ id: 'subconscious/agent/context', strategy: 'append_log', deltaSnapshotEvery: 50, fullSnapshotEvery: 10 });
-  store.appendToStateJson('subconscious/agent/context', null);
+  store.registerState({ id: `subconscious/${name}/context`, strategy: 'append_log', deltaSnapshotEvery: 50, fullSnapshotEvery: 10 });
+  store.appendToStateJson(`subconscious/${name}/context`, null);
   store.close();
 }
 
@@ -194,10 +194,10 @@ function everyStoreCounts(dir: string): void {
 function uncountedLine(dir: string, stores: string[]): string {
   const sessions = stores.map((store) => basename(store)).join(', ');
   const after = 'Repair its store first: a `/session switch` to it, or the start after one, can be refused the same way. A ' +
-    'refused switch can leave the host with no session, and the next start then opens that session and fails too.';
+    'refused switch can leave the host with no session, and the next start then opens that session and can fail too.';
   return stores.length === 1
-    ? `${dir}: 1 inactive session's store was refused for crossed summaries, as said above, and isn't counted as a failure, since a start doesn't open it: ${sessions}. It can stay as it is until you switch to that session. ${after}`
-    : `${dir}: ${stores.length} inactive sessions' stores were refused for crossed summaries, as said above, and aren't counted as a failure, since a start doesn't open them: ${sessions}. They can stay as they are until you switch to one of those sessions. ${after}`;
+    ? `${dir}: 1 inactive session's store was refused for crossed summaries, as said above: ${sessions}. That refusal isn't counted as a failure, since a start doesn't open that store; any other failure said of it is. The repair can wait until you switch to that session. ${after}`
+    : `${dir}: ${stores.length} inactive sessions' stores were refused for crossed summaries, as said above: ${sessions}. Those refusals aren't counted as failures, since a start doesn't open those stores; any other failure said of them is. The repair can wait until you switch to one of those sessions. ${after}`;
 }
 
 async function audit(dirs: string[], options: AuditOptions = {}): Promise<{ status: number; lines: string[]; failed: string[] }> {
@@ -1211,8 +1211,8 @@ describe('the store audit', () => {
     expect(existsSync(answered)).toBe(false);
   });
 
-  test("a store refused on its topology is refused, though its strategy also called a model", async () => {
-    const { dir, stores } = await makeDataDir('data', [{ namespace: 'agents/agent', crossed: true }]);
+  test("a store refused on its topology whose strategy also called a model is refused, and counts in an inactive session too", async () => {
+    const { dir, stores } = await makeDataDir('data', [{ namespace: 'agents/agent', crossed: true }, { namespace: 'agents/agent', crossed: true }]);
     const library = CONTEXT_MANAGER;
     withStrategy(dir, 'calling', [
       `import { AutobiographicalStrategy } from ${JSON.stringify(library)};`,
@@ -1223,11 +1223,14 @@ describe('the store audit', () => {
       '  return strategy;',
       '}); }',
     ].join('\n'));
-    const { status, failed } = await audit([dir]);
+    const { status, lines, failed } = await audit([dir]);
     expect(status).toBe(1);
-    expect(failed).toEqual([expect.stringMatching(new RegExp(`^${stores[0]} \\(agents/agent\\): refused: store topology rejected: `))]);
-    expect(failed[0]).toEndWith(REMEDY);
-    expect(failed[0]).not.toContain('topologyPolicy');
+    expect(failed).toEqual(stores.map((store) => expect.stringMatching(new RegExp(`^${literally(store)} \\(agents/agent\\): refused: store topology rejected: `))));
+    expect(lines).toEqual(failed);
+    for (const line of failed) {
+      expect(line).toEndWith(`${REMEDY.slice(0, -1)}; its strategy also called a model while opening it`);
+      expect(line).not.toContain('topologyPolicy');
+    }
   });
 
   test("the model a strategy finds is each open's own: a store whose open checks for a method opens, and one store's call leaves the next store's open alone", async () => {
@@ -2496,6 +2499,23 @@ describe('which failures an audit counts', () => {
     expect(status).toBe(1);
   });
 
+  test("an inactive session's store refused as crossed under one agent name still counts for another failure under another", async () => {
+    const { dir, stores } = await makeDataDirWith('data', [
+      (store) => copyStore(store, 'agents/agent', false),
+      (store) => makeBrokenSubconsciousStore(store, true, 'Bob'),
+    ]);
+    const { name: _name, ...agent } = DEFAULT_RECIPE.agent;
+    saveRecipe(dir, { ...DEFAULT_RECIPE, agent, subconscious: { enabled: true, systemPrompt: 'attend to the agent' } });
+    writeFileSync(join(dir, 'sessions', `${basename(stores[1]!)}.import-source.json`), JSON.stringify({ agentName: 'Bob' }));
+    const { status, lines, failed } = await audit([dir]);
+    expect(failed).toEqual([expect.stringMatching(new RegExp(`^${literally(stores[1]!)} \\(subconscious/Bob\\): refused: (?!store topology rejected)`))]);
+    expect(lines).toEqual([
+      `${stores[0]} (agents/agent): opens`, `${stores[0]} (agents/Bob): opens`,
+      refused(stores[1]!), failed[0]!, uncountedLine(dir, [stores[1]!]),
+    ]);
+    expect(status).toBe(1);
+  });
+
   test("a crossed store that another session's entry reaches through a link counts, when it's the active session's", async () => {
     const { dir, stores } = await makeDataDir('data', [crossed, good]);
     rmSync(stores[1]!, { recursive: true });
@@ -2580,7 +2600,7 @@ describe('which failures an audit counts', () => {
     expect(status).toBe(1);
   }, 60_000);
 
-  test("a fleet child's active session counts, and its other sessions don't, whatever else failed there", async () => {
+  test("a fleet child's inactive session's crossed store doesn't count, even beside a crossed active one, which does", async () => {
     const { dir, stores } = await makeDataDir('parent', [good]);
     const fine = await makeDataDir('fine', [good, crossed]);
     const broken = await makeDataDir('broken', [crossed, crossed]);
@@ -3129,7 +3149,10 @@ describe('a host on trial, before its commit', () => {
     everyStoreCounts(dir);
     const { stderr } = await startOnTrial(dir);
     expect(readCurrent(install), stderr.slice(-3000)).toBe('0.11.0');
-    expect(new SessionManager(dir).load().activeSessionId).not.toBe(basename(stores[0]!));
+    const { activeSessionId, sessions } = new SessionManager(dir).load();
+    expect(activeSessionId).not.toBe(basename(stores[0]!));
+    expect(Object.keys(sessions).sort()).toEqual([basename(stores[0]!), activeSessionId].sort());
+    expect(sessions[activeSessionId]!.id).toBe(activeSessionId);
     expect(stderr).toContain(`[update] ${uncountedLine(dir, stores)}\n`);
   }, 90_000);
 

@@ -680,8 +680,8 @@ it, and what has to happen first. A pull doesn't stop for it. So:
   a store it refused or couldn't audit, that's going back, below, or a
   repair or correction and the audit again. An inactive session's store
   refused for crossed summaries alone doesn't change the exit status. That
-  section says what an inactive session is, and why you can update and leave
-  such a store as it is. For a store another process
+  section says what an inactive session is, and why you can update and put off
+  such a store's repair. For a store another process
   holds, a busy data directory or a pending restore, do what that section
   says of it instead. Then start the servers you stopped, and the agents.
 - **To go back,** stop the agents again, with any fleet children still
@@ -822,9 +822,11 @@ errors or reasons either.
   keeps the reason that a quiesced host already has. So ending the switch's
   quiesce ends it too. Then the host stops. Its next start, which the service
   makes, copies the data and starts the new release on trial. The release
-  commits once it has opened its stores and connected its MCPL servers. The
-  servers that it must connect are the configured ones that the release before
-  it had connected when it stopped for the switch, closed tabs aside. A server
+  commits once it has opened its stores and connected its MCPL servers. An
+  inactive session's store refused for crossed summaries alone doesn't hold the
+  commit; "By hand", below, says what that is. The servers that it must
+  connect are the configured ones that the release before it had connected when
+  it stopped for the switch, closed tabs aside. A server
   that was already down then doesn't hold the commit. If the server is still
   down, the new release's log names it. These cases wait for every configured
   server instead, as before: a request asked by a release that doesn't record
@@ -966,16 +968,19 @@ while a clone installs from its tag's `bun.lock`. So:
     `sessions.json` lists beside the active one, such as the session from before
     a `/session new`. A start doesn't open its store. The audit still prints the
     store's line, which says `refused: store topology rejected`. One more line for
-    the data directory names each such session. You can update and leave those
-    stores as they are. But repair such a store before you switch to its session,
-    as ["Crossed summaries: auditing and repairing a
+    the data directory names each such session. You can update and put off
+    repairing those stores. The audit opened them in place all the same, so it
+    can have changed them: a line that says `memory changed at load` tells of a
+    store that lost summaries. Repair a crossed store before you switch to its
+    session, as ["Crossed summaries: auditing and repairing a
     store"](#crossed-summaries-auditing-and-repairing-a-store), above, says. A
     `/session switch` to it can leave the host with no session, and the next
-    start opens that session and fails too. To get out of that, stop the host.
+    start opens that session and can fail too. To get out of that, stop the host.
     Then set `activeSessionId` in the data directory's `sessions.json` to the id
     of the session that ran before. Any other failure counts, in an inactive
-    session too. When `sessions.json` names no active session that it lists, a
-    crossed store counts as well.
+    session too, even for a store that is also refused for crossed summaries.
+    When `sessions.json` names no active session that it lists, a crossed store
+    counts as well.
     A session can name a store in its data directory that isn't there yet. Such a
     store gets a line and no failure, since a start makes an empty one. The
     audit refuses a session's store directory that is there but holds no
