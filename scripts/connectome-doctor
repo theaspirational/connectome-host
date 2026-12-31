@@ -142,37 +142,38 @@ if start_ts and NOW - start_ts < 300:
     warn(f"service started only {age(start_ts)} — recent restart/crash?")
 
 
-def nearest_reachable(path):
-    at = os.path.realpath(path)
-    while not os.path.exists(at) and at != os.path.dirname(at):
-        at = os.path.dirname(at)
-    return at
-
-
-def check_disk(name, path, risk):
-    at = nearest_reachable(path)
+def check_disk(name, path, risk, measured=None):
+    """Print and judge the usage of the disk that holds path, unless it's the device already measured. Return its device."""
     where = f"the {name} directory, {path}"
-    if not os.path.exists(path):
-        where = f"{at}, the nearest reachable parent of {where}"
-    out, why = run(f"df -h --output=pcent,avail,target -- {shlex.quote(at)}")
-    fields = (out or "").strip().split("\n")[-1].split(None, 2)
-    if why is None and not (len(fields) == 3 and re.fullmatch(r"\d+%", fields[0])):
-        why = "df gives no usage for it"
-    if why is not None:
-        print(f"disk       : {C_RED}can't be measured: {why}{C_OFF}  {where}")
-        warn(f"the disk of {where}, can't be measured ({why}), so whether it's filling up isn't known")
-        return
-    used, free, mount = fields
-    pct = int(used[:-1])
+    device = None
+    try:
+        at = os.path.realpath(path)
+        device = os.stat(at).st_dev
+        if device == measured:
+            return device
+        disk = os.statvfs(at)
+        used = disk.f_blocks - disk.f_bfree
+        usable = used + disk.f_bavail
+        if usable <= 0:
+            raise OSError("its file system reports no usage")
+    except OSError as e:
+        why = e.strerror or str(e)
+        print(f"disk       : {C_RED}unknown{C_OFF}  ({why}): {where}")
+        warn(f"disk usage for {where}, is unknown: {why}")
+        return device
+    mount = at
+    while not os.path.ismount(mount) and mount != os.path.dirname(mount):
+        mount = os.path.dirname(mount)
+    pct = -(-100 * used // usable)  # rounded up, as df does
     col = C_GRN if pct < 80 else (C_YEL if pct < 88 else C_RED)
-    print(f"disk       : {col}{used} used{C_OFF}  ({free} free)  on {mount}: {where}")
+    print(f"disk       : {col}{pct}% used{C_OFF}  ({disk.f_bavail * disk.f_frsize / 2**30:.1f}G free)  on {mount}: {where}")
     if pct >= 88:
         warn(f"disk at {pct}% on {mount}, which holds {where} — {risk}")
+    return device
 
 
-check_disk("data", data_dir, "agents corrupt stores when writes fail (see 2026-07-02)")
-if os.stat(nearest_reachable(install_dir)).st_dev != os.stat(nearest_reachable(data_dir)).st_dev:
-    check_disk("install", install_dir, "logs kept there are lost when writes fail")
+data_device = check_disk("data", data_dir, "agents corrupt stores when writes fail (see 2026-07-02)")
+check_disk("install", install_dir, "logs kept there are lost when writes fail", measured=data_device)
 
 DELIVERY = "routeSpeech delivery"
 DELIVERED = r"\[routeSpeech\] .*: routed \d+ chars -> \S"

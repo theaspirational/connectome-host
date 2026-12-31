@@ -1,6 +1,6 @@
 import { describe, test, expect, afterAll, afterEach } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -88,15 +88,24 @@ function systemctl(at: Install, unit: Unit = {}): void {
   ].join('\n'));
 }
 
-/** A df that answers for the last path it's given: the first volume whose paths have it, or else one with room at /. */
-function df(at: Install, volumes: { paths: string[]; used: string; mount: string }[]): void {
-  bin(at.bins, 'df', [
-    'for path; do :; done',
-    'echo "Use% Avail Mounted on"',
-    'case "$path" in',
-    ...volumes.map((v) => `  ${v.paths.map((p) => `"${p}"`).join('|')}) echo " ${v.used}  2.0G ${v.mount}" ;;`),
-    '  *) echo " 10%   90G /" ;;',
-    'esac',
+/** Has the ladder's os.statvfs give each path here its usage in tenths of a percent, or fail; other paths are 10% used. */
+function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): void {
+  writeFileSync(join(at.bins, 'usage.json'), JSON.stringify(paths));
+  // Python imports sitecustomize at its start, from PYTHONPATH. 5% of the blocks are root's, so f_bfree isn't f_bavail.
+  writeFileSync(join(at.bins, 'sitecustomize.py'), [
+    'import errno, json, os',
+    `USAGE = json.load(open(${JSON.stringify(join(at.bins, 'usage.json'))}))`,
+    'def statvfs(path):',
+    '    used = USAGE.get(path, 100)',
+    '    if used == "EIO":',
+    '        raise OSError(errno.EIO, os.strerror(errno.EIO), path)',
+    '    if used == "none":',
+    '        return os.statvfs_result((4096, 4096, 0, 0, 0, 0, 0, 0, 0, 255))',
+    '    blocks = 2 ** 18',
+    '    free = (1000 - used) * blocks',
+    '    return os.statvfs_result((4096, 4096, 1050 * blocks, free + 50 * blocks, free, 0, 0, 0, 0, 255))',
+    'os.statvfs = statvfs',
+    '',
   ].join('\n'));
 }
 
@@ -104,7 +113,7 @@ async function install(opts: {
   listens: boolean; journalFails?: string; dumpReadFails?: boolean; dumpReadHangs?: boolean; dumpsTo?: string;
   grepRefused?: string; dumpAfterRead?: boolean; mainPidNow?: string;
 }): Promise<Install> {
-  const work = mkdtempSync(join(tmpdir(), 'chost-ladder-'));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'chost-ladder-')));
   dirs.push(work);
   mkdirSync(join(work, 'data'));
   mkdirSync(join(work, 'logs'));
@@ -115,7 +124,7 @@ async function install(opts: {
   const at = { work, bins, host, started: now - 60, now, mainPidNow: opts.mainPidNow };
   systemctl(at);
   const journal = join(work, 'journal.txt');
-  df(at, []);
+  usage(at, {});
   bin(bins, 'journalctl', opts.journalFails !== undefined
     ? `echo "${opts.journalFails}" >&2; exit 1`
     : [
@@ -151,7 +160,7 @@ function foundIn(out: string): string[] {
 function ladder(at: Install, extra: string[] = [], env: Record<string, string> = {}, unit = 'connectome-test.service'): { out: string; status: number | null } {
   const ran = spawnSync('python3', [LADDER, ...extra, at.work, unit], {
     encoding: 'utf-8',
-    env: { ...process.env, ...env, PATH: `${at.bins}:${process.env.PATH}` },
+    env: { ...process.env, ...env, PATH: `${at.bins}:${process.env.PATH}`, PYTHONPATH: at.bins },
     timeout: 30_000,
   });
   return { out: `${ran.stdout}${ran.stderr}`, status: ran.status };
@@ -1324,49 +1333,70 @@ describe.skipIf(ladderUnrunnable)('the ladder, its round on the review of 3c6be0
 });
 
 describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
+  const RISK = 'agents corrupt stores when writes fail (see 2026-07-02)';
   const disks = (out: string): string[] => out.split('\n').filter((line) => line.startsWith('disk '));
-  const full = (at: Install): string[] => foundIn(ladder(at).out).filter((line) => line.startsWith('disk '));
+  const diskFindings = (out: string): string[] => foundIn(out).filter((line) => line.startsWith('disk '));
+  // /proc is a mount and a device of its own on every Linux, and /proc/sys/kernel is a directory on it.
+  const ELSEWHERE = '/proc/sys/kernel';
 
   test('measures the data directory\'s volume, not /, and names both in the line and the finding', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
-    const data = join(at.work, 'data');
-    df(at, [{ paths: [data], used: '95%', mount: '/mnt/agent data' }]);
-    expect(disks(ladder(at).out)).toEqual([`disk       : 95% used  (2.0G free)  on /mnt/agent data: the data directory, ${data}`]);
-    expect(full(at)).toEqual([`disk at 95% on /mnt/agent data, which holds the data directory, ${data} — agents corrupt stores when writes fail (see 2026-07-02)`]);
+    symlinkSync(ELSEWHERE, join(at.work, 'moved'));
+    const moved = join(at.work, 'moved');
+    usage(at, { [ELSEWHERE]: 950 });
+    const { out } = ladder(at, ['--data-dir', moved]);
+    expect(disks(out)[0]).toBe(`disk       : 95% used  (50.0G free)  on /proc: the data directory, ${moved}`);
+    expect(diskFindings(out)).toEqual([`disk at 95% on /proc, which holds the data directory, ${moved} — ${RISK}`]);
   });
 
-  test('--data-dir on another device than the install gets its own line beside the install\'s', async () => {
+  test('is a finding from 88%, rounded up as df does, and measures an install on the same device once', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
-    df(at, [{ paths: ['/proc'], used: '40%', mount: '/proc' }, { paths: [at.work], used: '88%', mount: '/srv' }]);
-    // /proc is its own device on every Linux.
-    const { out } = ladder(at, ['--data-dir', '/proc']);
+    const data = join(at.work, 'data');
+    usage(at, { [data]: 870 });
+    const below = ladder(at).out;
+    expect(disks(below)).toEqual([expect.stringMatching(/^disk {7}: 87% used {2}\(130\.0G free\) {2}on \//)]);
+    expect(diskFindings(below)).toEqual([]);
+    usage(at, { [data]: 871 });
+    expect(diskFindings(ladder(at).out)).toEqual([expect.stringMatching(/^disk at 88% on \//)]);
+  });
+
+  test('an install on another device than the data gets a line of its own, and its finding is about logs', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    usage(at, { [ELSEWHERE]: 400, [at.work]: 900 });
+    const { out } = ladder(at, ['--data-dir', ELSEWHERE]);
     expect(disks(out)).toEqual([
-      'disk       : 40% used  (2.0G free)  on /proc: the data directory, /proc',
-      `disk       : 88% used  (2.0G free)  on /srv: the install directory, ${at.work}`,
+      `disk       : 40% used  (600.0G free)  on /proc: the data directory, ${ELSEWHERE}`,
+      expect.stringMatching(/^disk {7}: 90% used .*: the install directory, /),
     ]);
-    expect(foundIn(out)).toContain(`disk at 88% on /srv, which holds the install directory, ${at.work} — logs kept there are lost when writes fail`);
+    expect(diskFindings(out)).toEqual([expect.stringMatching(/^disk at 90% on .* the install directory, .* — logs kept there are lost when writes fail$/)]);
   });
 
-  test('a data directory that isn\'t there is measured at its nearest existing parent, and the line says so', async () => {
+  test('a data directory that can\'t be looked up is unknown, with no store warning from another disk, and the ladder goes on', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
-    const there = join(at.work, "agent's disk");
-    mkdirSync(there);
-    const missing = join(there, 'not', 'made');
-    df(at, [{ paths: [there], used: '91%', mount: '/mnt/data' }]);
-    const { out } = ladder(at, ['--data-dir', missing]);
-    const where = `${there}, the nearest reachable parent of the data directory, ${missing}`;
-    expect(disks(out)).toEqual([`disk       : 91% used  (2.0G free)  on /mnt/data: ${where}`]);
-    expect(foundIn(out)).toContain(`disk at 91% on /mnt/data, which holds ${where} — agents corrupt stores when writes fail (see 2026-07-02)`);
+    const loop = join(at.work, 'loop');
+    symlinkSync(loop, loop);
+    usage(at, { [at.work]: 900 });
+    for (const [dir, why] of [[loop, 'Too many levels of symbolic links'], [join(at.work, 'missing'), 'No such file or directory']] as const) {
+      const { out } = ladder(at, ['--data-dir', dir]);
+      expect(disks(out)).toEqual([
+        `disk       : unknown  (${why}): the data directory, ${dir}`,
+        expect.stringMatching(/^disk {7}: 90% used .*: the install directory, /),
+      ]);
+      expect(diskFindings(out)[0]).toBe(`disk usage for the data directory, ${dir}, is unknown: ${why}`);
+      expect(out).not.toContain(RISK);
+      expect(out).toMatch(/o routeSpeech delivery /);
+    }
   });
 
-  test('a disk that df can\'t measure is a finding, not a crash', async () => {
+  test('a disk that gives an error or no usage is a finding, and the ladder goes on', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     const data = join(at.work, 'data');
-    df(at, [{ paths: [data], used: '-', mount: '/mnt/data' }]);
-    expect(foundIn(ladder(at).out)).toContain(`the disk of the data directory, ${data}, can't be measured (df gives no usage for it), so whether it's filling up isn't known`);
-    bin(at.bins, 'df', 'echo "df: Input/output error" >&2; exit 1');
-    const { out } = ladder(at);
-    expect(disks(out)).toEqual([`disk       : can't be measured: df: Input/output error  the data directory, ${data}`]);
-    expect(out).toContain('=== findings ===');
+    for (const [answer, why] of [['EIO', 'Input/output error'], ['none', 'its file system reports no usage']] as const) {
+      usage(at, { [data]: answer });
+      const { out } = ladder(at);
+      expect(disks(out)).toEqual([`disk       : unknown  (${why}): the data directory, ${data}`]);
+      expect(diskFindings(out)).toEqual([`disk usage for the data directory, ${data}, is unknown: ${why}`]);
+      expect(out).toMatch(/o routeSpeech delivery /);
+    }
   });
 });
