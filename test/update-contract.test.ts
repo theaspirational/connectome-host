@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   ContractError, INSTALL_ROOT_ENV, JOURNAL_STEPS, PLACE_KINDS, RESTART_EXIT_CODE, SWITCH_QUIESCE_PREFIX, appendJournal, childrenFilePath,
-  copyItemName, copyLabelPath, goBackListPath, installPaths, installRootFromEnv, itemSetAsideDir, lastCopy, markSpent,
+  copyItemName, copyLabelPath, currentTarget, goBackListPath, installPaths, installRootFromEnv, itemSetAsideDir, lastCopy, markSpent,
   moveCurrent, pendingGoBack, readCurrent, realOrResolved, readGoBackList, readJournal, readMark, readRecord, releaseDir, setAsideDir,
   trialPlaces, unfinishedTrial, unsyncedText, writeJsonAtomic, writeMark, writeTextAtomic, type CopyLabel, type GoBackList, type JournalLine, type Mark,
 } from '../src/update/contract.js';
@@ -300,7 +300,7 @@ describe('the update contract', () => {
     expect(readCurrent(root)).toBe('0.10.2');
     moveCurrent(root, '0.11.0');
     expect(readCurrent(root)).toBe('0.11.0');
-    expect(readlinkSync(installPaths(root).current)).toBe(join('releases', '0.11.0'));
+    expect(currentTarget(root)).toBe('releases/0.11.0');
     expect(readdirSync(root)).toEqual(['current']);
   });
 
