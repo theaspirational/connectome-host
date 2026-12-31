@@ -695,6 +695,46 @@ export async function runBundleMemoryPreflight(options: PreflightOptions): Promi
   return runPreflight(options);
 }
 
+/** An agent that remembers by the Host's own summaries alone: the default strategy by its name, and nothing of bundle-memory. */
+const keepsNoBundle = (recipe: Recipe): boolean => recipe.agent.strategy?.type === 'autobiographical' && Object.keys(recipe.extensions ?? {}).length === 0;
+
+/**
+ * Admission of such an agent, for a service whose launcher runs this check for every build: the store is laid out as a start takes
+ * it, and the server files can be read. There is no memory to keep the other connectors from.
+ */
+async function admitWithoutBundle(recipe: Recipe, recipePath: string, recipeFile: InputFile, checks: PreflightCheck[],
+  options: PreflightOptions, hostEnv: NodeJS.ProcessEnv): Promise<PreflightResult> {
+  const provider = resolveProvider(recipe);
+  const dataDir = resolve(options.dataDir ?? (hostEnv.DATA_DIR || './data'));
+  try {
+    const layout = inspectLayout(dataDir);
+    if (layout.problem) throw layout.problem;
+    const serverFiles = readServerFiles();
+    let servers: McplServerConfig[];
+    try {
+      servers = startServerSet(recipe, serverFiles, resolveTimeZone((recipe.agent.timezone as string | undefined) ?? hostEnv.AGENT_TIMEZONE));
+    } catch (err) {
+      throw new Refusal('server-files-invalid', messageOf(err));
+    }
+    if (layout.soleStore) await checkReselection(dataDir, recipe, [], hostEnv, options.scratchDir);
+    const again = inspectLayout(dataDir);
+    if (again.problem || again.snapshot !== layout.snapshot) throw new Refusal('layout-changed', `${dataDir} changed while the preflight ran`);
+    if (!sameInput(readInputFile(recipePath), recipeFile)) throw new Refusal('recipe-changed', `${recipePath} changed while the preflight ran`);
+    if (!sameInput(readServerFiles().servers, serverFiles.servers)) throw new Refusal('server-files-changed', 'mcpl-servers.json changed while the preflight ran');
+    checks.push({
+      name: 'host-isolation', ok: true, code: 'ok',
+      facts: { connectors: servers.length, ...(layout.soleStore ? { reselects: true } : {}) },
+      detail: `no memory bundle (data dir ${dataDir}); connectors: ${servers.map(({ id }) => id).join(', ') || 'none'}` +
+        (layout.soleStore ? '; sessions.json is missing, and a start would select the one store there again' : ''),
+    });
+    return { ok: true, recipePath, provider, checks };
+  } catch (err) {
+    const { code, facts } = err instanceof Refusal ? { code: err.code, facts: err.facts } : { code: 'admission-error' as const, facts: undefined };
+    checks.push({ name: 'host-isolation', ok: false, code, ...withFacts(facts), detail: messageOf(err) });
+    return { ok: false, recipePath, provider, checks };
+  }
+}
+
 async function runPreflight(options: PreflightOptions): Promise<PreflightResult> {
   const hostEnv = options.hostEnv ?? process.env;
   const recipePath = resolve(options.recipePath);
@@ -720,6 +760,12 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     // below as non-empty, never dereferenced.
     refuseWrittenGuidance(recipeFile.text);
     recipe = (await loadRecipeFileText(recipePath, recipeFile.text, { fetchSystemPrompt: false })).recipe;
+    if (options.admissionOnly && keepsNoBundle(recipe)) {
+      const fit = runningFit(recipe, process.env.MODEL || undefined);
+      if (fit.checked && !fit.fits) throw new Refusal('recipe-context-unfit', fit.refusal);
+      checks.push({ name: 'recipe', ok: true, code: 'ok', detail: `${recipe.name} (${recipePath}), without bundle-memory` });
+      return await admitWithoutBundle(recipe, recipePath, recipeFile, checks, options, hostEnv);
+    }
     refuseRecipeFault(recipe);
     if (recipe.agent.strategy?.type !== 'bundle-memory' && recipe.agent.strategy?.type !== WITH_SUMMARIES) {
       throw new Refusal('recipe-strategy',
