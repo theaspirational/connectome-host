@@ -25,6 +25,12 @@ import type { StandingWindow } from './types.js';
 const RAW_SHARE = 0.4;
 /** A Review starts at this share of them, so that it ends before the first of its messages is folded. */
 const REVIEW_SHARE = 0.9;
+/** The most of the room for messages that the agent itself may keep word for word. More leaves nothing to fold. */
+const MOST_RAW_SHARE = 0.7;
+/** The most that one message takes in the context, of the hard limit. A longer one is cut there; its Review and the history have it whole. */
+const MESSAGE_SHARE = 0.1;
+/** What a request for a summary may bring along of the summaries before it, and answer, of the hard limit. */
+const RECALL_SHARE = 0.2, ANSWER_SHARE = 0.1;
 
 type SelectOptions = Parameters<ContextStrategy['select']>[3];
 type Request = Parameters<BundleMemoryStrategy['admitAssembledRequest']>[0];
@@ -46,7 +52,8 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
   readonly memory: BundleMemoryStrategy;
   noteAnsweredRequest?: (receipt: AnsweredRequestReceipt) => void;
 
-  private readonly ownRecentWindow: boolean;
+  /** The messages kept word for word, as asked for. Undefined until the soft limit is known. */
+  private tail: number | undefined;
   private readonly contexts = new WeakMap<StrategyContext, StrategyContext>();
   private latest: StrategyContext | null = null;
   /** What the request that went out last was laid out as. */
@@ -58,7 +65,7 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
 
   constructor(private readonly coordinator: BundleMemoryCoordinator, model: string, options: AutobiographicalOptions, ownRecentWindow: boolean, now?: () => number) {
     super(options);
-    this.ownRecentWindow = ownRecentWindow;
+    if (ownRecentWindow) this.tail = this.config.recentWindowTokens;
     coordinator.foldsIntoSummaries = true;
     this.memory = now ? new BundleMemoryStrategy(coordinator, model, now) : new BundleMemoryStrategy(coordinator, model);
     this.memory.beside = {
@@ -68,11 +75,17 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
     if (this.memory.noteAnsweredRequest) this.noteAnsweredRequest = (receipt) => this.memory.noteAnsweredRequest!(receipt);
   }
 
-  /** What agent-framework cuts a tool's result at. A message in the context itself is never cut (register). */
+  /** What agent-framework cuts a tool's result at. */
   override get maxMessageTokens(): number { return this.coordinator?.config.maxMessageTokens ?? 0; }
 
   /** A long message stays one, as with Bundle Memory alone: a Review reads and settles it as it is stored. */
   override chunkIngressMessage(): null { return null; }
+
+  /** The base writes the note of a new topic under a system text of its own, and no request of this agent goes without its memory. */
+  protected override prepareCompressionRequest(request: Parameters<AutobiographicalStrategy['prepareCompressionRequest']>[0]) {
+    const pack = this.coordinator.pack(), { system } = request;
+    return super.prepareCompressionRequest(typeof system === 'string' && !system.includes(pack.trim()) ? { ...request, system: `${pack}\n\n${system}` } : request);
+  }
 
   /** The summaries are the agent's own, so they are written under its own system text. */
   private under(ctx: StrategyContext): StrategyContext {
@@ -88,11 +101,22 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
   override async initialize(ctx: StrategyContext): Promise<void> {
     this.latest = ctx;
     this.sent = [];
-    const limits = this.coordinator.contextLimits;
-    if (limits && !this.ownRecentWindow) this.config.recentWindowTokens = Math.round(limits.soft * RAW_SHARE);
+    this.fitToLimits();
     await this.memory.initialize(ctx);
     this.coordinator.bindStandingWindow(() => this.standingWindow());
     await super.initialize(this.under(ctx));
+  }
+
+  /** What follows from the two limits. Not again on a branch: the agent may have set its own share meanwhile. */
+  private fitToLimits(): void {
+    const { config, coordinator: { contextLimits: limits } } = this;
+    if (!limits) return;
+    this.tail ??= Math.round(limits.soft * RAW_SHARE);
+    config.recentWindowTokens = this.tail;
+    const most = (share: number, value: number | undefined) => Math.min(value || Infinity, Math.floor(limits.hard * share));
+    config.maxMessageTokens = most(MESSAGE_SHARE, this.coordinator.config.maxMessageTokens);
+    config.compressionRecallBudgetTokens = most(RECALL_SHARE, config.compressionRecallBudgetTokens ?? 100_000);
+    config.compressionMaxTokens = most(ANSWER_SHARE, config.compressionMaxTokens ?? 16_000);
   }
 
   override detach(): void {
@@ -138,6 +162,8 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
   }
 
   override checkReadiness(): ReadinessState {
+    // A turn that waited for a Review and has it goes on: it waits for no summary.
+    if (this.memory.heldTurnMayGo) return { ready: true };
     const summaries = super.checkReadiness(), review = this.memory.checkReadiness();
     if (review.ready) return summaries;
     if (summaries.ready) return { ...summaries, ...review };
@@ -156,7 +182,10 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
     const requestOverhead = opts?.requestOverhead ?? { system: this.coordinator.pack(), tools: this.latest?.tools ?? [] };
     const beside = this.price({ system: requestOverhead.system, tools: requestOverhead.tools as Request['tools'], messages: [] });
     const room = Math.max(1, softLimitUnder(limits, budget.maxTokens) - beside);
-    const limit = Math.max(this.memory.streamWindowTokens ?? budget.maxTokens, budget.maxTokens);
+    // A budget below the one in force is asked about before it is set.
+    const live = this.coordinator.getConfiguredContextLimitTokens();
+    const limit = live !== null && budget.maxTokens < live ? budget.maxTokens : Math.max(this.memory.streamWindowTokens ?? 0, budget.maxTokens);
+    this.config.recentWindowTokens = Math.min(this.tail!, Math.floor(room * MOST_RAW_SHARE));
     this.config.overBudgetGraceRatio = Math.max(0, limit / room - 1);
     return [{ ...budget, maxTokens: room + budget.reserveForResponse }, { ...opts, requestOverhead, requestLimitTokens: limit }];
   }
@@ -210,13 +239,21 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
 
   /** For a fork of the agent: the messages that the last request held word for word to its end, and all that it held before them. */
   private standingWindow(): StandingWindow {
-    const store = this.latest!.messageStore;
-    const whole = wholeRows(store, this.sent);
-    let from = this.sent.length;
-    while (from > 0 && whole.get(this.sent[from - 1]!.sourceMessageId ?? '') === from - 1) from--;
-    const first = store.getAll().find((m) => m.id === this.sent[from]?.sourceMessageId);
+    const { messageStore: store, contextLog } = this.latest!, rows = store.getAll();
     const { beside } = this.memory.getStandingWindow();
-    return { anchor: first?.sequence ?? this.memory.getAnchor(), opening: this.sent.slice(0, first ? from : 0), ...(beside !== undefined ? { beside } : {}) };
+    const from = (entries: readonly ContextEntry[]): StandingWindow | null => {
+      const whole = wholeRows(store, entries);
+      let at = entries.length;
+      while (at > 0 && whole.get(entries[at - 1]!.sourceMessageId ?? '') === at - 1) at--;
+      const first = rows.find((m) => m.id === entries[at]?.sourceMessageId);
+      return first ? { anchor: first.sequence, opening: entries.slice(0, at), ...(beside !== undefined ? { beside } : {}) } : null;
+    };
+    const last = from(this.sent);
+    if (last) return last;
+    // Nothing was sent since the start, or what was is undone: as the next request would be.
+    const entries = this.selectOwn(store, contextLog, { maxTokens: this.coordinator.getConfiguredContextLimitTokens() ?? 100_000,
+      reserveForResponse: this.coordinator.recipeReplyTokens ?? 0 }, { dryRun: true });
+    return from(entries) ?? { anchor: (rows.at(-1)?.sequence ?? -1) + 1, opening: entries, ...(beside !== undefined ? { beside } : {}) };
   }
 
   /** A turn waits for a Review by what the memory's window comes to, not by the context, which is folded to its limit. */
@@ -245,10 +282,22 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
     return memory.fits ? own : { ...own, fits: false, exhausted: true };
   }
 
-  override updateHotContextSettings(update: HotContextSettingsUpdate): HotContextSettingsStatus {
-    // Refused before anything of it is in force.
-    if (update.preparedWindowTokens !== undefined) this.memory.updateHotContextSettings({ preparedWindowTokens: update.preparedWindowTokens });
-    return super.updateHotContextSettings(update);
+  override getHotContextSettings(): HotContextSettingsStatus {
+    const { preparedWindowTokens: _own, ...own } = super.getHotContextSettings(), { prepared, preparedWindowTokens } = this.memory.getHotContextSettings();
+    return { ...own, ...(this.tail !== undefined ? { tailTokens: this.tail } : {}), prepared, ...(preparedWindowTokens !== undefined ? { preparedWindowTokens } : {}) };
+  }
+
+  /** A smaller budget is in force at the next compile, which folds to it, so nothing is prepared for it here. */
+  override updateHotContextSettings({ preparedWindowTokens, ...update }: HotContextSettingsUpdate): HotContextSettingsStatus {
+    const { tailTokens } = update, limits = this.coordinator.contextLimits;
+    if (tailTokens !== undefined && limits) {
+      const most = Math.floor(limits.soft * MOST_RAW_SHARE);
+      if (tailTokens > most) throw new Error(`tail_tokens can be ${most} at most: older messages are folded from ${limits.soft} tokens on, and the rest of that is for your memory, your tools and the summaries`);
+    }
+    if (preparedWindowTokens !== undefined) this.memory.updateHotContextSettings({ preparedWindowTokens });
+    super.updateHotContextSettings(update);
+    if (tailTokens !== undefined) this.tail = tailTokens;
+    return this.getHotContextSettings();
   }
 
   get streamWindowTokens(): number | undefined { return this.memory.streamWindowTokens; }

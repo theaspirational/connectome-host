@@ -31,8 +31,8 @@ const SOFT = 24_000, HARD = 60_000, REPLY = 2_000;
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 
-const reply = (n: number, text: string): Json[] => [
-  { type: 'message_start', message: { id: `msg_${n}`, type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } },
+const reply = (n: number, text: string, used: number): Json[] => [
+  { type: 'message_start', message: { id: `msg_${n}`, type: 'message', role: 'assistant', model: MODEL, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: used, output_tokens: 1 } } },
   { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
   { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
   { type: 'content_block_stop', index: 0 },
@@ -48,8 +48,8 @@ const kindOf = (body: Json): Kind => {
   return /Write the memory of events since|Output only the memory body/u.test(said) ? 'summary' : 'turn';
 };
 
-async function harness(opts: { nativeReview?: Json; options?: AutobiographicalOptions; review?: () => Json | undefined; summary?: () => string } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'bundle-with-summaries-'));
+async function harness(opts: { nativeReview?: Json; options?: AutobiographicalOptions; review?: () => Json | undefined; summary?: () => string; fail?: (kind: Kind) => boolean; dir?: string } = {}) {
+  const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'bundle-with-summaries-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const bundlePath = join(dir, 'bundle');
   for (const sub of ['dna', 'core', 'notes']) mkdirSync(join(bundlePath, sub), { recursive: true });
@@ -65,12 +65,14 @@ async function harness(opts: { nativeReview?: Json; options?: AutobiographicalOp
     if (new URL(req.url).hostname !== 'mock.invalid') throw new Error('unexpected host');
     const body = JSON.parse(await req.text()) as Json, kind = kindOf(body);
     sent.push({ kind, body });
+    if (opts.fail?.(kind)) return Response.json({ type: 'error', error: { type: 'overloaded_error', message: 'fictional' } }, { status: 529 });
+    const used = Math.round(context(body) - Number(body.max_tokens));
     const text = kind === 'summary' ? opts.summary?.() ?? `I remember stretch ${++summaries}.`
       : kind === 'review' ? JSON.stringify(opts.review?.() ?? (JSON.stringify(body.messages.at(-1)).includes('[Memory Review: private pass]')
         ? { action: 'lookup', summary: 's', candidates: ['boats'], queries: [{ text: 'boats' }], shows: [] }
         : { action: 'no_change', summary: 'covered', candidates: ['boats'] })) : `Answer ${sent.length}.`;
-    if (body.stream !== true) return Response.json({ id: `msg_${sent.length}`, type: 'message', role: 'assistant', model: MODEL, content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 100, output_tokens: 7 } });
-    return new Response(reply(sent.length, text).map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''),
+    if (body.stream !== true) return Response.json({ id: `msg_${sent.length}`, type: 'message', role: 'assistant', model: MODEL, content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: used, output_tokens: 7 } });
+    return new Response(reply(sent.length, text, used).map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''),
       { headers: { 'content-type': 'text/event-stream' } });
   }) as typeof fetch;
 
@@ -88,7 +90,7 @@ async function harness(opts: { nativeReview?: Json; options?: AutobiographicalOp
   coordinator.recipeContextTokens = HARD;
   const registry = emptyExtensionRegistry();
   registry.strategies.set(WITH_SUMMARIES, (ctx) => new BundleMemoryWithSummariesStrategy(coordinator, ctx.model,
-    { ...ctx.autobiographical(), maxMessageTokens: 0, minChunkCharsForLLM: 0, ...opts.options }, false) as never);
+    { ...ctx.autobiographical(), headWindowTokens: 0, minChunkCharsForLLM: 0, ...opts.options }, false) as never);
   const strategy = buildFrameworkStrategy(recipe, MODEL, 'UTC', registry, AGENT) as unknown as BundleMemoryWithSummariesStrategy;
   const reviewMemory: ReviewMemory = {
     async readNote() { return ''; },
@@ -118,13 +120,15 @@ async function harness(opts: { nativeReview?: Json; options?: AutobiographicalOp
     storePath: join(dir, 'store'), membrane, maintenanceIntervalMs: 0, modules: [memoryModule, inbox],
     agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, MODEL, strategy as never), contextBudgetTokens: HARD }],
   });
-  cleanups.push(() => fw.stop());
+  let stopped = false;
+  const stop = async () => { if (!stopped) { stopped = true; await fw.stop(); } };
+  cleanups.push(stop);
   memoryModule.setFramework(fw);
   fw.start();
   const cm = fw.getAgent(AGENT)!.getContextManager();
   const tick = async () => { for (let i = 0; i < 4; i++) { await fw.maintenanceTick(); await Bun.sleep(5); } };
   return {
-    sent, coordinator, strategy, cm, bundlePath, config, tick,
+    sent, coordinator, strategy, cm, bundlePath, config, tick, fw, stop, dir,
     of: (kind: Kind) => sent.filter((one) => one.kind === kind).map((one) => one.body),
     /** One ordinary turn, and the work that is due after it. */
     turn: async (content: string, work = true) => {
@@ -154,18 +158,21 @@ describe('Bundle Memory beside summaries', () => {
     expect(all.lastIndexOf('I remember stretch')).toBeLessThan(all.indexOf('Message-13:'));
     expect(all).toContain('Message-last');
     expect(all).not.toContain('Message-3:');
+    expect(all).not.toContain('Message-0:');
     expect(h.sent.every(({ body }) => !/timeline/iu.test(systemOf(body)) || !said(body).includes('notes/timeline/'))).toBe(true);
     expect(existsSync(join(h.bundlePath, 'notes/timeline'))).toBe(false);
   });
 
-  test('the summaries are written under the agent\'s own memory, and a core that changed meanwhile does not stop one', async () => {
+  test('the summaries are written under the agent\'s own memory', async () => {
     const h = await harness();
     for (let i = 0; i < 10; i++) await h.turn(words(380, `Message-${i}`));
     const written = h.of('summary');
     expect(written.length).toBeGreaterThan(0);
-    for (const body of written) expect(systemOf(body)).toContain('Fictional DNA');
-    const by = (system: string) => () => h.coordinator.guardRequest({ system }, Object.assign({}, { origin: undefined }) as never);
-    expect(by('no memory')).toThrow('Verified memory pack missing');
+    for (const body of written) {
+      expect(systemOf(body)).toContain('Fictional DNA');
+      expect(context(body)).toBeLessThan(HARD);
+    }
+    expect(() => h.coordinator.guardRequest({ system: 'no memory' }, {} as never)).toThrow('Verified memory pack missing');
   });
 
   test('a Review is sent over the context that the agent\'s last request already holds', async () => {
@@ -221,6 +228,72 @@ describe('Bundle Memory beside summaries', () => {
     const kept = h.cm.getAllMessages().filter((m) => m.sequence >= anchor);
     expect(kept.length).toBeGreaterThan(1);
     expect(JSON.stringify(opening)).not.toContain(JSON.stringify(kept[0]!.content).slice(1, 60));
+  });
+});
+
+const context = (body: Json) => (said(body).length + systemOf(body).length + JSON.stringify(body.tools ?? []).length) / 4 + Number(body.max_tokens);
+
+describe('an agent that must go on', () => {
+  test('after one message larger than its whole context: cut in the context, whole in its Review', async () => {
+    const h = await harness();
+    for (let i = 0; i < 4; i++) await h.turn(words(380, `Message-${i}`));
+    await h.turn(words(11_000, 'Giant'));
+    const next = await h.turn('And then?');
+    expect(said(next)).toContain('And then?');
+    for (const { body } of h.sent) expect(context(body)).toBeLessThan(HARD);
+  });
+
+  test('a turn held for a Review runs once that has ended, though the summaries wait for their provider', async () => {
+    let down = false;
+    const h = await harness({ fail: (kind) => down && kind === 'summary' });
+    down = true;
+    let i = 0;
+    const answered = () => said(h.of('turn').at(-1)!).includes(`Message-${i}:`);
+    for (; i < 24; i++) {
+      await h.turn(words(380, `Message-${i}`), false);
+      if (!answered()) break;
+    }
+    expect(h.strategy.memory.getLastOrdinaryAdmission()!.admitted).toBe(false);
+    for (let n = 0; n < 100 && !answered(); n++) await h.tick();
+    expect(answered()).toBe(true);
+  }, 20_000);
+
+  test('a budget or a tail that leaves no room is refused before it is in force, and a smaller budget that works is taken', async () => {
+    const h = await harness();
+    for (let i = 0; i < 8; i++) await h.turn(words(380, `Message-${i}`));
+    const set = (update: object) => (h.fw as unknown as { updateAgentRuntimeSettings(agent: string, update: object): unknown }).updateAgentRuntimeSettings(AGENT, update);
+    expect(() => set({ tailTokens: 70_000 })).toThrow(/tail_tokens can be 16800 at most/u);
+    expect(h.strategy.getHotContextSettings().tailTokens).toBe(9_600);
+    set({ tailTokens: 4_000 });
+    expect(h.strategy.getHotContextSettings().tailTokens).toBe(4_000);
+    set({ contextBudgetTokens: 40_000 });
+    for (let i = 8; i < 12; i++) await h.turn(words(380, `Message-${i}`));
+    expect(said(h.of('turn').at(-1)!)).toContain('Message-11:');
+    expect(h.coordinator.getConfiguredContextLimitTokens()).toBe(40_000);
+    // Opened again, as on another branch: the agent's own tail stays.
+    await h.cm.setStrategy(h.cm.getStrategy());
+    expect(h.strategy.getHotContextSettings().tailTokens).toBe(4_000);
+  });
+
+  test('after a restart a fork still starts from the whole conversation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bundle-with-summaries-'));
+    const first = await harness({ dir });
+    for (let i = 0; i < 14; i++) await first.turn(words(380, `Message-${i}`));
+    await first.stop();
+    const h = await harness({ dir });
+    const { anchor, opening } = h.coordinator.standingWindow();
+    expect(JSON.stringify(opening)).toContain('I remember stretch');
+    expect(h.cm.getAllMessages().filter((m) => m.sequence >= anchor).length).toBeGreaterThan(4);
+    expect(said(await h.turn('And then?'))).toContain('I remember stretch');
+  });
+
+  test('the note of a new topic is written under the agent\'s own memory', async () => {
+    const h = await harness();
+    for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`));
+    const { latest } = h.strategy as unknown as { latest: Parameters<typeof h.strategy.generateTransitionSummary>[0] };
+    expect(await h.strategy.generateTransitionSummary(latest)).toContain('Answer');
+    expect(systemOf(h.sent.at(-1)!.body)).toContain('Fictional DNA');
+    expect(systemOf(h.sent.at(-1)!.body)).toContain('transition summary');
   });
 });
 

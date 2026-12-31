@@ -5072,6 +5072,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
   }
 
+  /** A turn held for a Review can go: its episode is settled, and the next compile moves the window. */
+  get heldTurnMayGo(): boolean { return this.admissionPressure?.recompile === true && !this.activeReviewPromise; }
+
   checkReadiness(): ReadinessState {
     this.v1StallCheck();
     if (this.activeReviewPromise) {

@@ -180,7 +180,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     coordinator.timeZone = ctx.timeZone;
     if (!summaries) return new BundleMemoryStrategy(coordinator, ctx.model);
     if (!ctx.autobiographical) throw new Error(`The strategy "${WITH_SUMMARIES}" needs a newer connectome-host`);
-    return new BundleMemoryWithSummariesStrategy(coordinator, ctx.model, { ...ctx.autobiographical(), maxMessageTokens: 0 },
+    return new BundleMemoryWithSummariesStrategy(coordinator, ctx.model, { ...ctx.autobiographical(), headWindowTokens: Number(ctx.config.headWindowTokens ?? 0) },
       ctx.config.recentWindowTokens !== undefined);
   };
   api.registerStrategy('bundle-memory', strategyFor(false), { subagents: 'compacting' });
