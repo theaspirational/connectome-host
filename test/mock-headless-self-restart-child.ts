@@ -17,14 +17,17 @@ const mode = process.argv[2];
 if (!MODES.includes(mode)) throw new Error('Unknown self-restart fixture mode');
 const quiet = mode === 'quiet-exit' || mode === 'quiet-idle' || mode === 'text-exit';
 const blip = quiet && process.argv[3] === 'blip';
+const serverBlip = quiet && process.argv[3] === 'server-blip';
+// late-script-server-blip: the request comes after the host's idle, while --exit-when-idle counts its quiet from the script's end.
+const lateServerBlip = quiet && process.argv[3] === 'late-script-server-blip';
 const textQueued = quiet && process.argv[3] === 'text-queued';
 const textSlow = quiet && process.argv[3] === 'text-slow';
 // late-queue: once the test writes queue-go, an event sits on the queue until it writes release-queue.
 const lateQueue = quiet && process.argv[3] === 'late-queue';
 // With FIXTURE_HOLD_UNTIL_RELEASED=1, the hold lasts from the turn's end until the test writes release-hold.
 const untilReleased = process.env.FIXTURE_HOLD_UNTIL_RELEASED === '1';
-const hold = mode === 'cancel-in-wait' ? 'turn' : quiet && (process.argv[3] === 'none' || blip || textQueued || textSlow || lateQueue || mode === 'text-exit')
-  ? undefined : process.argv[3];
+const hold = mode === 'cancel-in-wait' ? 'turn' : quiet && (process.argv[3] === 'none' || blip || serverBlip || textQueued || textSlow || lateQueue || mode === 'text-exit')
+  ? undefined : lateServerBlip ? 'late-script' : process.argv[3];
 if ((mode === 'held' || (quiet && hold !== undefined)) && !HOLDS.includes(hold!)) throw new Error('Unknown self-restart fixture hold');
 const dataDir = process.env.DATA_DIR!;
 const holdEntered = (): void => {
@@ -163,6 +166,14 @@ const startTurn = () => {
         quietAt(Date.now());
         turnWorkAt(Date.now());
       }, 100);
+    }
+    if (serverBlip || lateServerBlip) {
+      // Midway through the quiet, so an idle or exit that didn't count from it comes well under 500 ms after it.
+      setTimeout(() => {
+        trace({ type: 'mcpl:inference_start', serverId: 'asker', featureSet: 'summary', model: 'mock', stream: false });
+        trace({ type: 'mcpl:inference_fail', serverId: 'asker', model: 'mock', error: 'fixture', streamed: false });
+        quietAt(Date.now());
+      }, lateServerBlip ? 1500 : 250);
     }
     if (mode === 'cancel-in-wait') setTimeout(() => selfRestart.cancel(), 800);
     if (mode === 'arm-after-idle') setTimeout(arm, 1500);

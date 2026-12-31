@@ -42,6 +42,10 @@ whileWritten('keep-working', () => {
   trace({ type: 'inference:started', agentName: 'fixture' });
   trace({ type: 'inference:completed', agentName: 'fixture' });
 });
+whileWritten('keep-asking', () => {
+  trace({ type: 'mcpl:inference_start', serverId: 'asker', featureSet: 'summary', model: 'mock', stream: false });
+  trace({ type: 'mcpl:inference_complete', serverId: 'asker', model: 'mock', inputTokens: 1, outputTokens: 1, streamed: false });
+});
 whenWritten('arm-restart', () => {
   selfRestart.arm(dataDir, { requestedAt: new Date().toISOString(), reason: 'fixture', requestedBy: 'fixture' });
   mark('restart-armed');

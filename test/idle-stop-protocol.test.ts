@@ -48,6 +48,8 @@ test('the framework reads quiet only when each count it reads is there and zero;
   expect(() => frameworkIdleStopBlocker(health({ pendingRequests: undefined }))).toThrow('pendingRequests isn\'t a count');
   expect(() => frameworkIdleStopBlocker(health({ agents: [{ turnAlive: false, retrying: null, budgetHold: null }] }))).toThrow('providerAdmission');
   expect(() => frameworkIdleStopBlocker({ ...quiet(), getQueueDepth: () => Number.NaN })).toThrow('queue depth');
+  expect(frameworkIdleStopBlocker({ ...quiet(), inferenceRouter: { running: new Set(['a request']) } })).toBe('server-inference');
+  expect(() => frameworkIdleStopBlocker({ ...quiet(), inferenceRouter: {} })).toThrow('the running server inferences isn\'t a count');
   const [agent] = quiet().healthSnapshot().agents as Array<Record<string, unknown>>;
   expect(frameworkIdleStopBlocker(health({ agents: [{ ...agent, turnAlive: undefined }] }))).toBe('turn');
   expect(frameworkIdleStopBlocker(health({ agents: [{ ...agent, retrying: { attempt: 2 } }] }))).toBe('retry');

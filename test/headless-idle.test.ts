@@ -209,6 +209,12 @@ test.concurrent('a turn that starts and ends between two of the host\'s polls st
   await exitAfterQuiet('blip');
 }, 15_000);
 
+test.concurrent('an MCPL server\'s inference request that starts and fails between two of the host\'s polls starts the quiet\'s 500 ms again', async () => {
+  await idleAfterQuiet('server-blip');
+  await exitAfterQuiet('server-blip');
+  await exitAfterQuiet('late-script-server-blip');
+}, 15_000);
+
 test.concurrent('ready tells a client connecting whether the host has said idle since its last inference started', async () => {
   const { dir, child, closed } = start('quiet-idle', 'none');
   try {

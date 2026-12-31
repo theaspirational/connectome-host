@@ -140,24 +140,26 @@ test.concurrent('a host that never ran a turn stops once it has been quiet for 5
   }
 }, 20_000);
 
-test.concurrent('work traced again and again keeps the host from stopping: it answers busy, not-yet-quiet, and keeps serving', async () => {
-  const host = start();
-  try {
-    await host.listening();
-    host.write('keep-working');
-    await Bun.sleep(700);
-    for (let i = 0; i < 3; i++) {
-      expect((await ask(host)).reply).toEqual({ v: 1, id: 'req1', result: 'busy', reason: 'not-yet-quiet' });
-      await Bun.sleep(200);
+for (const [working, what] of [['keep-working', 'work'], ['keep-asking', 'an MCPL server\'s short inference request']] as const) {
+  test.concurrent(`${what} traced again and again keeps the host from stopping: it answers busy, not-yet-quiet, and keeps serving`, async () => {
+    const host = start();
+    try {
+      await host.listening();
+      host.write(working);
+      await Bun.sleep(700);
+      for (let i = 0; i < 3; i++) {
+        expect((await ask(host)).reply).toEqual({ v: 1, id: 'req1', result: 'busy', reason: 'not-yet-quiet' });
+        await Bun.sleep(200);
+      }
+      expect(host.stopCalls()).toBe(0);
+      unlinkSync(join(host.dir, working));
+      expect((await askOnceQuiet(host)).reply).toMatchObject({ result: 'closed' });
+      expect(await host.closed).toEqual({ code: 0, signal: null });
+    } finally {
+      await host.finish();
     }
-    expect(host.stopCalls()).toBe(0);
-    unlinkSync(join(host.dir, 'keep-working'));
-    expect((await askOnceQuiet(host)).reply).toMatchObject({ result: 'closed' });
-    expect(await host.closed).toEqual({ code: 0, signal: null });
-  } finally {
-    await host.finish();
-  }
-}, 20_000);
+  }, 20_000);
+}
 
 test.concurrent('each kind of work in flight is answered busy with its own reason, and none of them stops the host', async () => {
   const host = start();

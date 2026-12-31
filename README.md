@@ -254,20 +254,18 @@ such request is refused, and the log says so once per server.
 ```
 
 A request names one of the server's feature sets. Its model is the
-`byFeature` entry for that name, else the first `wildcards` pattern that
-matches it (`*` stands for exactly one dot-separated segment), else
-`default`. Each key is optional, and a request that none of them gives a
-model is refused. A model name that is blank or not a string, or a key other
-than these three, stops the load, naming it.
+`byFeature` entry for that name, else that of the first matching pattern in
+`wildcards`, in JavaScript object-key order (integer-index keys first), else
+`default`. In a pattern, `*` stands for exactly one dot-separated segment. Each
+key is optional, and a request that none of them gives a model is refused. A
+model name that is blank or not a string, or a key other than these three,
+stops the load, naming it.
 
-These requests go to this host's own provider (`agent.provider`) with its
-credentials, so **whatever a server asks for is charged to this host's account,
-or to its subscription's quota**, and the models must be ones that provider
-serves. The entries go by feature set, not by server: any server granted
-`inferenceRequest`, as each one that advertises it is by default, can use an
-entry by asking under a feature set of that name. So leaving `default` out
-limits the names, not the servers. A server the agent deployed itself is always
-denied. To deny another:
+Routed calls use the host's provider (`agent.provider`) and **can incur charges
+or consume subscription quota**. Choose models that provider serves. By default,
+servers advertising `inferenceRequest` get it, except agent deployments. Any
+granted server can use a route matching an enabled feature set, so leaving
+`default` out limits the names, not the servers. To deny a server:
 
 - If `mcpl-servers.json` doesn't define its id, add
   `"disabledCapabilities": ["inferenceRequest"]` to its recipe entry.
@@ -279,10 +277,13 @@ denied. To deny another:
 Either way, the feature sets that use inference are turned off altogether, with
 whatever else they do, such as pushing events.
 
-The prompt goes through the resident's own formatter (`agent.formatter`), so the
-model doesn't get a server's messages word for word. The `native` formatter
-starts each user message with `user: `, and sends the server's `assistant`
-messages as text in a user turn, unless the resident is named `assistant`.
+The prompt goes through the same formatter as the resident's own, so the model
+may not get a server's messages word for word, or in the roles it gave them.
+With the `native` formatter, the speaker matching the resident's name becomes
+the assistant. Normally both speakers appear as labelled text in a user turn. A
+resident named `assistant` preserves the roles; one named `user` reverses them.
+The `openai-responses` and `openai-codex` providers go by the same rule, but
+send the text without labels.
 
 ### Prose routing
 

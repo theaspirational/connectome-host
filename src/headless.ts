@@ -608,6 +608,11 @@ export async function runHeadless(
         silentStream = (event as { silent?: unknown }).silent === true;
         roundOpen = !silentStream;
       }
+    } else if (t === 'mcpl:inference_start') {
+      // Not a turn. Its start restarts the quiet, since a poll sees only a request still running, not one that ended before it.
+      idleSince = 0;
+      exitSince = 0;
+      idleStopQuietSince = 0;
     } else if (t === 'inference:tokens' && agentName === primaryAgentName) {
       const { content, blockType } = event as { content?: string; blockType?: string };
       if (blockType === 'text') currentSpeech = content === '' ? '' : currentSpeech + (content ?? '');
@@ -1193,7 +1198,6 @@ export async function runHeadless(
     if (app.credentials?.actionInFlight() === true) return busy('credential');
     const subagents = subagentModule()?.getConcurrencyStatus();
     if (subagents && (subagents.active > 0 || subagents.queued > 0)) return busy('subagent');
-    if (serverInferencesRunning(app.framework) > 0) return busy('server-inference');
     const agents = app.framework.getAllAgents();
     if (!agents.some((agent) => agent.name === primaryAgentName)) return { result: 'refused', reason: 'no-resident' };
     if (agents.some((agent) => agent.state.status !== 'idle')) return busy('turn');

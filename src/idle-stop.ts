@@ -202,6 +202,7 @@ export interface IdleStopFramework {
   healthSnapshot(): Record<string, unknown>;
   getContextMaintenanceSnapshot(): ContextMaintenanceSnapshot;
   readonly eventGate?: unknown;
+  readonly inferenceRouter?: { running?: { size?: unknown } } | null;
 }
 
 const WAKES_THAT_DONT_BLOCK = new Set<unknown>(['heartbeat', 'reminder', 'sleep-end']);
@@ -239,6 +240,7 @@ export function frameworkIdleStopBlocker(framework: IdleStopFramework): IdleStop
   if (count(host.backgroundScripts, 'backgroundScripts') > 0) return 'script';
   if (count(host.deferredWrites, 'deferredWrites') > 0) return 'deferred-writes';
   if (count(framework.getQueueDepth(), 'queue depth') > 0) return 'queue';
+  if (framework.inferenceRouter && count(framework.inferenceRouter.running?.size, 'the running server inferences') > 0) return 'server-inference';
 
   const health = record(framework.healthSnapshot(), 'health snapshot');
   if (count(health.pendingRequests, 'pendingRequests') > 0) return 'pending-requests';
