@@ -809,6 +809,21 @@ standard `tool_calls` format, so the endpoint must support function calling
 for tool-using recipes. Provider-side prompt caching and cache accounting
 depend on what the endpoint reports.
 
+Some gateways need a header of their own on every request, such as OpenCode
+Go's `x-opencode-session`. `agent.extraHeaders` adds them:
+
+```json
+"extraHeaders": {
+  "x-opencode-session": "my-agent",
+  "x-tenant-key": "${TENANT_KEY}"
+}
+```
+
+Write a secret as `${VAR}`, so that it stays in `.env` and out of the recipe.
+The host sets `Authorization` (from `OPENAI_COMPATIBLE_API_KEY`) and
+`Content-Type` itself: a recipe that names either here is refused, and so is
+one that sets `extraHeaders` with any other provider.
+
 ### Other providers
 
 | `agent.provider` | Credentials | Notes |

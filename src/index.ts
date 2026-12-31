@@ -1164,6 +1164,7 @@ async function main() {
         baseURL: recipe.agent.baseUrl!,
         apiKey: config.openaiCompatibleApiKey || undefined,
         providerName: 'openai-compatible',
+        extraHeaders: recipe.agent.extraHeaders,
       })
     : undefined;
   const openrouterAdapter = provider === 'openrouter'

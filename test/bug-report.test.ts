@@ -105,6 +105,7 @@ function canaryRecipe(model = `${CANARY}-finetune`) {
       provider: 'openai-compatible',
       model,
       baseUrl: `https://${CANARY}.example/v1`,
+      extraHeaders: { [`x-${CANARY}`]: CANARY },
       systemPrompt: `You are ${CANARY}.`,
       maxTokens: 8192,
       contextBudgetTokens: 150000,

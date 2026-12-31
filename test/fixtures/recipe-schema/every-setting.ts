@@ -179,7 +179,9 @@ export const variants: Readonly<Record<string, readonly Edit[]>> = {
   codeExecutionOff: [['codeExecution.enabled', false]],
   forksReader: [['subconscious', { enabled: true, reader: 'forks', model: 'm', voice: 'v', allowChannelSpeech: false, forkIdleTimeoutMs: 1000 }]],
   noReader: [['subconscious.reader', DELETE]],
-  openaiCompatible: [['agent.provider', 'openai-compatible'], ['agent.baseUrl', 'http://localhost:11434/v1']],
+  openaiCompatible: [
+    ['agent.provider', 'openai-compatible'], ['agent.baseUrl', 'http://localhost:11434/v1'], ['agent.extraHeaders', { 'x-session': 's' }],
+  ],
   openaiResponses: [['agent.provider', 'openai-responses'], ['modules.retrieval.reasoningEffort', 'low']],
   conversations: [
     ['agent.proseRouting', 'locus'], ['agent.proseLock', DELETE],

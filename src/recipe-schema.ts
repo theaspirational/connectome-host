@@ -774,6 +774,21 @@ function httpUrl(text: string): boolean {
   }
 }
 
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+const HOST_HEADERS: ReadonlyMap<string, string> = new Map([
+  ['authorization', 'the host builds it from OPENAI_COMPATIBLE_API_KEY, so put the key there'],
+  ['content-type', 'every request is JSON, and the host says so itself'],
+]);
+
+/** What is wrong with one of agent.extraHeaders. It never quotes the value, which may be a secret. */
+function headerFault(name: string, value: string): string | undefined {
+  if (!HEADER_NAME.test(name)) return "isn't a valid HTTP header name";
+  const own = HOST_HEADERS.get(name.toLowerCase());
+  if (own !== undefined) return `can't be set there: ${own}`;
+  return HEADER_VALUE.test(value) ? undefined : 'has a value that HTTP headers can\'t carry, such as one with a line break';
+}
+
 function validTimeZone(zone: string): boolean {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: zone }).format(new Date(0));
@@ -806,6 +821,14 @@ const agentShape = {
    * too — there is no sensible default model for an arbitrary endpoint.
    */
   baseUrl: textWhere('an absolute http(s) URL', httpUrl).optional(),
+  /**
+   * Extra HTTP headers, name to value, on every model request, e.g. a routing
+   * or tenancy header that a gateway requires. Only with
+   * `provider: 'openai-compatible'`, rejected with any other provider. The
+   * host sets Authorization and Content-Type itself, so they are refused. A
+   * value may be a secret: write it as `${VAR}`, and don't print it.
+   */
+  extraHeaders: mapOf(text(), 'an object of header names and values').optional(),
   /** Message formatter. 'native' (default) = structured user/assistant turns.
    * 'anthropic-xml' = classic prefill format ("participant: text" runs, XML
    * tools) — for migrating prefill-era bots (chapterx borgs) with their exact
@@ -1080,6 +1103,16 @@ const agent: z.ZodType<AgentShape> = z.looseObject(agentShape, takes('an object'
           a.provider === undefined ? '"anthropic"' : show('provider', a.provider)}); ` +
           'other providers take their endpoint from ANTHROPIC_BASE_URL / OPENAI_BASE_URL / BEDROCK_BASE_URL / CODEX_BASE_URL / OPENROUTER_BASE_URL.'
         : undefined),
+    rule<AgentShape>(['provider', 'extraHeaders'], (a) =>
+      a.provider !== 'openai-compatible' && a.extraHeaders !== undefined
+        ? ({ show }) => `Recipe agent.extraHeaders only applies to agent.provider 'openai-compatible' (got provider ${
+          a.provider === undefined ? '"anthropic"' : show('provider', a.provider)}).`
+        : undefined),
+    rule<AgentShape>(['extraHeaders'], (a) =>
+      Object.entries(a.extraHeaders ?? {}).flatMap(([name, value]) => {
+        const fault = headerFault(name, value);
+        return fault === undefined ? [] : [() => `Recipe agent.extraHeaders: ${JSON.stringify(name)} ${fault}.`];
+      })),
   );
 
 const nonEmptyPatterns = (phrase: string) => listOf(nonEmptyText(), phrase);
