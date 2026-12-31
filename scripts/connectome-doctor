@@ -108,28 +108,38 @@ for a in argv:
 
 
 def install_here():
-    """The current directory and its unit, when it holds an install that setup made or a checkout of the host.
+    """The current directory, its unit and its data directory, when it holds an install that setup made or a checkout.
 
-    The unit is the one that connectome service install writes, or None for a checkout."""
+    The unit is the one that connectome service install writes, and the data directory the one that setup recorded.
+    Each is None where there's no such thing, as for a checkout."""
     try:
         here = os.getcwd()
-        if os.path.isdir(os.path.join(here, "connectome-host", "current")):
+        here.encode("utf-8")  # a name that isn't UTF-8 fails here, where the usage says what to do, and not in a print
+        record = os.path.join(here, "connectome-host", "install.json")
+        if os.path.exists(record):
+            with open(record, encoding="utf-8") as f:
+                recorded = json.load(f)["dataDir"]
+            if not os.path.isabs(recorded):
+                return None, None, None
             slug = re.sub(r"[^a-z0-9]+", "-", os.path.basename(here).lower()).strip("-")
-            return here, f"connectome-{slug}.service"
+            return here, f"connectome-{slug}.service" if slug else None, recorded
         with open(os.path.join(here, "package.json"), encoding="utf-8") as f:
-            return (here if json.load(f).get("name") == "@animalabs/connectome-host" else None), None
-    except (OSError, ValueError, AttributeError):
-        return None, None
+            return here if json.load(f)["name"] == "@animalabs/connectome-host" else None, None, None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None, None
 
 
 install_dir = os.path.expanduser(args[0] if args else "~/mythos-cm")
 unit = args[1] if len(args) > 1 else None
-if not args and not os.path.isdir(install_dir):
-    install_dir, unit = install_here()
+detected = not args and not os.path.isdir(install_dir)
+if detected:
+    install_dir, unit, recorded = install_here()
     if install_dir is None:
         print("connectome-doctor: name the install to check: there's no ~/mythos-cm, and the current directory holds "
-              "no install\nusage: connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]", file=sys.stderr)
+              "no install or checkout that this script can read\n"
+              "usage: connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]", file=sys.stderr)
         sys.exit(2)
+    data_dir = data_dir or recorded
 if unit is None:
     base = os.path.basename(install_dir.rstrip("/")).replace("-cm", "")
     unit = f"{base}-agent.service"
@@ -142,32 +152,60 @@ print("=" * 72)
 
 unit_q = shlex.quote(unit)
 SYSTEMCTL = {"user": "systemctl --user", "system": "systemctl"}
+about = {}  # what each manager says of the unit
 
 
 def ask_manager(manager):
-    """The unit's properties from systemd's user or system manager, {} when it has no such unit, or None and why not."""
+    """The unit's properties from systemd's user or system manager, {} when it has none for this install, or None when it
+    can't be asked."""
     text, why = run(f"{SYSTEMCTL[manager]} show {unit_q} -p LoadState -p ActiveState -p SubState -p NRestarts "
-                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError")
-    if text is None:
-        return None, why
-    shown = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User")
+    shown = dict(line.split("=", 1) for line in (text or "").splitlines() if "=" in line)
     if "ActiveState" not in shown:
-        return None, "it gave no state"
-    # A unit whose file was removed is not-found too: while it still runs it's read, but it can't be started again.
-    if shown.get("LoadState") == "not-found" and not liveness(shown):
-        return {}, None
-    return shown, None
+        about[manager] = f"can't be asked ({why or 'it gave no state'})"
+        return None
+    if shown.get("LoadState") == "not-found" and shown["ActiveState"] == "inactive":
+        about[manager] = "has none"
+        return {}
+    where = shown["runs in"] = working_directory(manager, shown)
+    about[manager] = f"has one that is {shown['ActiveState']}, with the working directory {where}"
+    # A user unit of an INSTALL_DIR that was given is read wherever it runs, as it always was.
+    return shown if runs_here(shown) or manager == "user" and not detected else {}
 
 
-def liveness(shown):
-    return {"active": 2, "reloading": 2, "refreshing": 2, "inactive": 0, "failed": 0}.get(shown["ActiveState"], 1)
+def working_directory(manager, shown):
+    """Where the unit runs: systemctl show gives one that may be missing as !/x, and the system's default, /, as nothing."""
+    where = shown.get("WorkingDirectory", "").lstrip("!") or ("/" if manager == "system" else "~")
+    if where == "~" and manager == "system":
+        where += shown.get("User") or "root"
+    return os.path.expanduser(where)
 
 
-asked = {manager: ask_manager(manager) for manager in SYSTEMCTL}
-found_in = sorted((m for m in asked if asked[m][0]), key=lambda m: -liveness(asked[m][0]))  # on a tie, the user's first
-unasked = [f"the {m} manager can't be asked ({why})" for m, (shown, why) in asked.items() if shown is None]
-manager = found_in[0] if found_in else None
-props = asked[manager][0] if manager else {}
+def serves(shown):
+    return bool(shown) and shown["ActiveState"] in ("active", "reloading", "refreshing")
+
+
+def runs_here(shown):
+    """Whether the unit is known to run in INSTALL_DIR or below it."""
+    try:
+        here = os.path.realpath(install_dir)
+        return os.path.isabs(shown["runs in"]) and os.path.commonpath([here, os.path.realpath(shown["runs in"])]) == here
+    except OSError:  # a relative path, run from a directory that's gone
+        return False
+
+
+# A system unit of this install is read where the user has none, or it serves and the user's here doesn't, or neither
+# serves and the user's can't be started or isn't this install's.
+user = ask_manager("user")
+system = {} if serves(user) and runs_here(user) else ask_manager("system")
+if system and (not user or serves(system)
+               or not serves(user) and (user.get("LoadState") != "loaded" or not runs_here(user))):
+    manager, props = "system", system
+elif user:
+    manager, props = "user", user
+else:
+    manager, props = None, {}
+unasked = user is None or system is None
 systemctl = SYSTEMCTL.get(manager)
 journalctl = "journalctl --user" if manager == "user" else "journalctl"
 
@@ -183,26 +221,31 @@ if manager:
     col = C_GRN if active == "running" or active == "active" else C_RED
     print(f"service    : {col}{active}/{props.get('SubState','?')}{C_OFF}  {manager} unit  pid={pid}  "
           f"started {age(start_ts)}  restarts={props.get('NRestarts','?')}")
+    other = "; ".join(f"the {m} manager {said}" for m, said in about.items() if m != manager and said != "has none")
+    if other:
+        print(f"             {C_DIM}{other}{C_OFF}")
     if active not in ("active", "running"):
-        warn(f"service is {active} — start it: {systemctl} start {unit}")
-    for other in found_in[1:]:
-        state = asked[other][0]["ActiveState"]
-        print(f"             a {other} unit of the same name is {state}; this report is about the {manager} unit")
-        if liveness(props) and liveness(asked[other][0]):
-            warn(f"a {other} unit named {unit} is {state} too, so two hosts may run on the same data: "
-                 f"see {SYSTEMCTL[other]} status {unit}")
-    for why in unasked:
-        print(f"             {C_DIM}{why}, so a unit of the same name there isn't ruled out{C_OFF}")
-elif unasked:
-    no_unit = "; ".join([f"the {m} manager has no unit of that name" for m, (shown, _) in asked.items()
-                         if shown is not None] + unasked)
-    print(f"service    : {C_RED}not known{C_OFF}  ({no_unit})")
-    warn(f"{unit}'s state isn't known: {no_unit}")
+        load = props.get("LoadState", "loaded")
+        if active not in ("inactive", "failed"):
+            warn(f"service is {active}: systemd is changing its state, so run this check again in a minute, and if it stays "
+                 f"so, see {systemctl} status {unit_q}")
+        elif load != "loaded":
+            warn(f"service is {active}, and its unit is {load}, so it can't be started as it is: "
+                 f"see {systemctl} status {unit_q}")
+        elif other:
+            warn(f"service is {active}, but {other}: make sure that no host runs or starts there before "
+                 f"you start this one with {systemctl} start {unit_q}")
+        else:
+            warn(f"service is {active} — start it: {systemctl} start {unit_q}")
 else:
-    no_unit = f"no unit named {unit} in the user or the system manager"
-    print(f"service    : {C_RED}{no_unit}{C_OFF}")
-    warn(f"{no_unit} — name the host's unit after INSTALL_DIR; another user's own unit is seen only when that user "
-         "runs this script")
+    no_unit = f"{unit}'s state isn't known" if unasked else f"no {unit} was found for this install"
+    found = f"{no_unit}: " + "; ".join(f"the {m} manager {said}" for m, said in about.items())
+    print(f"service    : {C_RED}{found}{C_OFF}")
+    warn(f"{found} — " + (
+        "run this script where each manager answers, such as in a login of the user whose unit it is" if unasked else
+        f"to check a host in another directory, give that directory as INSTALL_DIR and {unit} as UNIT"
+        if any("directory" in said for said in about.values()) else
+        "give the host's unit as UNIT, after INSTALL_DIR; another user's own unit is seen only when that user runs this script"))
 if start_ts and NOW - start_ts < 300:
     warn(f"service started only {age(start_ts)} — recent restart/crash?")
 
@@ -267,26 +310,13 @@ def journal_entries(text):
     return entries
 
 
-
-
-def unseen_journal():
-    """Why this user can't see a system unit's journal lines, or None. journalctl says so only in a hint that -q drops."""
-    try:
-        r = subprocess.run(f"{journalctl} -u {unit_q} --no-pager -n 1", shell=True, capture_output=True, encoding="utf-8",
-                           errors="replace", timeout=15)
-    except Exception:
-        return None
-    if "not seeing messages from" not in r.stderr:
-        return None
-    return "this user may not read the system journal: run this script as root or as a member of the systemd-journal group"
-
-
 last_entry, last_error = (None, no_unit) if no_unit else run(
     f"{journalctl} -u {unit_q} -q --no-pager -n 1 -o short-unix")
 jts = (journal_entries(last_entry) or [(None, None)])[-1][0]
 hidden = None
 if manager == "system" and last_error is None and (jts is None or (start_ts is not None and jts < start_ts)):
-    hidden = last_error = unseen_journal()
+    # journalctl shows a user without rights to the system journal no lines, and exits 0. With --system it fails.
+    hidden = last_error = run(f"journalctl --system -u {unit_q} -q --no-pager -n 1")[1]
 journal_text, search_error = "", None
 if last_error is None and start_ts is None:
     search_error = "the unit's start time isn't known"

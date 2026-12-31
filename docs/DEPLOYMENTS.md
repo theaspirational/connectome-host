@@ -208,8 +208,9 @@ under the working directory):
   example launchd's `StandardOutPath` and `StandardErrorPath` (such as
   `data/launchd-stdout.log` and `launchd-stderr.log`), a unit's
   `StandardError=append:…/service-stderr.log`, or else
-  `journalctl --user -u <unit>`. Those file names are conventions of the plist
-  or the unit, and the host does not create them. `--headless` sends
+  `journalctl --user -u <unit>` (for a system unit, `journalctl -u <unit>`).
+  Those file names are conventions of the plist or the unit, and the host does
+  not create them. `--headless` sends
   `process.stdout.write` and `process.stderr.write` to `data/headless.log`,
   beside `headless.pid` and `ipc.sock`. But `console.*`, which in headless
   mode is the host's own, bypasses those methods and writes to the
@@ -279,15 +280,20 @@ under the working directory):
   episode.
 - **`scripts/connectome-doctor [--data-dir DIR] [INSTALL_DIR] [UNIT]`** answers
   "why isn't the agent responding?" in one run. It needs python3 and systemd.
-  It looks for `UNIT` in the user's and the system's systemd manager, and its
-  `service` line says which has it. If both do, it reads the running one (the
-  user's, where neither or both run) and mentions the other. The system
+  It asks the user's systemd manager for `UNIT`, and the system's too unless
+  the user's runs it in `INSTALL_DIR`. The `service` line says whose unit it
+  reads, and the line below it what the other manager has. It reads a system
+  unit only if its working directory is `INSTALL_DIR` or below it. It advises
+  starting a stopped unit only where that can work, and says what to check
+  first if the other manager has one too, or can't be asked. Reading the system
   journal can need root or the `systemd-journal` group, and the script says so
-  when it does. Without `INSTALL_DIR`, it reads `~/mythos-cm` where that
-  exists, and otherwise the current directory, if that holds an install or a
-  checkout. Without `UNIT`, it takes `<name>-agent.service`, from
-  `INSTALL_DIR`'s name less any `-cm`; for an install it finds in the current
-  directory, it takes the unit that `connectome service install` writes.
+  when it can't be read. Without `INSTALL_DIR`, it reads `~/mythos-cm` where
+  that exists, and otherwise the current directory, if that holds an install or
+  a checkout. Without `UNIT`, it takes `<name>-agent.service`, from
+  `INSTALL_DIR`'s name less any `-cm`. For an install it finds in the current
+  directory, it takes the unit that `connectome service install` writes. The
+  system unit in [webui-deployment.md](./webui-deployment.md) is read with
+  `scripts/connectome-doctor /opt/connectome-host connectome-host.service`.
   It prints the service's state, the disk of the data
   directory (and the install's, if that's another), a ladder of when each
   pipeline stage was last seen (discord event → chronicle ingest →
@@ -325,9 +331,10 @@ under the working directory):
   `SIGUSR2` only to a host whose `/proc/PID/status` says that it catches the
   signal. A host that hasn't built its framework yet has no listener, and the
   signal's default action would end it. The script waits up to 5 s for the
-  host's `[diagnostics]` line. `--data-dir` names the host's data directory,
-  `INSTALL_DIR/data` when left out. The ladder cuts a message's preview at 40
-  characters, a model call's error at 80, and each line of its recent failures
+  host's `[diagnostics]` line. `--data-dir` names the host's data directory.
+  Left out, it's `INSTALL_DIR/data`, or for an install found in the current
+  directory, the one that setup recorded. The ladder cuts a message's preview
+  at 40 characters, a model call's error at 80, and each line of its recent failures
   at 150. It quotes whole the line of a reply whose delivery failed or wasn't
   confirmed, and hides nothing.
 
