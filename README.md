@@ -1255,9 +1255,10 @@ the web UI, its server outlives the agent by design, so the process keeps
 running, with no agent data behind the page, until interrupted.
 
 In readline mode on Linux, SIGTERM, SIGINT or SIGHUP stops the agent, its MCPL
-servers and its fleet children, within 30 s, and then ends the host by that
-signal. An ignored SIGHUP, as under `nohup`, stays ignored. On other systems a
-host can't tell whether a signal is ignored, so there these signals end it at
+servers and its fleet children, within 30 s unless the terminal has stopped
+reading, and then ends the host by that signal. An ignored SIGHUP, as under
+`nohup`, stays ignored. On other systems a host can't tell whether a signal is
+ignored, so there it doesn't listen for any: one that isn't ignored ends it at
 once.
 
 `--audit-stores [--recipe <recipe>] <data directory>…`, given first and in

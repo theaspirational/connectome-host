@@ -56,8 +56,8 @@ export function hearStopSignals(): StopSignals {
     for (const terminal of terminals) terminal.off('error', lost);
     if (heard === null) return;
     const signal = heard;
-    // Last of the exit handlers, which kill the fleet children that are left. The code is for a signal that something
-    // else in the process still listens for.
+    // Last of the exit handlers, which kill the fleet children that are left. The code is for where the signal
+    // doesn't end it: something else still listens for it, or the host is a container's first process.
     process.once('exit', () => { process.kill(process.pid, signal); });
     process.exit(128 + NUMBERS[signal]);
   };
