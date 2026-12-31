@@ -13,12 +13,13 @@ import { execFile } from 'node:child_process';
  *  Bun, which the host and its children run in, reaches a socket whose path is
  *  past the system's limit (108 bytes on Linux, 104 on macOS). Node doesn't:
  *  22 cuts the path short, and 24 answers EINVAL. So the probe connects to the
- *  socket's name from inside its directory. */
+ *  socket's name from inside its directory, given as `path` because connect()
+ *  takes a bare number for a TCP port. */
 export function socketRefusesConnection(socketPath: string, deadlineMs = 3_000): Promise<boolean> {
   const probe = `const {connect}=require('node:net');
     const {basename,dirname}=require('node:path');
     process.chdir(dirname(process.argv[1]));
-    const socket=connect(basename(process.argv[1]));
+    const socket=connect({path:basename(process.argv[1])});
     socket.once('connect',()=>{socket.destroy();process.exitCode=1;});
     socket.once('error',error=>{socket.destroy();process.exitCode=error.code==='ECONNREFUSED'?0:1;});`;
   return new Promise((resolve) => {

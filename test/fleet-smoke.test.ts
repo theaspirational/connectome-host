@@ -574,14 +574,18 @@ describe('FleetModule — unresolved launch artifacts', () => {
     return mkdtempSync(join(dir, 'deep-'));
   };
 
-  test('the probe tells a stale socket from a live one past the socket path limit', async () => {
-    const path = join(deepDir(), 'ipc.sock');
+  // connect('1') would go to TCP port 1.
+  test.each(['ipc.sock', '1'])('the probe tells a stale socket from a live one past the socket path limit (%s)', async (name) => {
+    const path = join(deepDir(), name);
     const bound = join(tmpDir, 'deep-probe.sock');
-    const server = createServer(socket => socket.destroy());
+    let accepted = 0;
+    const server = createServer(socket => { accepted++; socket.destroy(); });
     await new Promise<void>(resolve => server.listen(bound, resolve));
     renameSync(bound, path); // closing the server then leaves the file, as a crash does
     try {
       expect(await socketRefusesConnection(path)).toBe(false);
+      // A probe that never reached the server answers false too.
+      await waitFor(() => accepted === 1, 2_000, 'the live server sees the probe');
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
     expect(lstatSync(path).isSocket()).toBe(true);
     expect(await socketRefusesConnection(path)).toBe(true);
