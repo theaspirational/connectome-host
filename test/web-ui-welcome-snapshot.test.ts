@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, beforeAll, afterAll, setSystemTime } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -243,5 +243,89 @@ describe('the welcome', () => {
       delete (webUiModule as unknown as { loadChildRecipeInfo?: unknown }).loadChildRecipeInfo;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('with a child whose recipe URL is slow or down', () => {
+    const recipe = (name: string): Response => Response.json({ name, agent: { name: 'c', systemPrompt: 'never asked' } });
+
+    function serve(answer: (path: string) => Response | Promise<Response>) {
+      const asked: string[] = [];
+      const server = Bun.serve({
+        port: 0, hostname: '127.0.0.1', idleTimeout: 0,
+        fetch: (req) => { const { pathname } = new URL(req.url); asked.push(pathname); return answer(pathname); },
+      });
+      return { asked, url: (path: string) => `http://127.0.0.1:${server.port}${path}`, stop: () => server.stop(true) };
+    }
+
+    function bindChildren(paths: Record<string, string>): void {
+      bindFleet(
+        new Map(Object.entries(paths).map(([name, recipePath]) => [name, { status: 'crashed', recipePath }])),
+        new Set(), () => Promise.resolve(),
+      );
+    }
+
+    const recipesIn = (trees: Array<{ name: string; recipe?: Record<string, string> }>) =>
+      Object.fromEntries(trees.map((t) => [t.name, t.recipe?.name]));
+
+    test('waits 2 s in all for those that stall, carries the others, and later welcomes neither wait nor fetch again', async () => {
+      let answerLate!: (response: Response) => void;
+      const late = new Promise<Response>((done) => { answerLate = done; });
+      const host = serve((path) => path === '/ok' ? recipe('Ok') : path === '/late' ? late : new Promise<Response>(() => {}));
+      try {
+        bindChildren({ late: host.url('/late'), stalled: host.url('/stalled'), ok: host.url('/ok') });
+        const started = Date.now();
+        const first = await Promise.race([welcomeNow(20), Bun.sleep(4_000).then(() => null)]);
+        expect(first).not.toBeNull();
+        expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
+        expect(Date.now() - started).toBeLessThan(3_500);
+        expect(recipesIn(first!)).toEqual({ late: undefined, stalled: undefined, ok: 'Ok' });
+
+        const again = Date.now();
+        await welcomeNow(21);
+        expect(Date.now() - again).toBeLessThan(900);
+
+        answerLate(recipe('Late'));
+        const end = Date.now() + 3_000;
+        let trees = await welcomeNow(22);
+        while (!recipesIn(trees).late && Date.now() < end) { await Bun.sleep(10); trees = await welcomeNow(23); }
+        expect(recipesIn(trees)).toEqual({ late: 'Late', stalled: undefined, ok: 'Ok' });
+        expect([...host.asked].sort()).toEqual(['/late', '/ok', '/stalled']);
+      } finally {
+        host.stop();
+      }
+    }, 15_000);
+
+    test('fetches a URL that failed again only after 30 s', async () => {
+      let up = false;
+      const host = serve(() => up ? recipe('Back') : new Response('down', { status: 503 }));
+      try {
+        bindChildren({ c: host.url('/c') });
+        expect(recipesIn(await welcomeNow(24))).toEqual({ c: undefined });
+        up = true;
+        const failed = Date.now();
+        setSystemTime(new Date(failed + 25_000));
+        expect(recipesIn(await welcomeNow(25))).toEqual({ c: undefined });
+        expect(host.asked).toHaveLength(1);
+        setSystemTime(new Date(failed + 31_000));
+        expect(recipesIn(await welcomeNow(26))).toEqual({ c: 'Back' });
+        expect(host.asked).toHaveLength(2);
+      } finally {
+        setSystemTime();
+        host.stop();
+      }
+    });
+
+    test('reads a recipe file that failed again for each welcome, so a corrected one shows at once', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'welcome-file-'));
+      try {
+        const path = join(dir, 'c.json');
+        bindChildren({ c: path });
+        expect(recipesIn(await welcomeNow(27))).toEqual({ c: undefined });
+        writeFileSync(path, JSON.stringify({ name: 'Corrected', agent: { name: 'c', systemPrompt: 'never asked' } }));
+        expect(recipesIn(await welcomeNow(28))).toEqual({ c: 'Corrected' });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

@@ -117,8 +117,9 @@ export interface WelcomeMessage {
     nodes: Array<Record<string, unknown>>;
     callIdIndex: Record<string, string>;
     /** Recipe summary for the child, parsed from its recipe file at fleet
-     *  registration. Undefined when the recipe couldn't be loaded (e.g.
-     *  URL recipe not yet fetched, or read error). */
+     *  registration. Undefined when the recipe couldn't be loaded (e.g. a
+     *  read error) or its URL hasn't answered within the 2 s that a welcome
+     *  waits; a later welcome carries it once it has loaded. */
     recipe?: {
       name: string;
       description?: string;

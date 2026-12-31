@@ -71,15 +71,31 @@ export interface RecipeDocument {
   sourceBase: RecipeSourceBase;
 }
 
+const FETCH_LIMIT_MS = 30_000;
+
+/** The text at `url`. One limit covers the connection, the headers and the
+ *  whole body; an answer not complete by then is an error that names `what`
+ *  and the URL. */
+export async function fetchRecipeText(what: string, url: string): Promise<string> {
+  const signal = AbortSignal.timeout(FETCH_LIMIT_MS);
+  try {
+    const res = await fetch(url, { signal });
+    if (!res.ok) throw new Error(`Failed to fetch ${what} from ${url}: ${res.status} ${res.statusText}`);
+    return await res.text();
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    throw new Error(`Failed to fetch ${what} from ${url}: no complete answer within ${FETCH_LIMIT_MS / 1000} s`);
+  }
+}
+
 export async function readRecipeDocument(source: string): Promise<RecipeDocument> {
   let raw: unknown;
   let sourceBase: RecipeSourceBase;
 
   if (source.startsWith('http://') || source.startsWith('https://')) {
-    const res = await fetch(source);
-    if (!res.ok) throw new Error(`Failed to fetch recipe from ${source}: ${res.status} ${res.statusText}`);
+    const text = await fetchRecipeText('recipe', source);
     try {
-      raw = await res.json();
+      raw = JSON.parse(text);
     } catch (error) {
       if (error instanceof SyntaxError) throw new SyntaxError(`the recipe at ${source} isn't valid JSON`);
       throw error;
@@ -89,7 +105,7 @@ export async function readRecipeDocument(source: string): Promise<RecipeDocument
     const path = resolve(source);
     if (!existsSync(path)) throw new Error(`Recipe file not found: ${path}`);
     const text = readFileSync(path, 'utf-8');
-    // A response's json() already skips a leading byte order mark, as
+    // A response's text() already skips a leading byte order mark, as
     // UTF-8 decoding does; a file read as text keeps it.
     try {
       raw = parseHandWrittenJson(text);

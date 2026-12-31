@@ -355,6 +355,20 @@ function panelParamsFromUrl(url: URL): Record<string, unknown> {
 
 const WELCOME_HISTORY_LIMIT = 200;
 const AUTOSTART_RECORD_WAIT_MS = 1_000;
+const WELCOME_RECIPE_WAIT_MS = 2_000;
+const RECIPE_URL_RETRY_MS = 30_000;
+
+interface ChildRecipeInfo { name: string; description?: string; version?: string; agentModel?: string }
+
+/** One load of a child's recipe, shared by every welcome that lists it. */
+interface ChildRecipeLoad {
+  /** Set once the recipe has loaded, which can be after `welcomeWait`. */
+  info?: ChildRecipeInfo;
+  /** Ends with the load, or WELCOME_RECIPE_WAIT_MS after its start. */
+  welcomeWait: Promise<void>;
+  /** Set once the load failed: when a welcome may start another. */
+  retryAt?: number;
+}
 
 export { buildContextCoverageSnapshot, type ContextCoverageSnapshot } from '../web/panel-data.js';
 export { toWireEntry, undoneRowIds, type UndoneReadableCm } from '../web/history.js';
@@ -451,7 +465,7 @@ interface SharedServerState {
   treeAggregator: FleetTreeAggregator | null;
   fleetEventDetacher: (() => void) | null;
   messageListenerDetacher: (() => void) | null;
-  childRecipeCache: Map<string, { name: string; description?: string; version?: string; agentModel?: string }>;
+  childRecipeLoads: Map<string, ChildRecipeLoad>;
   autoStartRecords: Promise<void> | null;
   bindGeneration: number;
   /** From announceDetached() until `app` is unbound or bound anew: `app` is
@@ -554,7 +568,7 @@ export class WebUiModule implements Module {
       sentFleet: '',
       clientWork: { open: 0, askedAt: -Infinity },
       refusing: false,
-      childRecipeCache: new Map(),
+      childRecipeLoads: new Map(),
       autoStartRecords: null,
       bindGeneration: 0,
       detaching: false,
@@ -999,26 +1013,38 @@ export class WebUiModule implements Module {
   private async loadChildRecipeInfo(
     fleet: FleetModule,
     childName: string,
-  ): Promise<{ name: string; description?: string; version?: string; agentModel?: string } | undefined> {
+  ): Promise<ChildRecipeInfo | undefined> {
     const child = fleet.getChildren().get(childName);
     if (!child) return undefined;
     const path = child.recipePath;
     if (!path) return undefined;
-    const cache = sharedServer?.childRecipeCache;
-    if (cache?.has(path)) return cache.get(path);
-    try {
-      const recipe = (await loadRecipeDetailed(path, { fetchSystemPrompt: false })).recipe;
-      const info = {
+    const loads = sharedServer!.childRecipeLoads;
+    let load = loads.get(path);
+    if (!load || (load.retryAt !== undefined && Date.now() >= load.retryAt)) {
+      load = this.startChildRecipeLoad(path);
+      loads.set(path, load);
+    }
+    await load.welcomeWait;
+    return load.info;
+  }
+
+  /** The load goes on after a welcome stops waiting for it, so a slow URL's
+   *  recipe is there for the next welcome. */
+  private startChildRecipeLoad(path: string): ChildRecipeLoad {
+    const load: ChildRecipeLoad = { welcomeWait: Promise.resolve() };
+    const loading = loadRecipeDetailed(path, { fetchSystemPrompt: false }).then(({ recipe }) => {
+      load.info = {
         name: recipe.name,
         ...(recipe.description ? { description: recipe.description } : {}),
         ...(recipe.version ? { version: recipe.version } : {}),
         ...(recipe.agent?.model ? { agentModel: recipe.agent.model } : {}),
       };
-      cache?.set(path, info);
-      return info;
-    } catch {
-      return undefined;
-    }
+    }, () => {
+      // A file costs nothing to read again, and may have been corrected.
+      load.retryAt = Date.now() + (/^https?:\/\//.test(path) ? RECIPE_URL_RETRY_MS : 0);
+    });
+    load.welcomeWait = within(loading, WELCOME_RECIPE_WAIT_MS);
+    return load;
   }
 
   private collectPerAgentCost(): import('../web/protocol.js').PerAgentCost[] {
@@ -3174,22 +3200,22 @@ export class WebUiModule implements Module {
     this.send(client, { type: 'history-page', corrId: req.corrId, sessionId: app.frameworkSessionId, ...readHistory(cmw, beforeIndex, limit, client.scopes) });
   }
 
-  private async loadWelcomeRecipes(): Promise<Map<string, Awaited<ReturnType<WebUiModule['loadChildRecipeInfo']>>>> {
-    const recipes = new Map<string, Awaited<ReturnType<WebUiModule['loadChildRecipeInfo']>>>();
+  private async loadWelcomeRecipes(): Promise<Map<string, ChildRecipeInfo | undefined>> {
+    const recipes = new Map<string, ChildRecipeInfo | undefined>();
     const aggregator = sharedServer?.treeAggregator;
     const fleetMod = aggregator
       ? sharedServer?.app?.framework.getAllModules().find((m) => m.name === 'fleet') as FleetModule | undefined
       : undefined;
     if (aggregator && fleetMod) {
-      for (const name of aggregator.getAllChildNames()) {
+      await Promise.all([...aggregator.getAllChildNames()].map(async (name) => {
         recipes.set(name, await this.loadChildRecipeInfo(fleetMod, name));
-      }
+      }));
     }
     return recipes;
   }
 
   private buildWelcome(
-    childRecipes: Map<string, Awaited<ReturnType<WebUiModule['loadChildRecipeInfo']>>>,
+    childRecipes: Map<string, ChildRecipeInfo | undefined>,
   ): WelcomeMessage {
     const app = sharedServer?.app!;
     const fw = app.framework;
