@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { LatestReleases, alertProblem, applyChildAlert, applyHealthRead, keepFleetAlerts, markAlert, writeAlert, staysDismissed, releasesUnreadableRecordsHold, RELEASE_PENDING, RELEASE_UNANSWERED, planHealthAlerts, providerWaitRelease, releaseAnswer, releaseConfirmation, withReleaseGated } from '../web/src/health-alerts';
 import { quarantineAlarm } from '../src/web/quarantine-alert.js';
 import type { HealthSnapshot, OpsAlert } from '../web/src/Health';
@@ -825,5 +826,14 @@ describe("a fleet child's alerts", () => {
     rows = keepFleetAlerts(rows, [child('ann', 'crashed')]);
     expect(shown(rows)).toEqual(['- main ×1', 'ann ann/main ×1']);
     expect(shown(keepFleetAlerts(rows, []))).toEqual(['- main ×1']);
+  });
+
+  test('the page writes them from the child events, and drops them at a fleet frame, a welcome and another session', () => {
+    const page = readFileSync(new URL('../web/src/App.tsx', import.meta.url), 'utf8');
+    expect(page).toMatch(/^\s*if \(msg\.event\.type === 'ops:alert'\) setOpsAlerts\(\(prev\) => applyChildAlert\(prev, msg\.childName, msg\.event\)\);/m);
+    expect(page).toMatch(/^\s*setOpsAlerts\(\(prev\) => keepFleetAlerts\(prev, msg\.children\)\);/m);
+    // An observer without `messages` gets a welcome that leaves the fleet out.
+    expect(page).toMatch(/^\s*if \(wire\.observer\(\)\?\.scopes\.includes\('messages'\) \?\? true\) setOpsAlerts\(\(prev\) => keepFleetAlerts\(prev, msg\.fleet \?\? \[\]\)\);/m);
+    expect(page).toMatch(/^\s*const next = new Map\(\[\.\.\.prev\]\.filter\(\(\[, a\]\) => a\.child === undefined && /m);
   });
 });
