@@ -2,13 +2,17 @@ import { writeFileSync } from 'node:fs';
 import { AgentFramework, AutobiographicalStrategy, type ContextStrategy } from '@animalabs/agent-framework';
 import type { ExtensionApi } from '../../src/extensions.ts';
 
-/** Registers the strategy type `shared`, whose factory returns one instance to
- *  every call, and writes to `config.out` what the strategies that the host
- *  hands AgentFramework.create() are: the agent's, and one conversation's and
- *  one reader fork's. */
+/** Registers two strategy types whose factories reuse an instance: `shared`
+ *  returns one to every call, and `shared-by-forks` one to the first call, the
+ *  agent's, and another to every later one. Writes to `config.out` what the
+ *  strategies that the host hands AgentFramework.create() are: the agent's, and
+ *  one conversation's and one reader fork's. */
 export function register(api: ExtensionApi, config: Record<string, unknown>): void {
-  let shared: ContextStrategy | undefined;
-  api.registerStrategy('shared', () => (shared ??= new AutobiographicalStrategy({ summaryParticipant: 'shared' })));
+  const make = () => new AutobiographicalStrategy({ summaryParticipant: 'shared' });
+  const [first, second] = [make(), make()];
+  api.registerStrategy('shared', () => first);
+  let calls = 0;
+  api.registerStrategy('shared-by-forks', () => (calls++ === 0 ? first : second));
 
   const create = AgentFramework.create.bind(AgentFramework);
   AgentFramework.create = async (options) => {

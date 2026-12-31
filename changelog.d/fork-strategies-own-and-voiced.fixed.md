@@ -5,6 +5,7 @@
 - **Extension authors:** a strategy factory that returns one instance to every
   call can no longer give a conversation's fork or a reader fork the agent's
   own strategy, which stopped the agent's compression without an error (#807).
-  The fork isn't started and the host logs why, so a message that would open a
-  conversation gets no answer until the factory is fixed. Build a new instance
-  for each call, as `StrategyFactory` asks; a factory that does needs no change.
+  The fork isn't started and the host logs why. A message that would open a
+  conversation is not delivered, then or later: send it again once the factory
+  is fixed. Build a new instance for each call, as `StrategyFactory` asks; a
+  factory that does needs no change.

@@ -13,7 +13,7 @@ import { freshStrategies } from '../src/extensions.js';
 import { buildFrameworkStrategy, buildSubconsciousConfig, dendriteCreateOptions } from '../src/framework-strategy.js';
 
 /** The factory the host passes for `recipe`'s forks. */
-const strategies = (recipe: Recipe) => freshStrategies(() => buildFrameworkStrategy(recipe, 'model-x', 'UTC', undefined, 'agent'));
+const strategies = (recipe: Recipe) => freshStrategies(() => buildFrameworkStrategy(recipe, 'model-x', 'UTC'));
 
 function baseRecipe(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
