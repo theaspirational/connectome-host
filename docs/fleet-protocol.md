@@ -371,8 +371,8 @@ takes its place. A fleet child tells an armed update of its own extensions' work
 its other work in flight, each time it is asked; work that starts there after the
 last ask isn't waited for. A parent's armed self-restart and its
 `--exit-when-idle` don't ask its children. When any of these three goes ahead,
-the parent's `shutdown` tells each connected child that the stop is claimed
-(`stopClaimed`, §2.1), and the child's extensions read `api.stopClaimed` as
+the parent's `shutdown` tells each child it is connected to that the stop is
+claimed (`stopClaimed`, §2.1), and the child's extensions read `api.stopClaimed` as
 true from then on. Work already under way in the child then has only the child's
 own stop to finish in: a module's `stop()` can wait for it, until the parent
 ends the child with SIGKILL, `gracefulShutdownMs` and then `sigtermEscalationMs`
@@ -511,9 +511,10 @@ What the author must keep to:
   not the child has work under way. No other stop does: not `fleet--kill` or
   `fleet--restart`, nor a parent's ordinary stop or session switch, nor a
   person's own Restart of the parent. It also stays false in a child stopped by
-  signal alone, in a child of a fleet that an extension makes itself rather than
-  the parent recipe's `modules.fleet`, and where either host is too old for the
-  field.
+  signal alone, such as one still starting, with no connection yet, when the
+  parent's stop began; in a child of a fleet that an extension makes itself
+  rather than the parent recipe's `modules.fleet`; and where either host is too
+  old for the field.
 
 A module's `stop()` comes too late for that last rule. agent-framework 0.38.0
 first waits for streams, scripts, a maintenance pass, its event loop and
@@ -873,7 +874,8 @@ ones it wants. `command-output` needs no entry: it bypasses the child's filter
   alive again.
   autoStart children that weren't adopted go through a normal launch, which
   may adopt, clean up or refuse (§4.3); a refusal is logged.
-- **Normal exit** stops every child (`fleet--kill`), with a `process.on('exit')`
+- **Normal exit** stops every child as `fleet--kill` does, but for
+  `stopClaimed` (§2.1), with a `process.on('exit')`
   SIGKILL as backstop: to a spawned child's process group while the child
   runs, and to an adopted child's while the module's connection to it is
   open, and otherwise to its pid. Only a hard crash of the parent orphans
