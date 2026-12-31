@@ -64,6 +64,12 @@ export function entryToMessage(e: WelcomeMessageEntry): Message {
   };
 }
 
+/** How a message begins, on one line. */
+export function bodyPreview(m: Message): string {
+  const body = (m.text || (m.blocks ?? []).map((b) => b.kind === 'tool_use' ? `⚙ ${b.name}` : b.kind === 'media' ? `📎 ${b.mediaType}` : b.kind === 'tool_result' ? b.text : '').filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
+  return `${body.slice(0, 90)}${body.length > 90 ? '…' : ''}`;
+}
+
 export const commandRow = (lines: NonNullable<Message['lines']>): Omit<Message, 'id'> =>
   ({ participant: 'command', text: lines.map((l) => l.text).join('\n'), lines });
 

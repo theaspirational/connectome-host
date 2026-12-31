@@ -55,8 +55,15 @@ describe('a tool result shown under its call', () => {
   const call = { id: 'a', storeId: 'a', participant: 'assistant', text: '', blocks: [{ kind: 'tool_use', id: 'c1', name: 'read_file', inputJson: '{}' }] };
   const result = { id: 'r', storeId: 'r', participant: 'tool', text: '', blocks: [{ kind: 'tool_result', toolUseId: 'c1', text: 'the payload' }] };
   let vite: ViteDevServer;
-  /** The last row of a chat, rendered. */
-  let lastRow: (rows: object[], actions?: { canRollback?: boolean; canSuppress?: boolean; selecting?: boolean; selected?: string[] }) => string;
+  /** Each row of a chat, rendered. */
+  let render: (rows: object[], actions?: { canRollback?: boolean; canSuppress?: boolean; selecting?: boolean; selected?: string[] }) => string[];
+  const lastRow = (...args: Parameters<typeof render>): string => render(...args).at(-1)!;
+  /** The line that stands for a result shown under its call. */
+  const line = (row: string): string | undefined =>
+    row.match(/class="hidden touch:block [^"]*">([^<]*)</)?.[1];
+  /** The classes of the button with this label. */
+  const button = (row: string, label: string): string[] =>
+    row.match(new RegExp(`<button[^>]* class="([^"]*)"[^>]*>(<!--[^>]*-->)*${label}`))?.[1]?.split(/\s+/) ?? [];
 
   const { ResizeObserver: before } = globalThis;
 
@@ -75,12 +82,12 @@ describe('a tool result shown under its call', () => {
     });
     const { ChatPane } = await vite.ssrLoadModule('/src/ChatPane.tsx');
     const { renderToString, createComponent } = await vite.ssrLoadModule('solid-js/web');
-    lastRow = (rows, actions) => {
+    render = (rows, actions) => {
       const html: string = renderToString(() => createComponent(ChatPane, {
         chat: { rows, active: () => true, history: () => null },
         ...(actions ? { actions: { canRollback: false, canSuppress: false, selecting: false, ...actions, selected: new Set(actions.selected) } } : {}),
       }));
-      return html.slice(html.lastIndexOf('class="group relative'));
+      return html.split('class="group relative').slice(1);
     };
   }, 30_000);
   afterAll(async () => {
@@ -90,11 +97,43 @@ describe('a tool result shown under its call', () => {
 
   test('keeps a labelled row with its own buttons', () => {
     const row = lastRow([call, result], { canRollback: true, canSuppress: true });
-    expect(row).toMatch(/class="hidden touch:block [^"]*">tool result · (<!--[^>]*-->)?read_file/);
+    expect(line(row)).toBe('tool result · the payload');
     expect(row).toContain('roll back');
     expect(row).toContain('suppress');
-    expect(row).not.toContain('the payload');
     expect(row).not.toMatch(/touch:(\S+:)?hidden/);
+  });
+
+  test('is labelled from the message itself, also where a later call reuses its id', () => {
+    const rows = render([
+      call, result,
+      { ...call, id: 'a2', storeId: 'a2', blocks: [{ ...call.blocks[0], name: 'other_tool' }] },
+      { ...result, id: 'r2', storeId: 'r2', blocks: [{ ...result.blocks[0], text: 'a later payload' }] },
+    ], { canSuppress: true });
+    expect([rows[1], rows[3]].map((row) => line(row!))).toEqual(['tool result · the payload', 'tool result · a later payload']);
+    // Its call isn't loaded, and a later one has its id.
+    expect(line(render([result, call], { canSuppress: true })[0]!)).toBe('tool result · the payload');
+  });
+
+  test('says how many results its message holds, and what they begin with', () => {
+    const calls = { ...call, blocks: ['c1', 'c2'].map((id) => ({ ...call.blocks[0], id })) };
+    const results = (...texts: string[]) => ({ ...result, blocks: texts.map((text, i) => ({ kind: 'tool_result', toolUseId: `c${i + 1}`, text })) });
+    expect(line(lastRow([calls, results('one\n  two', 'x'.repeat(200))], { canSuppress: true }))).toBe(`2 tool results · one two ${'x'.repeat(82)}…`);
+    expect(line(lastRow([calls, results('')], { canSuppress: true }))).toBe('tool result');
+  });
+
+  test('gives its buttons the same width while rows are selected', () => {
+    const actions = { canRollback: true, canSuppress: true };
+    const idle = lastRow([call, result], actions);
+    const selecting = lastRow([call, result], { ...actions, selecting: true });
+    const selected = lastRow([call, result], { ...actions, selecting: true, selected: ['r'] });
+    expect(button(idle, '⏪ roll back')).not.toContain('touch:invisible');
+    for (const row of [selecting, selected]) {
+      expect(button(row, '⏪ roll back')).toEqual(expect.arrayContaining(['hidden', 'touch:block', 'touch:invisible']));
+    }
+    // Its label is shorter then.
+    for (const [row, label] of [[idle, '⊘ suppress'], [selecting, '⊘ select'], [selected, '✓ selected']] as const) {
+      expect(button(row, label)).toContain('touch:min-w-20');
+    }
   });
 
   test('keeps its label and its deselect button when its call is loaded after it was selected', () => {

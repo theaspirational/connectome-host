@@ -7,7 +7,10 @@
   shown: a message's **roll back** and **suppress**, the **all** toggles beside
   a thinking block or a tool call, and **checkout** in the branches panel.
   There a message's buttons take their own space beside its name and time, and
-  a tool result shown under its call has a line of its own for them. The
-  toggles and **checkout** also show when the keyboard reaches them.
-- Web UI: the confirm dialogs of **roll back** and **suppress** show how a tool
-  result begins. Before, they listed it as "tool:" and nothing more.
+  tool results shown under their calls have a line for them, which shows how
+  the results begin. Each actionable result message has one set of buttons for
+  all its results. The toggles and **checkout** also show when the keyboard
+  reaches them.
+- Web UI: **roll back** and **suppress** now preview the start of nonempty
+  tool-result text in their confirm dialogs. Before, they listed such a message
+  as "tool:" and nothing more, or with the type of an image in it.

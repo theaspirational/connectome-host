@@ -4,7 +4,7 @@ import DOMPurify from 'dompurify';
 import { HISTORY_PAGE_MAX } from '@conhost/web/protocol';
 import { toolCallState } from '@conhost/web/agent-streams';
 import type { Chat } from './chat';
-import type { Message, UiBlock } from './transcript';
+import { bodyPreview, type Message, type UiBlock } from './transcript';
 import { MediaView } from './Surgery';
 
 type ToolResultInfo = { text: string; isError?: boolean; truncated?: boolean };
@@ -38,15 +38,14 @@ export function ChatPane(props: {
     return map;
   });
 
-  /** Each loaded call's tool, by the call's id. */
-  const toolNames = createMemo(() => {
-    const map = new Map<string, string>();
+  const toolUseIds = createMemo(() => {
+    const set = new Set<string>();
     for (const m of props.chat.rows) {
       for (const b of m.blocks ?? []) {
-        if (b.kind === 'tool_use') map.set(b.id, b.name);
+        if (b.kind === 'tool_use') set.add(b.id);
       }
     }
-    return map;
+    return set;
   });
 
   return (
@@ -71,7 +70,7 @@ export function ChatPane(props: {
             <MessageView
               msg={m}
               results={toolResults()}
-              toolNames={toolNames()}
+              toolUseIds={toolUseIds()}
               actionable={!!m.storeId && !!(props.actions?.canRollback || props.actions?.canSuppress)}
               scope={props.scope}
             />
@@ -178,12 +177,13 @@ function MessageRow(props: {
     <div class={`group relative ${actionable() ? 'pr-2 touch:flow-root' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
       <Show when={actionable()}>
         {/* With `touch` the buttons are always shown, so they float beside the
-            row's first line, not over it. */}
+            row's first line, not over it, and keep their width while rows are
+            selected: a line that wraps anew would move the chat's end. */}
         <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
-          <Show when={props.canRollback && !props.selecting}>
+          <Show when={props.canRollback}>
             <button
               type="button"
-              class="px-1.5 py-0.5 rounded border bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-amber-700 hover:text-amber-200 text-[10px] font-mono leading-tight shadow"
+              class={`px-1.5 py-0.5 rounded border bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-amber-700 hover:text-amber-200 text-[10px] font-mono leading-tight shadow ${props.selecting ? 'hidden touch:block touch:invisible' : ''}`}
               title="roll back: fork the chronicle at this message, or, on a presented window, at the write that showed it to the agent, and make the fork the live branch (the current branch keeps everything after it; rows shown to the agent in the same write as this message stay in its context, and rows stored before it was shown re-enter it at its next turn — the result says how many; a row another resident stored before that write stays on the fork too, in neither count)"
               onClick={props.onRollback}
             >⏪ roll back</button>
@@ -191,7 +191,7 @@ function MessageRow(props: {
           <Show when={props.canSuppress}>
             <button
               type="button"
-              class={`px-1.5 py-0.5 rounded border text-[10px] font-mono leading-tight shadow ${props.selected ? 'bg-rose-900/70 border-rose-700 text-rose-100' : 'bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-rose-700 hover:text-rose-200'}`}
+              class={`px-1.5 py-0.5 rounded border text-[10px] font-mono leading-tight shadow touch:min-w-20 ${props.selected ? 'bg-rose-900/70 border-rose-700 text-rose-100' : 'bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-rose-700 hover:text-rose-200'}`}
               title={props.selecting ? (props.selected ? 'deselect' : 'select for suppression') : 'suppress: select this message (and more), then confirm in the bar below'}
               onClick={props.onSelect}
             >{props.selected ? '✓ selected' : props.selecting ? '⊘ select' : '⊘ suppress'}</button>
@@ -223,7 +223,7 @@ function ChildNote(props: { msg: Message }) {
 function MessageView(props: {
   msg: Message;
   results: Map<string, ToolResultInfo>;
-  toolNames: Map<string, string>;
+  toolUseIds: Set<string>;
   /** The row has buttons of its own. */
   actionable: boolean;
   /** The fleet child whose rows these are; none for this process's own. */
@@ -272,17 +272,20 @@ function MessageView(props: {
       const blocks = props.msg.blocks ?? [];
       if (blocks.length === 0) return false;
       return blocks.every((b) =>
-        b.kind === 'tool_result' ? props.toolNames.has(b.toolUseId) : b.kind === 'media',
+        b.kind === 'tool_result' ? props.toolUseIds.has(b.toolUseId) : b.kind === 'media',
       );
     };
-    const tools = (): string => [...new Set((props.msg.blocks ?? [])
-      .flatMap((b) => b.kind === 'tool_result' ? props.toolNames.get(b.toolUseId) ?? [] : []))].join(', ');
+    const label = (): string => {
+      const count = (props.msg.blocks ?? []).filter((b) => b.kind === 'tool_result').length;
+      return [count > 1 ? `${count} tool results` : 'tool result', bodyPreview(props.msg)].filter(Boolean).join(' · ');
+    };
     return (
       // A result shown under its call is still a message of its own. With `touch`
       // its buttons are always shown, so it keeps a line that says whose they are.
+      // It names no tool: a later call can reuse an id.
       <Show when={!allPaired()} fallback={
         <Show when={props.actionable}>
-          <div class="hidden touch:block text-xs text-neutral-500 break-words">tool result · {tools()}</div>
+          <div class="hidden touch:block text-xs text-neutral-500 truncate">{label()}</div>
         </Show>
       }>
         <div class="msg-enter">

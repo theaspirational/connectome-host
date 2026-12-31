@@ -14,8 +14,9 @@ bundle against a host without them simply shows none.
 Chat view: hover a message, or focus its actions with the keyboard →
 **⏪ roll back** (the row actions sit inside the row, top-right). Where the
 primary input can't hover or is a coarse pointer (a phone, a tablet), they
-show without a hover, and a tool result shown under its call has a line of
-its own for them. Context view: **⏪ roll back to here** on a raw (non-summary)
+show without a hover, and tool results shown under their calls have a line
+for them. Each actionable result message has one set of buttons for all its
+results. Context view: **⏪ roll back to here** on a raw (non-summary)
 box, faintly visible until hovered (boxes carry `sourceMessageId`; summaries
 do not, so they have no button).
 

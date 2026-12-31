@@ -5,7 +5,7 @@ import { operatorFrame, parseRoute, sendFromComposer, unsentNote } from './compo
 import { createTreeStore, type StreamSource, type UiNode } from './tree';
 import { TreeSidebar } from './TreeSidebar';
 import { createChat, createChildChat, type Chat, type ChildChat } from './chat';
-import { commandRow, entryToMessage, joinNewest, nextMessageId, type Message } from './transcript';
+import { bodyPreview, commandRow, entryToMessage, joinNewest, nextMessageId, type Message } from './transcript';
 import { ChatPane, CommandSuggestions } from './ChatPane';
 import { ChildBar, ChildEmpty, NoteChoice, ViewTabs, type View } from './AgentTabs';
 import { StreamPanel } from './Stream';
@@ -416,8 +416,7 @@ export function App() {
 
   const previewOf = (m: Message): string => {
     const who = m.participant === 'assistant' ? (conversationAgentOf(welcome()) ?? 'assistant') : m.participant;
-    const body = (m.text || (m.blocks ?? []).map((b) => b.kind === 'tool_use' ? `⚙ ${b.name}` : b.kind === 'media' ? `📎 ${b.mediaType}` : b.kind === 'tool_result' ? b.text : '').filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
-    return `${who}: ${body.slice(0, 90)}${body.length > 90 ? '…' : ''}`;
+    return `${who}: ${bodyPreview(m)}`;
   };
 
   const beginRollback = (storeId: string, preview?: string, chosenIn: string | null = shownSession()): void => {
