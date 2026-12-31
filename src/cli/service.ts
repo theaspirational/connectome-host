@@ -143,7 +143,7 @@ export async function runService(given: CliContext, sys: ServiceSystem = machine
   if (sys.platform === 'win32' && rest.length === 0 && (verb === 'start' || verb === 'stop' || verb === 'remove')) {
     return changeWindowsService(ctx, sys, verb);
   }
-  ctx.err(`Usage: ${serviceUsage(shellWord(join(ctx.root!, INSTALL_COMMAND)))}`);
+  ctx.err(`Usage: ${serviceUsage(installCommandAt(ctx.root!))}`);
   return 2;
 }
 
@@ -187,7 +187,7 @@ function outsideWindowsHost(root: string, sys: ServiceSystem, unit: ServiceUnit,
 export async function installService(ctx: CliContext, sys: ServiceSystem = machine()): Promise<number> {
   const root = ctx.root!;
   const given = ctx.argv[1]!;
-  const cmd = shellWord(join(root, INSTALL_COMMAND));
+  const cmd = installCommandAt(root);
   try {
     const recipe = /^https?:\/\//.test(given) ? given : resolve(sys.cwd, given);
     return await install(ctx, sys, root, recipe, cmd);
@@ -629,7 +629,7 @@ async function awaitReady(root: string, manager: Manager, unit: ServiceUnit, sys
     await sys.sleep(Math.min(1_000, Math.max(until - sys.now(), 0)));
     if (sys.now() >= until) {
       return { late: `no host said it was ready within ${READY_WAIT_MS / 1000} s: ${last}. It may still be starting. ` +
-        `Run ${shellWord(join(root, INSTALL_COMMAND))} alone to see whether its host answers.` };
+        `Run ${installCommandAt(root)} alone to see whether its host answers.` };
     }
   }
 }

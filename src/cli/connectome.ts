@@ -14,7 +14,7 @@ import {
 } from '../web/update-text.js';
 import { STOPPED_READING_MS } from '../client-stall.js';
 import { openHost, type HostClient, type HostEvent, type NoHost } from './host-socket.js';
-import { INSTALL_COMMAND, installCommandAt, shellWord } from '../update/install-command-name.js';
+import { INSTALL_COMMAND_FILE, installCommandAt, shellWord } from '../update/install-command-name.js';
 import { serviceCommand, serviceCommands, serviceLines, unitElsewhere } from './service.js';
 import { serviceUnits } from './service-unit.js';
 import { ROOT_IN_WORKDIR, SETUP_RECIPE, SETUP_SUMMARY, SETUP_USAGE, firstLine, setup, setupDirectory } from './setup.js';
@@ -196,7 +196,7 @@ async function fromPackage(argv: string[]): Promise<number> {
   if (word === 'stop-if-idle') return stopIfIdle({ root: null, argv: argv.slice(1), ...io });
   const root = word === 'setup' ? join(setupDirectory(process.cwd(), process.env.HOME), ROOT_IN_WORKDIR)
     : resolve(ROOT_IN_WORKDIR);
-  const command = join(root, INSTALL_COMMAND);
+  const command = join(root, INSTALL_COMMAND_FILE);
   if (existsSync(command) && (word !== 'setup' || existsSync(join(currentDir(root), SETUP_RECIPE)))) {
     const ran = spawnSync(process.execPath, [command, ...argv], { stdio: 'inherit' });
     if (ran.error !== undefined) {
@@ -310,7 +310,7 @@ function noService(root: string): string {
       `${taken.unit.file}, the file of ${taken.unit.name}, names ` +
       `${taken.runsIn === null ? 'no working directory' : `${taken.runsIn} as its working directory`}.`;
   }
-  return `\`service install\` hasn't set up a service for it here: \`${shellWord(join(root, INSTALL_COMMAND))} service install <recipe>\` sets one up.`;
+  return `\`service install\` hasn't set up a service for it here: \`${installCommandAt(root)} service install <recipe>\` sets one up.`;
 }
 
 export const SEND_QUIET_LIMIT_MS = 15 * 60_000;

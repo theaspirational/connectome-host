@@ -12,7 +12,7 @@ import { RELEASE_HOST } from '../update/launcher.js';
 import { serviceBun } from '../update/service-bun.js';
 import type { CliContext } from './connectome.js';
 import { dataDirOf, openHost, type HostClient, type NoHost } from './host-socket.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { installCommandAt, shellWord } from '../update/install-command-name.js';
 import { agentState, childEnv, showUnit, systemctlLine } from './service-manager.js';
 import { machine, serviceCommands, type ServiceCommands, type ServiceSystem } from './service.js';
 import { windowsUnitState } from './windows-service.js';
@@ -67,7 +67,7 @@ export async function doctor(
   const root = ctx.root!;
   const work = dirname(root);
   const { sys } = parts;
-  const typed = shellWord(join(root, INSTALL_COMMAND));
+  const typed = installCommandAt(root);
   if (sys.uid === 0) {
     let owner: number | null = null;
     try {
@@ -77,7 +77,7 @@ export async function doctor(
     }
     if (owner !== null && owner !== 0) {
       ctx.err(`connectome: ${work} belongs to uid ${owner}, but doctor runs as root. As root, it would read root's ` +
-        `service and service manager, not those of the user who runs the resident. Run \`${shellWord(join(root, INSTALL_COMMAND))} ` +
+        `service and service manager, not those of the user who runs the resident. Run \`${installCommandAt(root)} ` +
         `doctor\` as the user who owns ${work}, without sudo.`);
       return 1;
     }
