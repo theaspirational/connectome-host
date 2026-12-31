@@ -13,7 +13,7 @@ import { shellWord } from '../src/update/install-command-name.js';
 import type { SwitchFleet, SwitchRequest } from '../src/update/quiesce.js';
 import { NOT_THE_SWITCHS } from '../src/update/quiesce.js';
 import { HostUpdate, type SwitchFramework } from '../src/update/update.js';
-import { COMMAND_WAYS, PAGE_WAYS, cliWays, statusLines, type ExtensionHold, type UpdateStatus } from '../src/web/update-text.js';
+import { COMMAND_WAYS, PAGE_WAYS, cliWays, statusLines, type ExtensionHold, type HostQuiet, type UpdateStatus } from '../src/web/update-text.js';
 import { answerToQuiesce } from './switch-answer-child.js';
 
 const dirs: string[] = [];
@@ -1072,11 +1072,13 @@ test('while an extension holds an armed update, /update, the Web UI, connectome 
   expect(text(await host.call({ action: 'check' }))).not.toContain('It waits now');
 });
 
-test('while an extension holds a restart of either kind, the other kind\'s refusal and check name it, and both ways past it', async () => {
+test('while an extension holds a restart of either kind, the other kind\'s refusal and check name it, and both ways past it, and a fleet child that holds a plain one', async () => {
   const { root } = installRunning0141(['0.15.0']);
   const state = new SelfRestartState();
   state.attachHeadless();
   state.attachHolds(() => [MEMORY]);
+  const kid: HostQuiet = { host: 'kid', answered: true, drained: true, activeTurnAgents: [], backgroundScripts: 1 };
+  state.attachChildren(() => ({ since: MEMORY.since, at: MEMORY.since, children: [kid] }));
   const host = residentHost({ root, state, grants: { selfRestart: true, selfUpdate: true }, heldBy: () => [MEMORY] });
   await host.armed();
   const plain = text(await host.call({ reason: 'pick up an edited recipe' }, 'restart'));
@@ -1089,6 +1091,7 @@ test('while an extension holds a restart of either kind, the other kind\'s refus
   for (const action of ['restart', 'check']) {
     const said = text(await host.call({ action }));
     expect(said).toMatch(/It waits now for work reported by extension "memory" \(since [^)]+\)/);
+    expect(said).toContain('These fleet children last reported work: fleet child "kid" (1 background script). The newest of those reports arrived at ');
     expect(said).toContain('To get past it: lifecycle--restart with cancel: true, or an ordinary stop or restart of the host ' +
       `by the person who runs it${CUTS_IT}`);
   }

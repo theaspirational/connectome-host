@@ -73,7 +73,7 @@ emitted, the replay ends with `lifecycle` `replay-truncated` saying how many
 were cut. After that, events emitted while no client is connected are
 dropped, not buffered: a later client sends `describe` for a `snapshot`.
 
-**Shutdown.** A shutdown starts on `{"type":"shutdown"}`, on `/quit` sent as a `command`, on SIGTERM or SIGINT, or on `--exit-when-idle`. An agent's armed self-restart (`modules.selfRestart`) starts one too. It waits until the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, including a running background script and work that a recipe extension reports (§1.3), and until its fleet children aren't at work (§1.3). An update's switch starts one too, whether a person asked for it or an agent armed it (`modules.selfUpdate`). `connectome stop-if-idle` starts one of its own (§1.2).
+**Shutdown.** A shutdown starts on `{"type":"shutdown"}`, on `/quit` sent as a `command`, on SIGTERM or SIGINT, or on `--exit-when-idle`. An agent's armed self-restart (`modules.selfRestart`) starts one too. It waits until the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, including a running background script and work that a recipe extension reports (§1.3), and until no fleet child holds it (§1.3). An update's switch starts one too, whether a person asked for it or an agent armed it (`modules.selfUpdate`). `connectome stop-if-idle` starts one of its own (§1.2).
 
 The child emits
 `lifecycle:exiting`; from then on it starts no session switch, and one under
@@ -395,17 +395,20 @@ it is idle, stops running, or is connected to again (below). A child that said i
 busy and then hangs holds it too. An adopted child (§4.5) has stopped running once its
 connection is closed and no process has its pid. A child that has given no busy answer
 on its current connection, and can't be reached, hangs, or runs a release that doesn't
-know the request, holds it for those 10 s only, and `headless.log` names it. What a child answered, and its 10 s, count for one
+know the request, holds it for those 10 s only, and `headless.log` names it, again if it
+falls silent again after an answer. What a child answered, and its 10 s, count for one
 connection to it: a child started again or connected to again is asked anew. A child
 still starting after its 10 s can be stopped by signal, without a stop claim.
 
-The parent keeps up to ten looks outstanding per child per arming and connection. It
-pauses sending at that limit. A look expires after an hour; only replies matched before
+The parent pauses asking a child while ten looks begun on the same connection are
+outstanding. Looks that wait for a reconnect go out together on the new connection, on
+top of its own ten. A look expires after an hour; only replies matched before
 expiry and processed before shutdown count. The 2 s run from receipt, not from when the
 child sampled its work. When more than a second passes between two of the parent's own
 checks (every 100 ms), as after a stall, that time adds nothing to a child's 10 s, since
 its answer may be waiting to be read. While every check comes that late, the 10 s don't
-advance.
+advance. A gap of a second or less counts in full, so if the parent stalls that briefly as
+the 10 s end, it can stop a busy child whose answer is already waiting to be read.
 
 As an update's try does, a look connects again to a child whose socket another
 client took, which closes that client's connection. While a restart is armed, no
@@ -434,7 +437,9 @@ child's extension holds it, when the child was first asked and found the work.
 A hold ends once the host has found the extension idle at two looks at least
 500 ms apart, with no work seen between them. So a break of under 500 ms doesn't
 end it, and neither does a longer one that the host didn't see, as during a turn,
-or saw at one look only: a fleet child looks only when it is asked. A look at
+or saw at one look only: a fleet child looks only when it is asked. This is about
+"since when": a single idle answer from a fleet child can already let an armed
+self-restart go ahead. A look at
 which the count can't be read says nothing about idleness, so it doesn't end a
 hold either. However long the count stays unreadable, the start is kept for as
 long as the same restart or update is armed: work seen after that is dated from

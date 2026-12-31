@@ -9,8 +9,9 @@ const IDLE_COUNTS_MS = 2_000;
 const SILENCE_MS = 10_000;
 const MAX_GAP_MS = 1_000;
 /** A hung child reads its questions once it goes on, so they mustn't pile up:
- *  at this many open on a connection, asking pauses. Each stays open long
- *  enough that a late answer still counts, and expires after an hour. */
+ *  asking pauses while this many begun on a connection are open. One that itself
+ *  connects again counts for the connection before. Each stays open long enough
+ *  that a late answer still counts, and expires after an hour. */
 const OPEN_LOOKS = 10;
 const LOOK_LIMIT_MS = 3_600_000;
 
@@ -83,7 +84,8 @@ export class RestartChildren {
     const atWork = [...this.children.values()].filter(busy).map(({ latest }) => latest!);
     this.hold = atWork.length === 0 ? null : {
       since: this.hold?.since ?? new Date().toISOString(),
-      at: atWork.map(({ date }) => date).sort().at(-1)!,
+      // By the monotonic clock: the wall clock can be set back between two reports.
+      at: atWork.reduce((newest, latest) => (latest.at > newest.at ? latest : newest)).date,
       children: atWork.map(({ answer }) => answer),
     };
   }
@@ -129,6 +131,7 @@ export class RestartChildren {
     child.latest = { answer, at: this.now(), date: new Date().toISOString() };
     child.silentMs = null;
     child.why = undefined;
+    child.named = false;
   }
 
   private now(): number {

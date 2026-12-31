@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, setSystemTime, test } from 'bun:test';
 import { RestartChildren, type RestartFleet } from '../src/restart-children.js';
 import type { SwitchRequest } from '../src/update/quiesce.js';
 
@@ -25,7 +25,7 @@ function fakeHost(reply: (name: string, at: number) => Reply, { names = () => ['
   let clock = 0;
   let quietSince: number | null = null;
   let armed: string | null = null;
-  const asked: Array<{ name: string; at: number; request: SwitchRequest }> = [];
+  const asked: Array<{ name: string; at: number; request: SwitchRequest; timeoutMs: number }> = [];
   const waits: Array<{ at: number; since: string; names: string[] }> = [];
   const unanswered: Array<{ name: string; why: string; at: number }> = [];
   let due: Array<{ at: number; settle: () => void }> = [];
@@ -34,7 +34,7 @@ function fakeHost(reply: (name: string, at: number) => Reply, { names = () => ['
     getChildren: () => new Map(names(clock).map((name) => [name, { startedAt: startedAt(clock), connection: connection(clock) }])),
     ...(seenDead ? { seenDead: (name: string) => seenDead(name, clock) } : {}),
     requestSwitch: (name, request, timeoutMs) => new Promise((resolve) => {
-      asked.push({ name, at: clock, request });
+      asked.push({ name, at: clock, request, timeoutMs });
       due.push({ at: clock + timeoutMs, settle: () => resolve({ ok: false, error: 'timed out' }) });
       const { answer, after = 0 } = reply(name, clock);
       if (answer !== null) due.push({ at: clock + after, settle: () => resolve(answer) });
@@ -122,6 +122,19 @@ test('the hold\'s time is that of the newest report, where one busy child goes o
   }
 });
 
+test('the newest report is the one that came last, though the wall clock was set back before it', async () => {
+  try {
+    const run = fakeHost((name, at) => ({ answer: name === 'tot' || at === 0 ? MID_TURN : null }), { names: () => ['kid', 'tot'] });
+    setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    await run.goesAt(never, 1_000);
+    setSystemTime(new Date('2026-10-20T11:59:00.000Z'));
+    await run.goesAt(never, 6_000);
+    expect(run.children.heldBy(REQUEST)!.at).toStartWith('2026-10-20T11:59:');
+  } finally {
+    setSystemTime();
+  }
+});
+
 test('a child quiesced by its operator holds nothing by that alone', async () => {
   expect(await fakeHost(() => ({ answer: says({ operatorHold: { reason: 'maintenance' } }) })).goesAt(always, 5_000)).toBe(500);
 });
@@ -156,16 +169,25 @@ test('an idle answer counts for 2 s, and a child silent after it has 10 s from i
   expect(run.unanswered).toEqual([{ name: 'kid', why: 'it gave no answer in 10 s', at: 15_000 }]);
 });
 
-test('an idle answer 1.5 s old still counts, though the looks after it are unanswered', async () => {
+test('an idle answer 2 s old still counts, though the looks after it are unanswered, and an older one doesn\'t', async () => {
   const run = fakeHost((_name, at) => ({ answer: at === 0 ? IDLE : null }));
-  expect(await run.goesAt(from(1_000), 30_000)).toBe(1_500);
-  expect(run.askedAt()).toEqual([0, 1_000]);
+  expect(await run.goesAt(from(1_500), 30_000)).toBe(2_000);
+  expect(run.askedAt()).toEqual([0, 1_000, 2_000]);
+  const older = fakeHost((_name, at) => ({ answer: at === 0 ? IDLE : null, after: 50 }));
+  expect(await older.goesAt(from(1_600), 30_000)).toBe(11_000);
+});
+
+test('a child that falls silent again after an answer is named again', async () => {
+  const run = fakeHost((_name, at) => ({ answer: at === 0 ? IDLE : null, after: 11_000 }));
+  expect(await run.goesAt(never, 40_000)).toBeNull();
+  expect(run.unanswered.map(({ at }) => at)).toEqual([10_000, 21_100]);
 });
 
 test('a look stays open: the answer to the first one holds the restart 14 s later, though no other is answered', async () => {
   const run = fakeHost((_name, at) => ({ answer: at === 0 ? MID_TURN : null, after: 14_000 }));
   expect(await run.goesAt(from(13_900), 19_000)).toBeNull();
   expect(run.waits[0]).toMatchObject({ at: 14_400, names: ['kid'] });
+  expect(new Set(run.asked.map(({ timeoutMs }) => timeoutMs))).toEqual(new Set([3_600_000]));
 });
 
 test('a busy answer holds the restart however late it comes, until a later idle one', async () => {
@@ -250,6 +272,15 @@ test('time that this process stood still isn\'t taken for a child\'s silence, si
   expect(await silent.goesAt(always, 5_000)).toBeNull();
   silent.standStill(1_500);
   expect(await silent.goesAt(always, 30_000)).toBe(11_600);
+});
+
+test('up to a second between two polls counts as a child\'s silence, and more doesn\'t', async () => {
+  for (const [stoodStill, went] of [[900, 10_000], [1_000, 11_100]] as const) {
+    const run = fakeHost(() => ({ answer: null }));
+    expect(await run.goesAt(always, 5_000)).toBeNull();
+    run.standStill(stoodStill); // The last poll was 100 ms before.
+    expect(await run.goesAt(always, 30_000)).toBe(went);
+  }
 });
 
 test('a cancelled restart drops what was known, and one armed again asks at once and hears no answer to the one before', async () => {
