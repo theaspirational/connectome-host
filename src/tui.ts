@@ -851,10 +851,11 @@ export async function runTui(app: AppContext): Promise<void> {
   let drawnBranch: string | undefined;
   /** A suppression has taken rows out since that history was drawn. */
   let rowsSuppressed = false;
-  /** The message sent last, until the framework has stored it, and whether
-   *  another client's move landed meanwhile: a redraw at that move would take
-   *  the message's line down with no row to draw it from. */
-  let sendWaiting: { event: unknown; moved: boolean } | undefined;
+  /** The operator's messages the framework hasn't said it processed yet, by
+   *  their event: a redraw finds no row of theirs, so it shows their lines
+   *  again (refreshFromStore). One sent while a session switch runs isn't
+   *  kept: it may be the old session's, and its trace may go unheard. */
+  const unstoredSends = new Map<unknown, StreamedLine>();
   /** Async commands whose answer hasn't come: one of them can have moved
    *  the store already, and its answer draws the branch. */
   let commandsAnswering = 0;
@@ -1228,6 +1229,8 @@ export async function runTui(app: AppContext): Promise<void> {
    *  lines as they are (a /clear while a redraw waits). */
   function refreshFromStore(opts: { mount?: boolean; draw?: boolean } = {}) {
     const draw = opts.draw !== false;
+    // Only those no row has taken yet, should a message's trace go unheard.
+    const unstored = [...unstoredSends.values()].filter((sent) => streamedLines.includes(sent));
     redrawAfterTurn = undefined;
     // Reset streaming state BEFORE destroying renderables so nothing can
     // touch a freed native buffer through currentStreamText.
@@ -1256,6 +1259,14 @@ export async function runTui(app: AppContext): Promise<void> {
       // The alerts still active were taken down too: a move's own, an agent's
       // context that couldn't follow it, comes just before its redraw.
       for (const a of opsAlerts.values()) addLine(`⚠ [${a.agent}] ${a.kind}${a.count > 1 ? ` (×${a.count})` : ''}: ${a.message}`, RED);
+      // A message sent just before takes its row once it is stored, on this branch.
+      for (const sent of unstored) {
+        const { shown, color } = sent.parts[0]!;
+        const line = addLine(shown, color);
+        if (!line) continue;
+        sent.parts = [{ line, shown, color }];
+        streamedLines.push(sent);
+      }
       // The quit question still waits for its answer, so it is shown again.
       if (state.pendingQuitConfirm) showQuitQuestion();
     }
@@ -2402,16 +2413,12 @@ export async function runTui(app: AppContext): Promise<void> {
         // suppression's branch with those rows, so it is drawn again.
         if (!BRANCH_MOVES.has(event.kind) || event.result === undefined) break;
         if (event.kind === 'suppress') rowsSuppressed = true;
-        if (sendWaiting) sendWaiting.moved = true;
-        else branchMovedElsewhere();
+        branchMovedElsewhere();
         break;
       }
 
       case 'process:completed': {
-        if (!sendWaiting || event.processEvent !== sendWaiting.event) break;
-        const { moved } = sendWaiting;
-        sendWaiting = undefined;
-        if (moved) branchMovedElsewhere();
+        unstoredSends.delete(event.processEvent);
         break;
       }
     }
@@ -2886,7 +2893,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
   function resetTurn(): void {
     interrupts.reset();
-    sendWaiting = undefined;
+    unstoredSends.clear();
     rootTurnShowing = false;
     turnFailures = createTurnFailures();
     failureLines.clear();
@@ -3154,10 +3161,9 @@ export async function runTui(app: AppContext): Promise<void> {
           type: 'external-message' as const, source: 'tui',
           content: text, metadata: {}, triggerInference: true,
         };
-        sendWaiting = { event, moved: sendWaiting?.moved ?? false };
         app.framework.pushEvent(event);
+        if (sent && !sentDuringSwitch) unstoredSends.set(event, sent);
       } catch (err) {
-        sendWaiting = undefined;
         // A send the framework refused (its queue closed by a stop) is never
         // stored: its echo is no row's, so a later message in the same words
         // takes its own.

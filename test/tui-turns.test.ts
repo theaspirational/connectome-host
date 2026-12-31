@@ -865,11 +865,18 @@ describe("the TUI's branch moves, through runTui", () => {
     expect(during).toContain('still counting');
     expect(during).not.toContain('stored on late');
     expect(steps.get('turn ended')!.frame).toContain('stored on late');
-    // A message sent keeps its line: the draw waits until the message is stored.
-    expect(steps.get('sent, not stored yet')!.frame).not.toContain('stored on sent');
+    // A message sent keeps its line below the branch drawn at once, and its
+    // row, once stored, takes that line.
     expect(steps.get('sent, not stored yet')!.pushed).toEqual(['first: half a mess']);
-    expect(steps.get('sent and stored')!.frame).toContain('stored on sent');
-    for (const at of ['sent, not stored yet', 'sent and stored']) expect(times(steps.get(at)!.frame, 'half a mess'), at).toBe(1);
+    for (const [at, branch] of [['sent, not stored yet', 'sent'], ['sent, moved again', 'sent 2'], ['sent, stored and undone', 'sent 2']] as const) {
+      const { frame } = steps.get(at)!;
+      expect(frame, at).toContain(`stored on ${branch}`);
+      expect(times(frame, 'half a mess'), at).toBe(1);
+      expect(frame.indexOf('half a mess'), at).toBeGreaterThan(frame.indexOf('── end history'));
+    }
+    expect(steps.get('sent, stored and undone')!.frame).toMatch(/\(undone\) \d\d:\d\d You: half a mess/);
+    expect(steps.get('moved once stored')!.frame).toContain('stored on after');
+    expect(steps.get('moved once stored')!.frame).not.toContain('half a mess');
     // The question still waits for its answer, so it is shown again.
     const asked = steps.get('quit question')!.frame;
     expect(asked).toContain('stored on asked');
@@ -878,6 +885,19 @@ describe("the TUI's branch moves, through runTui", () => {
     expect(alone).toContain('No children are running any more. Exit? [y/N]');
     expect(alone).not.toContain('Stop them before exit?');
   }, 40000);
+
+  for (const [scenario, name] of [['async-branch-own-switch', 'completed'], ['async-branch-own-switch-fails', 'failed']] as const) {
+    test(`after a message sent during the TUI's own switch, which ${name}, another client's checkout is drawn at once, without that message`, async () => {
+      const steps = await play(scenario);
+      expect(steps.get('switch ended')!.pushed).toEqual(['first: sent before it', 'first: sent during it']);
+      if (name === 'completed') expect(steps.get('switch ended')!.frame).not.toContain('sent during it');
+      const { frame } = steps.get('checkout')!;
+      expect(frame).toContain('stored on side');
+      expect(times(frame, 'Branch moved (by another client): side')).toBe(1);
+      expect(frame).not.toContain('sent before it');
+      expect(frame).not.toContain('sent during it');
+    }, 40000);
+  }
 });
 
 function parentRows(frame: string): Map<string, string> {

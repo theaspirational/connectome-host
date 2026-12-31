@@ -312,6 +312,20 @@ async function replied(id: string, text: string): Promise<void> {
   await until(async () => (await frame()).includes(text), 'the reply');
 }
 
+/** Another client's surgery or checkout, as agent-framework ends one: the store moved, then the trace. */
+function movedTo(branch: string, kind: string, agentName?: string, framework = first): void {
+  const sourceBranch = storeBranch;
+  storeBranch = branch;
+  history.splice(1, history.length, { id: branch, participant: 'agent', content: [{ type: 'text', text: `stored on ${branch}` }] });
+  framework.send('operator:action', { agentName, kind, result: { sourceBranch, targetBranch: branch } });
+}
+
+/** The operator's message sent last, stored as agent-framework stores it: its row, and at once the trace of its event. */
+function storedSent(id: string, text: string): void {
+  history.push({ id, participant: 'user', content: [{ type: 'text', text }] });
+  first.send('process:completed', { agentName: undefined, processEvent: lastPushed });
+}
+
 async function command(text: string): Promise<void> {
   await mockInput.typeText(text);
   mockInput.pressEnter();
@@ -745,13 +759,6 @@ async function play(): Promise<void> {
     await step('switched');
   } else if (scenario === 'async-branch-elsewhere') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
-    /** Another client's surgery or checkout, as agent-framework ends one: the store moved, then the trace. */
-    const movedTo = (branch: string, kind: string, agentName?: string) => {
-      const sourceBranch = storeBranch;
-      storeBranch = branch;
-      history.splice(1, history.length, { id: branch, participant: 'agent', content: [{ type: 'text', text: `stored on ${branch}` }] });
-      first.send('operator:action', { agentName, kind, result: { sourceBranch, targetBranch: branch } });
-    };
     await mockInput.typeText('half a mess');
     // One that moved nothing, and an action that moves no branch.
     first.send('operator:action', { kind: 'rollback', error: 'Cannot roll back while mira is busy' });
@@ -784,13 +791,20 @@ async function play(): Promise<void> {
     await step('during a turn');
     first.send('inference:completed');
     await step('turn ended');
-    // A move that lands before the framework has stored a message just sent.
+    // Moves that land before the framework has stored a message just sent,
+    // and one after.
     await pressed(() => mockInput.pressEnter(), 'Enter');
     movedTo('sent', 'checkout');
     await step('sent, not stored yet');
-    history.push({ id: 'u9', participant: 'user', content: [{ type: 'text', text: 'half a mess' }] });
-    first.send('process:completed', { agentName: undefined, processEvent: lastPushed });
-    await step('sent and stored');
+    movedTo('sent 2', 'checkout');
+    await step('sent, moved again');
+    storedSent('u9', 'half a mess');
+    undoneRows.add('u9');
+    first.send('window:undone', { retracted: 1 });
+    await step('sent, stored and undone');
+    undoneRows.clear();
+    movedTo('after', 'checkout');
+    await step('moved once stored');
     await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
     await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
     movedTo('asked', 'checkout');
@@ -798,6 +812,19 @@ async function play(): Promise<void> {
     fleetChild.status = 'exited';
     movedTo('alone', 'checkout');
     await step('quit question, the child gone');
+  } else if (scenario === 'async-branch-own-switch' || scenario === 'async-branch-own-switch-fails') {
+    await until(async () => (await frame()).includes('three ledgers'), 'the history');
+    const fails = scenario === 'async-branch-own-switch-fails';
+    await command('sent before it');
+    await command('/session switch other');
+    await until(async () => (await frame()).includes('switching'), 'the switch to start');
+    await command('sent during it');
+    await until(() => pushed.length === 2, 'the message to be sent');
+    endSwitch(fails ? 'failed' : 'switched');
+    await until(async () => (await frame()).includes(fails ? 'Session switch failed' : 'Session: other'), 'the switch to end');
+    await step('switch ended');
+    movedTo('side', 'checkout', undefined, fails ? first : second);
+    await step('checkout');
   } else if (scenario === 'undone-shed') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
     await streamed('a fifth ledger');
@@ -1295,7 +1322,7 @@ async function play(): Promise<void> {
     // reply, stored by the turn's end.
     await command('and the fifth?');
     await until(async () => (await frame()).includes('You: and the fifth?'), 'the message to show');
-    history.push({ id: 'u2', participant: 'user', content: [{ type: 'text', text: 'and the fifth?' }] });
+    storedSent('u2', 'and the fifth?');
     await replied('a2', 'a fifth ledger');
     await step('turn ended');
     undoneRows.add('u2');
@@ -1337,7 +1364,7 @@ async function play(): Promise<void> {
     history.splice(1, history.length);
     await command('and the fifth?');
     await until(async () => (await frame()).includes('You: and the fifth?'), 'the message to show');
-    history.push({ id: 'u2', participant: 'user', content: [{ type: 'text', text: 'and the fifth?' }] });
+    storedSent('u2', 'and the fifth?');
     await replied('a2', 'a fifth ledger');
     undoneRows.add('u2');
     undoneRows.add('a2');

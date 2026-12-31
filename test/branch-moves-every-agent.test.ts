@@ -6,6 +6,7 @@ import { AgentFramework, OperatorActionError } from '@animalabs/agent-framework'
 import { AutobiographicalStrategy } from '@animalabs/context-manager';
 import type { NormalizedRequest, NormalizedResponse, StreamEvent, YieldingStream } from '@animalabs/membrane';
 import { handleCommand, createBranchState, resetBranchState } from '../src/commands.js';
+import { TuiModule } from '../src/modules/tui-module.js';
 
 // Main's #264 tests, read onto this branch's commands (#291, HOST-1): /undo
 // and /redo are the framework's undo and redo on the agent's window, which
@@ -91,7 +92,7 @@ setDefaultTimeout(30_000);
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
 
-async function twoAgents() {
+async function twoAgents(modules: TuiModule[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'branch-moves-'));
   const { membrane, holdFor } = provider();
   const strategy = () => new AutobiographicalStrategy({
@@ -104,7 +105,7 @@ async function twoAgents() {
       { name: 'a', model: 'test-model', systemPrompt: 'You are a.', strategy: strategy() },
       { name: 'b', model: 'test-model', systemPrompt: 'You are b.', strategy: strategy() },
     ],
-    modules: [],
+    modules,
   });
   cleanup = async () => { await framework.stop(); rmSync(dir, { recursive: true, force: true }); };
   const cmOf = (name: string) => framework.getAgent(name)!.getContextManager();
@@ -204,6 +205,35 @@ describe('a branch move re-initializes every agent sharing the store', () => {
       ...['checkout', 'rollback', 'suppress'].map((kind) => ({ kind, moved: false, onFork: true, rowHeld: true })),
       { kind: 'suppress', moved: true, onFork: true, rowHeld: false },
     ]);
+  });
+
+  // Until its process:completed the TUI shows a sent message's line again at
+  // a redraw, and from then on relies on its row (#164). One held for an
+  // agent whose context couldn't follow the move is stored only later.
+  test("a message sent is stored by its event's process:completed trace, or, sent while a move holds the store, by the move's operator:action trace", async () => {
+    const w = await twoAgents([new TuiModule()]);
+    const cm = w.framework.getAgent('a')!.getContextManager();
+    const send = (content: string) => {
+      const event = { type: 'external-message' as const, source: 'tui', content, metadata: {}, triggerInference: false };
+      w.framework.pushEvent(event);
+      return event;
+    };
+    const seen: Array<{ type: string; stored: boolean }> = [];
+    let sent: unknown;
+    w.framework.onTrace((event) => {
+      const e = event as { type: string; processEvent?: unknown };
+      if (e.type !== 'operator:action' && (e.type !== 'process:completed' || e.processEvent !== sent)) return;
+      seen.push({ type: e.type, stored: JSON.stringify(cm.getAllMessages()).includes((sent as { content: string }).content) });
+    });
+    sent = send('sent at rest');
+    await w.framework.runUntilIdle();
+    expect(seen.splice(0)).toEqual([{ type: 'process:completed', stored: true }]);
+    const store = w.framework.getStore();
+    store.createBranchAt('side', store.currentBranch().name, store.currentSequence());
+    const moved = w.framework.switchBranch('side');
+    sent = send('sent during a move');
+    await Promise.all([moved, w.framework.runUntilIdle()]);
+    expect(seen).toEqual([{ type: 'process:completed', stored: false }, { type: 'operator:action', stored: true }]);
   });
 
   test('a branch move drops the undo /redo would put back, so /redo has nothing to redo', async () => {
