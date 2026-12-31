@@ -61,6 +61,7 @@ const TOOL_DESCRIPTION =
   'tool list if that lacks toolsets--open or toolsets--act) is the lighter option and keeps you running. ' +
   'The restart does not interrupt you: it happens once this turn has ended and nothing is in flight ' +
   '(no turn, subagent run or background script still going). ' +
+  'It also waits while a fleet child reports work. ' +
   'The host then exits with code 75 for whatever supervises it (launchd, systemd, a fleet parent) to start it again, ' +
   'usually within seconds; if nothing does, it stays down until someone starts it. Messages that arrive ' +
   'while it is down are handled by whatever catch-up each channel does on reconnect. ' +
@@ -325,7 +326,7 @@ export class LifecycleModule implements Module {
     const by = call.callerAgentName ?? null;
     const plainRestart = (pending: NonNullable<ReturnType<SelfRestartState['armedRequest']>>): string =>
       `a plain restart (lifecycle--restart) is pending, asked for by ${this.asker(pending, call.callerAgentName)} at ` +
-      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle, nothing is in flight and no fleet child that answers reports work, and ` +
+      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle, nothing is in flight and no fleet child's latest answer reports work, and ` +
       (this.selfRestart ? 'lifecycle--restart with cancel: true disarms it, for an agent given that tool.'
         : 'it isn\'t yours to cancel, since ' +
         'lifecycle--restart isn\'t granted here.') +

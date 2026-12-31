@@ -391,11 +391,11 @@ Once this host has been quiet for its own 500 ms, it goes ahead if
   unanswered for 10 s.
 
 So a busy answer holds the restart, with no time limit, until the child answers that
-it is idle, or stops running. A child that said it was
+it is idle, stops running, or is connected to again (below). A child that said it was
 busy and then hangs holds it too. An adopted child (§4.5) has stopped running once its
-connection is closed and no process has its pid. A child that can't be reached, hangs, or runs a
-release that doesn't know the request holds it for those 10 s only, and
-`headless.log` names it. What a child answered, and its 10 s, count for one
+connection is closed and no process has its pid. A child that has given no busy answer
+on its current connection, and can't be reached, hangs, or runs a release that doesn't
+know the request, holds it for those 10 s only, and `headless.log` names it. What a child answered, and its 10 s, count for one
 connection to it: a child started again or connected to again is asked anew. A child
 still starting after its 10 s can be stopped by signal, without a stop claim.
 
@@ -404,7 +404,8 @@ pauses sending at that limit. A look expires after an hour; only replies matched
 expiry and processed before shutdown count. The 2 s run from receipt, not from when the
 child sampled its work. When more than a second passes between two of the parent's own
 checks (every 100 ms), as after a stall, that time adds nothing to a child's 10 s, since
-its answer may be waiting to be read.
+its answer may be waiting to be read. While every check comes that late, the 10 s don't
+advance.
 
 As an update's try does, a look connects again to a child whose socket another
 client took, which closes that client's connection. While a restart is armed, no

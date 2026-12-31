@@ -108,6 +108,20 @@ for (const [what, atWork] of [
   });
 }
 
+test('the hold\'s time is that of the newest report, where one busy child goes on answering and another fell silent', async () => {
+  for (const speaks of ['kid', 'tot']) {
+    const run = fakeHost((name, at) => ({ answer: name === speaks || at === 0 ? MID_TURN : null }), { names: () => ['kid', 'tot'] });
+    await run.goesAt(never, 200);
+    const { since, at: first } = run.children.heldBy(REQUEST)!;
+    await Bun.sleep(5);
+    await run.goesAt(never, 6_000);
+    const hold = run.children.heldBy(REQUEST)!;
+    expect(hold.children.map(({ host }) => host)).toEqual(['kid', 'tot']);
+    expect(hold.since).toBe(since);
+    expect(hold.at > first).toBe(true);
+  }
+});
+
 test('a child quiesced by its operator holds nothing by that alone', async () => {
   expect(await fakeHost(() => ({ answer: says({ operatorHold: { reason: 'maintenance' } }) })).goesAt(always, 5_000)).toBe(500);
 });

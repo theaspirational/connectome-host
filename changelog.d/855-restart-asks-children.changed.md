@@ -6,7 +6,7 @@
   restart until the agent cancels it (`cancel: true`) or the host is stopped the ordinary way. `headless.log` and the
   agent's `lifecycle--restart` and `lifecycle--update check` name the child and what is going there. A child that
   doesn't answer holds the restart for 10 s, unless its latest answer was that it is busy: that holds it until the
-  child answers that it is idle, or its process ends. A child on a release before this one can't read the request, so its
+  child answers that it is idle, is connected to again or ends. A child on a release before this one can't read the request, so its
   work is still cut off after those 10 s: restart such a child on this release first. So can the work of a child that
   is still starting then, and work that a child starts after its latest answer. An extension's older
   `FleetModule` can send looks, but without a connection count it can carry an answer or silence across reconnects and
