@@ -139,7 +139,7 @@ test('a session switch before any client connects leaves the first client the ne
     await until(() => client.events.some(event => event.type === 'lifecycle' && event.phase === 'replay-truncated'), 'truncation line');
     expect(client.events.filter(event => event.replay === true).map(event => event.agentName)).toEqual(['fixture.reader-9']);
     expect(client.events.find(event => event.phase === 'replay-truncated')).toMatchObject({ dropped: 250, kept: 1 });
-  }, { FIXTURE_BOOT_TURN: 'spoke' });
+  }, { FIXTURE_BOOT_TURN: 'ending-at-1000' });
 });
 
 test('a turn the framework ran and finished at boot, before the socket listened, ends in an idle the first client meets: ready says idle, or lifecycle:idle follows it', async () => {
