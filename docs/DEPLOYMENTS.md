@@ -271,7 +271,8 @@ under the working directory):
   Don't let `logrotate` move these logs: the host and a running child would go
   on writing to the moved file. Its `copytruncate` works, with `dateext` or
   `olddir`: otherwise its first copy is named `<name>.1` too, and one of the two
-  is lost.
+  is lost. Lines written between the end of its copy and the emptying are lost,
+  as are those another process writes at that point of the host's own rollover.
 - **Inference failures** (agent-framework). When a turn's inference fails after
   its retries, the framework does three things. It prints
   `[inference-failed] agent=… consecutive=N type=… status=… code=…: <reason>`
