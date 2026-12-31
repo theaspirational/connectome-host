@@ -1,3 +1,4 @@
+import { newExtensionWork } from '../src/extensions.ts';
 import { runHeadless } from '../src/headless.ts';
 import type { AppContext } from '../src/index.ts';
 import { WriteStream, readFileSync, writeFileSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { once } from 'node:events';
 import { slowLogWrites } from './slow-log-writes.ts';
 
 const mode = process.argv[2];
-if (!['healthy', 'failure', 'delayed-failure', 'ready-window', 'slow-log-failure', 'late-write-failure', 'stuck-log'].includes(mode)) throw new Error('Unknown shutdown fixture mode');
+if (!['healthy', 'claimed', 'failure', 'delayed-failure', 'ready-window', 'slow-log-failure', 'late-write-failure', 'stuck-log'].includes(mode)) throw new Error('Unknown shutdown fixture mode');
 if (mode === 'slow-log-failure' || mode === 'late-write-failure') slowLogWrites(100);
 if (mode === 'stuck-log') slowLogWrites(Infinity);
 const answered: Array<Promise<void>> = [];
@@ -77,7 +78,16 @@ if (mode === 'ready-window') {
   } as typeof listen;
 }
 let stopCalls = 0;
+const extensionWork = newExtensionWork();
+let stopping = false;
 await runHeadless({
+  extensionWork,
+  get stopping() { return stopping; },
+  // The stop's first step, before it logs or sends anything.
+  set stopping(on: boolean) {
+    stopping = on;
+    writeFileSync(join(process.env.DATA_DIR!, 'claimed'), String(extensionWork.stopClaimed));
+  },
   recipe: { name: 'Shutdown test', agent: { name: 'fixture' } },
   agentName: 'fixture',
   framework: {
@@ -85,6 +95,7 @@ await runHeadless({
     getHostModeStatus: () => ({ drained: true, activeTurnAgents: [], parkedAdmissions: 0, gatedRequests: 0, backgroundScripts: 0 }),
     getQueueDepth: () => 0,
     getAllModules: () => [],
+    getModule: () => null,
     onTrace: () => () => {},
     async stop() {
       stopCalls++;

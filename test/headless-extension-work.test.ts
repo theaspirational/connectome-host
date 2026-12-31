@@ -13,7 +13,7 @@ const EXTENSION = fileURLToPath(new URL('./fixtures/reporting-extension.ts', imp
 
 function start(
   reports: 'counter' | 'rejects' | 'nothing',
-  { modules, registers, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'notices'; prepare?: (dir: string) => void } = {},
+  { modules, registers, fleet, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'late-fleet' | 'notices'; fleet?: object; prepare?: (dir: string) => void } = {},
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'extension-work-')));
   prepare?.(dir);
@@ -22,7 +22,7 @@ function start(
     name: 'Extension work test',
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
     modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, ...modules },
-    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers } } },
+    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers, fleet } } },
   }));
   const host = Bun.spawn([process.execPath, INDEX, recipe, '--headless'], {
     cwd: dir, env: { ...process.env, DATA_DIR: dir, CONNECTOME_IDLE_STOP: '1' }, stdout: 'ignore', stderr: 'pipe',
@@ -137,15 +137,20 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
   }
 }, 40_000);
 
-for (const { how, claimed, code, stop } of [
+for (const { how, claimed, code, stop, registers } of [
   { how: 'its parent\'s armed restart', claimed: true, code: 75, stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
+  { how: 'the armed restart of a parent whose extension registered the fleet', claimed: true, code: 75, registers: 'fleet' as const,
+    stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
+  { how: 'the armed restart of a parent whose extension added the fleet after startup', claimed: true, code: 75, registers: 'late-fleet' as const,
+    stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
   { how: 'its parent\'s ordinary stop', claimed: false, code: 0, stop: (run: ReturnType<typeof start>) => run.host.kill('SIGTERM') },
   { how: 'a kill of it alone', claimed: false, code: null, stop: (run: ReturnType<typeof start>) => run.command('/fleet kill kid') },
 ]) {
   test(`a real fleet child stopped by ${how}: its extensions see stopClaimed ${claimed}${claimed ? ' and start nothing new' : ''}`, async () => {
     const kid = (dir: string): string => join(dir, 'kid');
+    const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
     const run = start('counter', {
-      modules: { fleet: { children: [{ name: 'kid', recipe: './kid.json', dataDir: './kid' }] } },
+      ...(registers ? { registers, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
       prepare: (dir) => {
         mkdirSync(kid(dir));
         writeFileSync(join(dir, 'kid.json'), JSON.stringify({

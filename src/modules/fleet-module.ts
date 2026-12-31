@@ -269,7 +269,7 @@ export class FleetModule implements Module {
   private connections = 0;
   private eventSubscribers = new Map<string, Set<FleetEventSubscription>>();
   private exitHandler: (() => void) | null = null;
-  private stopClaimed: () => boolean = () => false;
+  private stopClaimed = false;
 
   constructor(config: FleetModuleConfig = {}) {
     this.monotonic = config.monotonic ?? (() => performance.now());
@@ -382,10 +382,10 @@ export class FleetModule implements Module {
     this.storeSync = sync;
   }
 
-  /** Asked as this host stops: whether the stop is one that sets its extensions'
-   *  `api.stopClaimed`, which its children's extensions then learn too. */
-  setStopClaimed(stopClaimed: () => boolean): void {
-    this.stopClaimed = stopClaimed;
+  /** Called as this host stops, if the stop is one that sets its extensions'
+   *  `api.stopClaimed`: this module's `stop()` then tells its children's too. */
+  claimStop(): void {
+    this.stopClaimed = true;
   }
 
   private persistState(sync = false, list = false): string | null {
@@ -2728,7 +2728,7 @@ export class FleetModule implements Module {
 
     const leaderThere = proc === null && child.socket !== null;
     if (child.socket) {
-      const stopClaimed = this.stopping && this.stopClaimed();
+      const stopClaimed = this.stopping && this.stopClaimed;
       try { this.sendToChild(child, { type: 'shutdown', graceful: true, ...(stopClaimed ? { stopClaimed } : {}) }); } catch { }
     }
 

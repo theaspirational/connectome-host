@@ -67,6 +67,7 @@ import {
 } from './idle-stop.js';
 import { noticeHomeFailedInThisProcess } from './modules/notice-home.js';
 import { NoticesModule } from './modules/notices-module.js';
+import type { FleetModule } from './modules/fleet-module.js';
 import type { WebUiModule } from './modules/web-ui-module.js';
 import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { StartRefusal } from './update/host.js';
@@ -1370,6 +1371,12 @@ export async function runHeadless(
       }
     }
     const told = stopBeacon();
+    if (extensionWork.stopClaimed) {
+      // By name, and only now: an extension's fleet can come from another copy of the class, or after startup.
+      try { (app.framework.getModule('fleet') as Partial<FleetModule> | null)?.claimStop?.(); } catch (err) {
+        log(`the fleet couldn't be told that the stop is claimed: ${String(err)}`);
+      }
+    }
     try { await stopFramework(app.framework); } catch (err) {
       exitCode = 1;
       log(`framework.stop() failed: ${String(err)}`);

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connectWhenAccepting } from './ipc-connect.js';
 
-for (const mode of ['healthy', 'failure', 'delayed-failure', 'ready-window', 'slow-log-failure', 'late-write-failure', 'stuck-log']) {
+for (const mode of ['healthy', 'claimed', 'failure', 'delayed-failure', 'ready-window', 'slow-log-failure', 'late-write-failure', 'stuck-log']) {
   test(`headless shutdown ${mode} reports exit status and cleans IPC artifacts`, async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'headless-stop-')));
     const child = spawn(process.execPath, [join(import.meta.dir, 'mock-headless-shutdown-child.ts'), mode], {
@@ -39,15 +39,16 @@ for (const mode of ['healthy', 'failure', 'delayed-failure', 'ready-window', 'sl
         timer = setTimeout(() => reject(new Error('No ready event')), 3000);
       });
       clearTimeout(timer);
-      socket.write('{"type":"shutdown"}\n{"type":"shutdown"}\n');
+      socket.write(mode === 'claimed' ? '{"type":"shutdown","stopClaimed":true}\n' : '{"type":"shutdown"}\n{"type":"shutdown"}\n');
       timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
       const result = await closed;
       clearTimeout(timer);
       expect(result.signal).toBeNull();
-      expect(result.code).toBe(mode === 'healthy' || mode === 'ready-window' || mode === 'stuck-log' ? 0 : 1);
+      expect(result.code).toBe(mode === 'healthy' || mode === 'claimed' || mode === 'ready-window' || mode === 'stuck-log' ? 0 : 1);
       if (mode === 'stuck-log') expect(stderr).toContain("headless.log hadn't taken its last lines after 2 s");
       else expect(stderr).not.toContain("headless.log hadn't taken its last lines");
       expect(JSON.parse(readFileSync(join(dir, 'stop-calls.json'), 'utf8'))).toEqual({ stopCalls: 1 });
+      expect(readFileSync(join(dir, 'claimed'), 'utf8')).toBe(String(mode === 'claimed'));
       if (mode === 'ready-window') {
         expect(JSON.parse(readFileSync(join(dir, 'stop-order.json'), 'utf8'))).toEqual([
           'stop-entered', 'listen-callback', 'stop-returning',

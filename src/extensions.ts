@@ -106,11 +106,11 @@ export interface ExtensionApi {
   reportWork(count: () => number): void;
   /** True once a stop that heeds `reportWork` has begun, which is before any
    *  module's `stop()` runs: start no work from then on. Those are stop-if-idle,
-   *  a restart or an update that an agent armed, and `--exit-when-idle`. In a
-   *  child of a recipe's fleet, its parent's armed restart, armed update or
-   *  `--exit-when-idle` sets it too, if the parent is connected to it as that
-   *  stop begins; the parent doesn't wait for the child's work then. Any other
-   *  stop leaves it false. Read it from `api` each time. */
+   *  a restart or an update that an agent armed, and `--exit-when-idle`. A
+   *  fleet child's extensions also read true once it receives a `shutdown` with
+   *  `stopClaimed: true`, which a parent sends for its own armed restart, armed
+   *  update or `--exit-when-idle`; only the armed update first checks the
+   *  child's work. Any other stop leaves it false. Read it from `api` each time. */
   readonly stopClaimed: boolean;
 }
 

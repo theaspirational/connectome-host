@@ -26,8 +26,8 @@ export type IncomingCommand =
    *  and without it as the headless socket's. */
   | { type: 'command'; command: string; corrId?: string; typed?: string; from?: 'fleet' }
   /** Shut down; `graceful: false` changes only the reason `lifecycle:exiting` gives.
-   *  `stopClaimed: true` is a parent's own stop that set its extensions'
-   *  `api.stopClaimed`: the child sets it for its extensions too. */
+   *  `stopClaimed: true`, sent when the parent's own stop set its extensions'
+   *  `api.stopClaimed`, sets it for the child's extensions too. */
   | { type: 'shutdown'; graceful?: boolean; stopClaimed?: boolean }
   /** Request a state snapshot. The child responds with a single 'snapshot'
    *  event carrying the full agent tree, exempt from subscription filtering.

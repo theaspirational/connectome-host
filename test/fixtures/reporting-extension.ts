@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassthroughStrategy } from '@animalabs/context-manager';
-import type { Module } from '@animalabs/agent-framework';
+import type { AgentFramework, Module } from '@animalabs/agent-framework';
 import type { ExtensionApi } from '../../src/extensions.ts';
-import { FleetModule } from '../../src/modules/fleet-module.ts';
+import { FleetModule, type FleetModuleConfig } from '../../src/modules/fleet-module.ts';
 import { noticeHomeDirectory } from '../../src/modules/notice-home.ts';
 import { NoticesModule } from '../../src/modules/notices-module.ts';
 import { selfRestart } from '../../src/self-restart.ts';
@@ -34,6 +34,16 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
     } finally {
       atWork--;
     }
+  };
+
+  // Once the host is up, and from another copy of the module, whose class isn't the host's.
+  const addFleet = async (framework: AgentFramework): Promise<void> => {
+    while (!existsSync(at('ipc.sock'))) await Bun.sleep(5);
+    const copy = await import(`${new URL('../../src/modules/fleet-module.ts', import.meta.url).pathname}?copy`) as { FleetModule: typeof FleetModule };
+    const fleet = new copy.FleetModule(config.fleet as FleetModuleConfig);
+    if (fleet instanceof FleetModule) throw new Error('the fixture got the host\'s own class');
+    await framework.addModule(fleet);
+    fleet.launchAutoStart();
   };
 
   let strategies = 0;
@@ -74,7 +84,7 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
       await Bun.sleep(50);
     },
   }));
-  if (config.registers === 'fleet') api.registerModule(() => new FleetModule());
+  if (config.registers === 'fleet') api.registerModule(() => new FleetModule(config.fleet as FleetModuleConfig | undefined));
   if (config.registers === 'notices') {
     api.registerModule(() => new NoticesModule({
       agentName: 'agent', home: NOTICE_HOME,
@@ -85,7 +95,10 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
     name: 'last',
     getTools: () => [],
     async start() {},
-    setFramework() { if (existsSync(at('fail-setup'))) throw new Error('the fixture fails this setup'); },
+    setFramework(framework: AgentFramework) {
+      if (existsSync(at('fail-setup'))) throw new Error('the fixture fails this setup');
+      if (config.registers === 'late-fleet') void addFleet(framework);
+    },
     async handleToolCall() { return { success: false, error: 'no tools' }; },
     async onProcess() { return {}; },
     async stop() {},

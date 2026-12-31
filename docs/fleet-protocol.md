@@ -92,8 +92,7 @@ through `process.stdout.write` and `process.stderr.write` once the log has
 ended goes to its stderr too; `console.*` writes to its stdout and
 stderr directly, before and after. `graceful: false` only changes the
 reason string. `stopClaimed: true` also tells the child's extensions that the
-stop is claimed (§1.3), as the shutdown begins; a parent sends it only when its
-own stop is one that tells its extensions so.
+stop is claimed (§1.3), as the shutdown begins.
 
 
 ### 1.1 Quarantine socket
@@ -371,12 +370,11 @@ takes its place. A fleet child tells an armed update of its own extensions' work
 its other work in flight, each time it is asked; work that starts there after the
 last ask isn't waited for. A parent's armed self-restart and its
 `--exit-when-idle` don't ask its children. When any of these three goes ahead,
-the parent's `shutdown` tells each child it is connected to that the stop is
-claimed (`stopClaimed`, §2.1), and the child's extensions read `api.stopClaimed` as
-true from then on. Work already under way in the child then has only the child's
-own stop to finish in: a module's `stop()` can wait for it, until the parent
-ends the child with SIGKILL, `gracefulShutdownMs` and then `sigtermEscalationMs`
-after the `shutdown` (15 s in all by default).
+the parent's `shutdown` says that the stop is claimed (`stopClaimed`, §2.1), and
+nothing checks the child's work after that. A module of the child can still wait in
+its `stop()` for work under way: the parent waits for the child to exit, and by
+default sends SIGTERM after 10 s (`gracefulShutdownMs`) and SIGKILL after another
+5 s (`sigtermEscalationMs`).
 
 **Where the wait shows.** While an extension holds an armed update, the update's
 status names the extension and says since when, and how to get past it: in
@@ -505,16 +503,13 @@ What the author must keep to:
   stop, before `framework.stop()` is called. A `busy` or `refused` answer never
   sets it, nor does a restart or update that still waits, and nothing sets it
   back. The four stops in the table above set it, in the step that goes ahead.
-  In a fleet child, its parent's stop sets it too when that is an armed restart,
-  an armed update or `--exit-when-idle`: as the child reads the parent's
-  `shutdown`, which is after the parent's own extensions saw it, and whether or
-  not the child has work under way. No other stop does: not `fleet--kill` or
-  `fleet--restart`, nor a parent's ordinary stop or session switch, nor a
-  person's own Restart of the parent. It also stays false in a child stopped by
-  signal alone, such as one still starting, with no connection yet, when the
-  parent's stop began; in a child of a fleet that an extension makes itself
-  rather than the parent recipe's `modules.fleet`; and where either host is too
-  old for the field.
+  A fleet child sets it too when it receives a `shutdown` with
+  `stopClaimed: true` (§2.1), whether or not it has work under way. No other stop
+  does: not `fleet--kill` or `fleet--restart`, nor a parent's ordinary stop or
+  session switch, nor a person's own Restart of the parent. If the parent has no
+  connection when it tries to send `shutdown`, it sends no claim, even if the child
+  connects during the grace period. A child stopped by signal alone receives no
+  claim, and nor does one whose parent's fleet module is too old to send it.
 
 A module's `stop()` comes too late for that last rule. agent-framework 0.38.0
 first waits for streams, scripts, a maintenance pass, its event loop and
@@ -555,7 +550,7 @@ Types live in `IncomingCommand` (`src/modules/fleet-types.ts`).
 | `subscribe` | `events: string[]` | **Replaces** the filter (not additive; `[]` blocks every non-exempt event). No reply. |
 | `text` | `content`, `from?`, `corrId?` | Pushes an `external-message`, which requests inference; a recipe's wake gate may decline it, and then no turn starts. Without `from`, its `source` is `'headless'`, and the agent is told the message has no channel locus, so a plain-prose reply won't reach a chat surface. With `from: "console"`, as `connectome send` sends it, its `source` is `'cli'`, as batch mode's lines are, with no such note. The row it's stored as keeps its `corrId` (`record:appended`). A received text counts as activity, and stays in flight until a framework has processed it: the next `lifecycle:turn-work-done` and `lifecycle:idle` cover it (their `texts`). In a session switch, a text the replaced framework hadn't taken from its queue, and one the stopped framework refuses, goes to the new session's framework when the host follows the switch. If the switch fails, no framework runs, so those texts stay in flight, neither comes, and an `--exit-when-idle` host doesn't exit on its own. While a switch is under way the host isn't quiet, and a second switch is refused until it has finished, before any session is made or made active. |
 | `command` | `command` (e.g. `"/status"`), `corrId?`, `from?` | Runs through the slash-command handler (`src/commands.ts`). With `from: "fleet"`, as `fleet--command` sends it, the operator log records the move, rollback, undo, redo or nudge the command makes as the fleet's; without it, as the headless socket's. `from` is the frame's own word, so it grants nothing: a command refused to the socket's clients is refused whatever `from` says. `/release-provider-wait` is such a command: refused with `from: "fleet"` and without it (see the README's slash commands for who may give it). Each output line comes back as a `command-output` event. With a `corrId`, each line carries it and a `command-done` ends the answer, after any follow-up the command awaits; without one, nothing marks the last line. `/quit` triggers shutdown, after the `command-done`. |
-| `shutdown` | `graceful?`, `stopClaimed?` | See Shutdown above. With `stopClaimed: true`, the child's extensions read `api.stopClaimed` as true from then on (§1.3). A parent sends it when its own stop is an armed restart, an armed update or `--exit-when-idle`, and never for `fleet--kill` or `fleet--restart`. An older child ignores it. |
+| `shutdown` | `graceful?`, `stopClaimed?` | See Shutdown above. With `stopClaimed: true`, the child's extensions read `api.stopClaimed` as true from then on (§1.3). A parent sends it when its own stop is an armed restart, an armed update or `--exit-when-idle`, and never for `fleet--kill` or `fleet--restart`. The host's module named `fleet` sends it, whether the recipe or an extension made it. An older child ignores it. |
 | `describe` | `corrId?` | → `snapshot` |
 | `request-lessons` | `corrId?` | → `lessons-snapshot` |
 | `request-workspace-mounts` | `corrId?` | → `workspace-mounts-snapshot` |
@@ -892,8 +887,8 @@ restarting is disabled for that child. A child's self-restart (exit 75) is a
 non-zero exit like any other: the parent restarts it only with `autoRestart`
 set, and counts it toward the cap. A child the parent adopted (§4.5) has no
 exit the parent sees, so it stays down after a self-restart. A parent's own
-self-restart stops its children without waiting for their work, and tells
-their extensions that the stop is claimed (§1.3). The restarted parent
+armed self-restart stops its children without first checking their work, and
+tells their extensions that the stop is claimed (§1.3). The restarted parent
 starts its `autoStart` entries again, and any other child stays down until
 it is launched again.
 

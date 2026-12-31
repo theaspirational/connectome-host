@@ -2394,8 +2394,8 @@ const modulesShape = {
    * fleet parent restarts a child only when the child's entry sets
    * `autoRestart`, and counts each restart toward its cap of 3 in 60 s, so
    * `cooldownMinutes: 0` can leave a fast-restarting child down; a child the
-   * parent adopted has no exit it sees, and stays down. A fleet parent's own
-   * self-restart stops its children without waiting for their work, and the
+   * parent adopted has no exit it sees, and stays down. A fleet parent's armed
+   * self-restart stops its children without first checking their work, and the
    * restarted parent starts again only its `autoStart` children. Only
    * headless mode arms it; elsewhere the tool refuses. After the restart one
    * context line says which agent asked, when, why, and when the host came
