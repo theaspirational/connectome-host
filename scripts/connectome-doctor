@@ -59,6 +59,10 @@ def parse_iso(s):
         return None
 
 
+def printable(path):
+    return path.encode(sys.stdout.encoding, "backslashreplace").decode(sys.stdout.encoding)
+
+
 def warn(msg):
     WARNINGS.append(msg)
 
@@ -150,7 +154,7 @@ if unit is None:
 data_dir = os.path.expanduser(data_dir) if data_dir else os.path.join(install_dir, "data")
 logs_dir = os.path.join(install_dir, "logs")
 
-print(f"connectome-doctor — {install_dir}  ({unit})")
+print(f"connectome-doctor — {printable(install_dir)}  ({printable(unit)})")
 print("=" * 72)
 
 unit_q = shlex.quote(unit)
@@ -163,7 +167,7 @@ def ask_manager(manager):
     can't be asked."""
     text, why = run(f"{SYSTEMCTL[manager]} show {unit_q} -p LoadState -p ActiveState -p SubState -p NRestarts "
                     "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User")
-    shown = dict(line.split("=", 1) for line in (text or "").splitlines() if "=" in line)
+    shown = dict(line.split("=", 1) for line in (text or "").split("\n") if "=" in line)
     if "ActiveState" not in shown:
         about[manager] = f"can't be asked ({why or 'it gave no state'})"
         return None
@@ -173,10 +177,14 @@ def ask_manager(manager):
     if (manager == "system" or detected) and shown.get("LoadState") != "loaded":
         about[manager] = f"has one that is {shown['ActiveState']} and {shown.get('LoadState')}, so where it runs isn't known"
         return {}
-    where = shown["runs in"] = working_directory(manager, shown)
-    about[manager] = f"has one that is {shown['ActiveState']}, with the working directory {where}"
+    where = working_directory(manager, shown)
+    theirs, ours = real_directory(where) if os.path.isabs(where) else None, real_directory(install_dir)
+    shown["runs here"] = ours is not None and theirs == ours
+    about[manager] = (f"has one that is {shown['ActiveState']}, with the working directory {where}"
+                      + (", which can't be resolved" if theirs is None else
+                         ", while INSTALL_DIR can't be resolved" if ours is None else ""))
     # A user unit of an INSTALL_DIR that was given is read wherever it runs, as it always was.
-    return shown if runs_here(shown) or manager == "user" and not detected else {}
+    return shown if shown["runs here"] or manager == "user" and not detected else {}
 
 
 def working_directory(manager, shown):
@@ -185,6 +193,15 @@ def working_directory(manager, shown):
     if where == "~" and manager == "system":
         where += shown.get("User") or "root"
     return os.path.expanduser(where)
+
+
+def real_directory(path):
+    """The directory with its links resolved, or None where the kernel finds none: realpath alone makes one up for a path
+    that's broken, and that can be another install's."""
+    try:
+        return os.path.realpath(path) if os.path.isdir(path) else None
+    except OSError:  # a relative path, run from a directory that's gone
+        return None
 
 
 def is_missing(directory):
@@ -201,17 +218,9 @@ def serves(shown):
     return bool(shown) and shown["ActiveState"] in ("active", "reloading", "refreshing") and shown.get("MainPID") != "0"
 
 
-def runs_here(shown):
-    """Whether the unit's working directory is INSTALL_DIR itself: one below it can be another install's."""
-    try:
-        return os.path.isabs(shown["runs in"]) and os.path.realpath(shown["runs in"]) == os.path.realpath(install_dir)
-    except OSError:  # a relative path, run from a directory that's gone
-        return False
-
-
 # The system's unit of this install is read where the user has none, or where it serves and the user's here doesn't.
 user = ask_manager("user")
-system = {} if serves(user) and runs_here(user) else ask_manager("system")
+system = {} if serves(user) and user["runs here"] else ask_manager("system")
 if system and (not user or serves(system)):
     manager, props = "system", system
 elif user:
@@ -236,7 +245,7 @@ if manager:
           f"started {age(start_ts)}  restarts={props.get('NRestarts','?')}")
     other = "; ".join(f"the {m} manager {said}" for m, said in about.items() if m != manager and said != "has none")
     if other:
-        print(f"             {C_DIM}{other}{C_OFF}")
+        print(f"             {C_DIM}{printable(other)}{C_OFF}")
     if active not in ("active", "running"):
         load = props.get("LoadState", "loaded")
         if active not in ("inactive", "failed"):
@@ -261,18 +270,16 @@ if manager:
 else:
     no_unit = f"{unit}'s state isn't known" if unasked else f"no {unit} was found for this install"
     found = f"{no_unit}: " + "; ".join(f"the {m} manager {said}" for m, said in about.items())
-    print(f"service    : {C_RED}{found}{C_OFF}")
+    print(f"service    : {C_RED}{printable(found)}{C_OFF}")
     warn(f"{found} — " + (
         "run this script where each manager answers, such as in a login of the user whose unit it is" if unasked else
+        "its logs and gate dump weren't asked for: check that INSTALL_DIR and the unit's working directory are there, and that "
+        "this user may look at them" if any("can't be resolved" in said for said in about.values()) else
         f"to check a host in another directory, give that directory as INSTALL_DIR and {unit} as UNIT"
         if any("directory" in said for said in about.values()) else
         "give the host's unit as UNIT, after INSTALL_DIR; another user's own unit is seen only when that user runs this script"))
 if start_ts and NOW - start_ts < 300:
     warn(f"service started only {age(start_ts)} — recent restart/crash?")
-
-
-def printable(path):
-    return path.encode(sys.stdout.encoding, "backslashreplace").decode(sys.stdout.encoding)
 
 
 def check_disk(name, path, risk, measured=None):
@@ -368,9 +375,9 @@ elif os.path.exists(agent_log):
 else:
     journal_log = True
 if last_error is not None:
-    print(f"journal    : {C_RED}can't be read: {last_error}{C_OFF}")
+    print(f"journal    : {C_RED}can't be read: {printable(last_error)}{C_OFF}")
 else:
-    print(f"journal    : last entry {age(jts)}" + ("" if journal_log else f"  {C_DIM}(stdout/err -> {agent_log}){C_OFF}")
+    print(f"journal    : last entry {age(jts)}" + ("" if journal_log else f"  {C_DIM}(stdout/err -> {printable(agent_log)}){C_OFF}")
           + (f"  {C_RED}its search by pattern failed: {search_error}{C_OFF}"
              if journal_log and search_error is not None and start_ts is not None else ""))
     if not journal_log and (jts is None or (start_ts and jts < start_ts)):
@@ -786,6 +793,7 @@ print()
 print("pipeline ladder (last seen per stage):")
 prev_ts = None
 for name, ts, detail in stages:
+    detail = printable(detail)
     mark = f"{C_GRN}o{C_OFF}" if ts else f"{C_RED}x{C_OFF}"
     lag = ""
     if prev_ts and ts and prev_ts - ts > 300:
@@ -817,8 +825,9 @@ print()
 for where, found, why, unread in sources:
     if unread is not None:
         warn(unread)
+    where = printable(where)
     if found is None:
-        print(f"recent failures in {where}: {C_YEL}not known: {why}{C_OFF}")
+        print(f"recent failures in {where}: {C_YEL}not known: {printable(why)}{C_OFF}")
     elif found:
         print(f"recent failures in {where}:")
         for ln in found[-5:]:
@@ -894,7 +903,7 @@ if active in ("active", "running"):
         _, refused = run(f"kill -USR2 {pid}")
         dump = why = None
         finished = False
-        where = f"{unit}'s journal" if journal_log else agent_log
+        where = printable(f"{unit}'s journal" if journal_log else agent_log)
         if refused is None:
             deadline = time.monotonic() + DUMP_WAIT
             while dump is None and why is None:
@@ -945,7 +954,7 @@ if active in ("active", "running"):
             warn(f"no [diagnostics] line was seen within {DUMP_WAIT} s of SIGUSR2, so the gate dump isn't known")
 elif not manager and not unasked:
     print()
-    print(f"live gate dump: {C_DIM}not asked: {no_unit}{C_OFF}")
+    print(f"live gate dump: {C_DIM}not asked: {printable(no_unit)}{C_OFF}")
 elif not manager:
     print()
     print(f"live gate dump: {C_DIM}not asked: the unit's state can't be read{C_OFF}")
@@ -955,7 +964,7 @@ print()
 if WARNINGS:
     print(f"{C_YEL}=== findings ==={C_OFF}")
     for w in WARNINGS:
-        print(f"  {C_YEL}*{C_OFF} {w}")
+        print(f"  {C_YEL}*{C_OFF} {printable(w)}")
     sys.exit(1)
 else:
     blind = [name for name, _, _ in stages if name in unknown]

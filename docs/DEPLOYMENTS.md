@@ -283,19 +283,26 @@ under the working directory):
   It asks the user's systemd manager for `UNIT`, and the system's too unless
   the user's runs it in `INSTALL_DIR`. The `service` line says whose unit it
   reads. It uses a system unit only if its working directory, with links
-  resolved, is `INSTALL_DIR`; otherwise it names the unit and leaves its
-  journal and its host alone. If `INSTALL_DIR` is given, a user unit is read
-  wherever it runs, unless a system unit serves in `INSTALL_DIR`. For a stopped system unit it gives no start command,
-  but says what to check first, since the user it runs as may have a unit of
-  their own on the same data. While the data directory that setup recorded is
-  missing, it says that instead of any start advice. Reading the system journal
-  can need root or the `systemd-journal` group, and the script says so when it
-  can't be read. Without `INSTALL_DIR`, it reads `~/mythos-cm` where that
-  exists, and otherwise the current directory, if that holds an install or a
-  checkout. Without `UNIT`, it takes `<name>-agent.service`, from
-  `INSTALL_DIR`'s name less any `-cm`. For an install it finds in the current
-  directory, it takes the unit that `connectome service install` writes. The
-  system unit in [webui-deployment.md](./webui-deployment.md) is read with
+  resolved, is `INSTALL_DIR`. Otherwise, or if either directory can't be
+  resolved, it names the unit and leaves its journal and its host alone. With
+  explicit `INSTALL_DIR` or the `~/mythos-cm` default, a same-named user unit can
+  supply logs, receive `SIGUSR2` or get start advice even when it runs
+  elsewhere. A serving system unit here wins over a user unit elsewhere. Start
+  commands are limited to loaded inactive or failed user units; permission and
+  startability aren't checked. For a selected stopped system unit, check as its
+  owner that no other host uses or will start on the same data. A missing
+  recorded data directory replaces start advice. If a system journal looks empty
+  or predates the run, the script probes access with `journalctl --system` and
+  reports any error. Reading it may require root or `systemd-journal`
+  membership. Without `INSTALL_DIR`, `~/mythos-cm` is read if present. Otherwise
+  the script looks in the current directory for `connectome-host/install.json`
+  with an absolute `dataDir` (version unchecked), or, if absent, `package.json`
+  naming `@animalabs/connectome-host`. A `connectome-host/current` link alone
+  isn't enough. Pass `INSTALL_DIR` too when using `--data-dir` from elsewhere.
+  Without `UNIT`, it takes `<name>-agent.service`, from `INSTALL_DIR`'s name
+  less any `-cm`. For an install it finds in the current directory, it takes the
+  unit that `connectome service install` writes. The system unit in
+  [webui-deployment.md](./webui-deployment.md) is read with
   `scripts/connectome-doctor /opt/connectome-host connectome-host.service`.
   It prints the service's state, the disk of the data
   directory (and the install's, if that's another), a ladder of when each

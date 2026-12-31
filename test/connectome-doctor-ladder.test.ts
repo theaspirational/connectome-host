@@ -941,7 +941,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
       expect(foundIn(ladder(at).out)).toContainEqual(`service is inactive, but ${said(other.dir)}: make sure that no host runs ` +
         'or starts on this install\'s data directory before you start this one with systemctl --user start connectome-test.service');
       for (const [shown, user, where] of [[other.dir, '', other.dir], [`!${other.dir}`, '', other.dir], ['', '', '/'],
-        ['~', '', '/root'], ['~', 'no-such-user', '~no-such-user']] as const) {
+        ['~', '', '/root']] as const) {
         systemctl(at, NO_UNIT, { ...theirs, runsIn: shown, user });
         const asked = asks(at);
         const { out } = ladder(at);
@@ -955,6 +955,82 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
       await settled(other.host);
       expect(signalled(other.host)).toBe(false);
     }
+  }, 20_000);
+
+  test('a system unit is only named where its working directory or INSTALL_DIR can\'t be resolved', async () => {
+    const at = await install({ listens: true });
+    const ember = join(at.work, 'ember');
+    mkdirSync(join(ember, 'other', 'target'), { recursive: true });
+    mkdirSync(join(ember, 'other', 'ember'));
+    // Through the link, the path is the install inside ember. Once the link is broken, it only reads as ember.
+    const link = join(at.work, 'missing');
+    symlinkSync(join(ember, 'other', 'target'), link);
+    const deployment = join(at.work, 'deployment');
+    symlinkSync('missing/../ember', deployment);
+    const checked = (installDir: string, runsIn: string) => {
+      systemctl(at, NO_UNIT, { runsIn });
+      const asked = asks(at);
+      const { out } = ladder(at, [], {}, at.unit, { args: [installDir, at.unit] });
+      expect(asked().filter((line) => line.startsWith('journalctl') || line.includes('--value'))).toEqual([]);
+      expect(out).not.toMatch(/systemctl (--user )?start|efore you start/);
+      rmSync(join(at.work, 'asked'));
+      return foundIn(out);
+    };
+    const NAMED = 'no connectome-test.service was found for this install: the user manager has none; the system manager has one ' +
+      'that is active, with the working directory ';
+    const CHECK = ' — its logs and gate dump weren\'t asked for: check that INSTALL_DIR and the unit\'s working directory are ' +
+      'there, and that this user may look at them';
+    expect(checked(deployment, ember)).toContainEqual(expect.stringContaining(`${NAMED}${ember} — to check a host in another directory`));
+    rmSync(link);
+    for (const broken of [deployment, `${at.work}/missing/../ember`]) {
+      expect(checked(broken, ember)).toContain(`${NAMED}${ember}, while INSTALL_DIR can't be resolved${CHECK}`);
+      expect(checked(ember, broken)).toContain(`${NAMED}${broken}, which can't be resolved${CHECK}`);
+    }
+    // systemd starts a unit whose directory may be missing in / when it is.
+    const gone = join(at.work, 'gone');
+    expect(checked(gone, `!${gone}`)).toContain(`${NAMED}${gone}, which can't be resolved${CHECK}`);
+    systemctl(at, NO_UNIT, { runsIn: '~', user: 'no-such-user' });
+    expect(foundIn(ladder(at).out)).toContain(`${NAMED}~no-such-user, which can't be resolved${CHECK}`);
+    await settled(at.host);
+    expect(signalled(at.host)).toBe(false);
+  }, 20_000);
+
+  test('a system unit\'s working directory is read whole, with a line separator in its name', async () => {
+    const at = await install({ listens: true });
+    const sibling = `${at.work}\u2028copy`;
+    mkdirSync(sibling);
+    dirs.push(sibling);
+    systemctl(at, NO_UNIT, { runsIn: sibling });
+    const { out } = ladder(at);
+    expect(foundIn(out)).toContainEqual(expect.stringContaining(`with the working directory ${sibling} — to check a host in another`));
+    await settled(at.host);
+    expect(signalled(at.host)).toBe(false);
+  });
+
+  test('a path the output\'s encoding can\'t hold is escaped in the lines on the unit, the recorded data and the install', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const cp1252 = { PYTHONIOENCODING: 'cp1252' };
+    const other = join(at.work, 'ж');
+    mkdirSync(join(other, 'connectome-host'), { recursive: true });
+    const record = (dir: string, dataDir: string) => writeFileSync(join(dir, 'connectome-host', 'install.json'), JSON.stringify({ v: 1, dataDir }));
+    systemctl(at, NO_UNIT, { runsIn: other });
+    const named = ladder(at, [], cp1252).out;
+    expect(service(named)).toMatch(/with the working directory .*\/\\u0436$/);
+    expect(foundIn(named)).toContainEqual(expect.stringMatching(/with the working directory .*\/\\u0436 . to check/));
+    mkdirSync(join(at.work, 'connectome-host'));
+    record(at.work, join(other, 'gone'));
+    systemctl(at, { active: 'inactive' }, { runsIn: other });
+    const missing = ladder(at, [], cp1252).out;
+    expect(missing).toMatch(/\n +the system manager has one that is active, with the working directory .*\/\\u0436\n/);
+    expect(foundIn(missing)).toContainEqual(expect.stringMatching(/^service is inactive, and .*\/\\u0436\/gone, the data directory that setup recorded, is missing/));
+    // With no INSTALL_DIR, every path comes from the current directory and its record.
+    record(other, join(other, 'data'));
+    mkdirSync(join(other, 'logs'));
+    writeFileSync(join(other, 'logs', 'agent.log'), '');
+    const { out } = ladder(at, [], { ...cp1252, HOME: join(at.work, 'home') }, '', { args: [], cwd: other });
+    expect(out).toMatch(/^connectome-doctor . .*\/\\u0436  \(\\u0436-agent\.service\)\n/);
+    expect(out).toContain('=== findings ===');
+    expect(out).not.toContain('Traceback');
   }, 20_000);
 
   test('a system unit whose working directory is a link to the install\'s is the install\'s', async () => {
@@ -1070,7 +1146,10 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     bin(at.bins, 'journalctl', 'case "$*" in *" -g "*) exit 1 ;; esac');
     const asked = asks(at);
     expect(ladder(at).out).toMatch(/^journal    : last entry never$/m);
-    expect(asked().filter((line) => line.startsWith('journalctl')).map((line) => line.split(' ')[1])).toEqual(['-u', '--system', '-u']);
+    expect(asked().filter((line) => line.startsWith('journalctl')).slice(0, 2)).toEqual([
+      'journalctl -u connectome-test.service -q --no-pager -n 1 -o short-unix',
+      'journalctl --system -u connectome-test.service -q --no-pager -n 1',
+    ]);
   });
 });
 
@@ -1149,6 +1228,7 @@ describe.skipIf(ladderUnrunnable)('the ladder with no INSTALL_DIR (#704)', () =>
   test('a user unit of the name worked out there, but of another install, is neither read nor signalled', async () => {
     const at = await install({ listens: true, unit: 'connectome-ember.service' });
     const dir = setUp(at, 'ember', { v: 1, dataDir: join(at.work, 'data'), extraState: [] });
+    mkdirSync(join(at.work, 'other', 'ember'), { recursive: true });
     systemctl(at, { runsIn: join(at.work, 'other', 'ember') });
     const { out } = bare(at, dir);
     expect(out).toContain(`the user manager has one that is active, with the working directory ${join(at.work, 'other', 'ember')}; the system manager has none`);
