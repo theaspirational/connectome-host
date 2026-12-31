@@ -38,14 +38,15 @@ export function ChatPane(props: {
     return map;
   });
 
-  const toolUseIds = createMemo(() => {
-    const set = new Set<string>();
+  /** Each loaded call's tool, by the call's id. */
+  const toolNames = createMemo(() => {
+    const map = new Map<string, string>();
     for (const m of props.chat.rows) {
       for (const b of m.blocks ?? []) {
-        if (b.kind === 'tool_use') set.add(b.id);
+        if (b.kind === 'tool_use') map.set(b.id, b.name);
       }
     }
-    return set;
+    return map;
   });
 
   return (
@@ -67,7 +68,13 @@ export function ChatPane(props: {
             when={m.toChild === undefined}
             fallback={<ChildNote msg={m} />}
           >
-            <MessageView msg={m} results={toolResults()} toolUseIds={toolUseIds()} scope={props.scope} />
+            <MessageView
+              msg={m}
+              results={toolResults()}
+              toolNames={toolNames()}
+              actionable={!!m.storeId && !!(props.actions?.canRollback || props.actions?.canSuppress)}
+              scope={props.scope}
+            />
           </Show>
         </MessageRow>
       )}</For>
@@ -168,12 +175,11 @@ function MessageRow(props: {
 }) {
   const actionable = (): boolean => !!props.storeId && (props.canRollback || props.canSuppress);
   return (
-    <div class={`group relative ${actionable() ? 'pr-2' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
+    <div class={`group relative ${actionable() ? 'pr-2 touch:flow-root' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
       <Show when={actionable()}>
-        {/* On a touch screen the buttons are always shown, so they float beside the
-            row's first line, not over it, and a row that shows nothing else (a
-            result under its call) has none. */}
-        <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 touch:only:hidden ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
+        {/* With `touch` the buttons are always shown, so they float beside the
+            row's first line, not over it. */}
+        <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
           <Show when={props.canRollback && !props.selecting}>
             <button
               type="button"
@@ -217,7 +223,9 @@ function ChildNote(props: { msg: Message }) {
 function MessageView(props: {
   msg: Message;
   results: Map<string, ToolResultInfo>;
-  toolUseIds: Set<string>;
+  toolNames: Map<string, string>;
+  /** The row has buttons of its own. */
+  actionable: boolean;
   /** The fleet child whose rows these are; none for this process's own. */
   scope?: string;
 }) {
@@ -264,11 +272,19 @@ function MessageView(props: {
       const blocks = props.msg.blocks ?? [];
       if (blocks.length === 0) return false;
       return blocks.every((b) =>
-        b.kind === 'tool_result' ? props.toolUseIds.has(b.toolUseId) : b.kind === 'media',
+        b.kind === 'tool_result' ? props.toolNames.has(b.toolUseId) : b.kind === 'media',
       );
     };
+    const tools = (): string => [...new Set((props.msg.blocks ?? [])
+      .flatMap((b) => b.kind === 'tool_result' ? props.toolNames.get(b.toolUseId) ?? [] : []))].join(', ');
     return (
-      <Show when={!allPaired()}>
+      // A result shown under its call is still a message of its own. With `touch`
+      // its buttons are always shown, so it keeps a line that says whose they are.
+      <Show when={!allPaired()} fallback={
+        <Show when={props.actionable}>
+          <div class="hidden touch:block text-xs text-neutral-500 break-words">tool result · {tools()}</div>
+        </Show>
+      }>
         <div class="msg-enter">
           <div class="text-xs text-neutral-500 mb-1">tool<TimeChip ts={props.msg.timestamp} /></div>
           <For each={props.msg.blocks ?? []}>{(block, idx) => (

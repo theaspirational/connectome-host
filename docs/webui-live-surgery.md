@@ -11,9 +11,11 @@ bundle against a host without them simply shows none.
 
 ## Rollback to a message
 
-Chat view: hover a message → **⏪ roll back** (the row actions sit inside the
-row, top-right; on a touch screen, and on keyboard focus, they show without
-a hover). Context view: **⏪ roll back to here** on a raw (non-summary)
+Chat view: hover a message, or focus its actions with the keyboard →
+**⏪ roll back** (the row actions sit inside the row, top-right). Where the
+primary input can't hover or is a coarse pointer (a phone, a tablet), they
+show without a hover, and a tool result shown under its call has a line of
+its own for them. Context view: **⏪ roll back to here** on a raw (non-summary)
 box, faintly visible until hovered (boxes carry `sourceMessageId`; summaries
 do not, so they have no button).
 
