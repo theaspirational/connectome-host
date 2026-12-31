@@ -1254,6 +1254,12 @@ anything meant to keep serving needs `--headless`. The host prints a
 the web UI, its server outlives the agent by design, so the process keeps
 running, with no agent data behind the page, until interrupted.
 
+On SIGTERM, SIGINT or SIGHUP, or when its terminal goes away, the host stops
+the agent, its MCPL servers and its fleet children before it exits, in every
+mode. A batch then ends by that signal, which a shell reports as 143, 130 or
+129, and the other modes exit 0. On Linux, a batch or headless host started
+with `nohup` goes on ignoring SIGHUP; on macOS it stops.
+
 `--audit-stores [--recipe <recipe>] <data directory>…`, given first and in
 place of a recipe, starts no agent. It opens the agent's context in every
 session's store in each data directory, and its recipe's fleet children's,

@@ -15,17 +15,19 @@ export function batchModeStartNotice(): string {
   );
 }
 
-export function batchTeardownNotice(mcplServerIds: readonly string[]): string {
+/** `cutBy` is the signal that ended the run before its last line was done, or null. */
+export function batchTeardownNotice(mcplServerIds: readonly string[], cutBy: string | null = null): string {
   const n = mcplServerIds.length;
-  if (n === 0) return `[batch] stopping the agent: batch run complete — ${KEEP_SERVING_HINT}`;
-  return (
-    `[batch] closing ${n} MCPL server${n === 1 ? '' : 's'} (${mcplServerIds.join(', ')}): ` +
-    `batch run complete — ${KEEP_SERVING_HINT}`
-  );
+  const why = cutBy === null ? `batch run complete — ${KEEP_SERVING_HINT}` : `batch run cut short by ${cutBy}`;
+  if (n === 0) return `[batch] stopping the agent: ${why}`;
+  return `[batch] closing ${n} MCPL server${n === 1 ? '' : 's'} (${mcplServerIds.join(', ')}): ${why}`;
 }
 
-export const BATCH_MCPL_LOG_NOTE =
-  `[host] closing: batch run complete (stdin closed; ${KEEP_SERVING_HINT})`;
+export function batchMcplLogNote(cutBy: string | null = null): string {
+  return cutBy === null
+    ? `[host] closing: batch run complete (stdin closed; ${KEEP_SERVING_HINT})`
+    : `[host] closing: batch run cut short by ${cutBy}`;
+}
 
 export function batchWebUiNotice(url: string): string {
   return (

@@ -10,7 +10,7 @@ import {
   batchTeardownNotice,
   batchWebUiNotice,
   batchEchoLine,
-  BATCH_MCPL_LOG_NOTE,
+  batchMcplLogNote,
 } from '../src/batch-mode.js';
 import { PIPED_TURN_CAP_MS } from '../src/piped-turns.js';
 
@@ -203,7 +203,7 @@ describe('batch mode end to end', () => {
     const log = findFile(join(dir, 'data'), join('mcpl-stderr', 'fake.log'));
     expect(log).not.toBeNull();
     const text = readFileSync(log!, 'utf-8');
-    const note = text.indexOf(BATCH_MCPL_LOG_NOTE);
+    const note = text.indexOf(batchMcplLogNote());
     const closed = text.indexOf('[host] connection closed');
     expect(note).toBeGreaterThanOrEqual(0);
     expect(closed).toBeGreaterThan(note);

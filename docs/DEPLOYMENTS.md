@@ -250,7 +250,7 @@ under the working directory):
   the person at the terminal needs still prints there, each on a line of its
   own: a turn's failure and how the turn ended, a slash command's failure, the
   host's own ops alerts (as the TUI words them; a fleet child's alerts don't
-  print there), an update notice, a self-restart's failure to close the Web UI's
+  print there), an update notice, a failure to close the Web UI's
   server, and the log's path at start, when the log opened. A crash prints on
   the terminal too. If the log can't be opened or written, the host says so.
   From then on, the lines that the log would have taken print on the terminal,

@@ -88,7 +88,7 @@ import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { InstructionsModule } from './modules/instructions-module.js';
 import { applyAgentOverlay, operatorServers, composeMcplChildEnv, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { toolClassConfig } from './tool-lifecycle-config.js';
-import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
+import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, batchMcplLogNote } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
 import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from './readline-terminal.js';
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
@@ -98,6 +98,7 @@ import { SessionManager, noStoreRefusal } from './session-manager.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
+import { hearStopSignals, endBySignal, type StopSignal, type StopSignals } from './stop-signals.js';
 import { StartRefusal, currentForStart, releaseHere, type ReleaseHere } from './update/host.js';
 import { installCommandAt } from './update/install-command-name.js';
 import { childrenFilePath, trialPlaces } from './update/contract.js';
@@ -785,7 +786,7 @@ async function rotateIfNeeded(path: string, incomingBytes: number): Promise<void
   }
 }
 
-async function runPiped(app: AppContext) {
+async function runPiped(app: AppContext, signals: StopSignals) {
   const { createInterface } = await import('node:readline');
   const { handleCommand } = await import('./commands.js');
 
@@ -853,30 +854,35 @@ async function runPiped(app: AppContext) {
 
   if (batch) {
     console.log(batchModeStartNotice());
-    const lines: string[] = [];
-    const rl = createInterface({ input: process.stdin });
-    for await (const line of rl) lines.push(line);
-    console.log(`Processing ${lines.length} commands...`);
-    for (const line of lines) {
-      console.log(`> ${batchEchoLine(line)}`);
-      if (await processLine(line)) break;
-    }
+    const runLines = async (): Promise<void> => {
+      const lines: string[] = [];
+      const rl = createInterface({ input: process.stdin });
+      for await (const line of rl) lines.push(line);
+      if (signals.heard()) return;
+      console.log(`Processing ${lines.length} commands...`);
+      for (const line of lines) {
+        console.log(`> ${batchEchoLine(line)}`);
+        if (await processLine(line) || signals.heard()) break;
+      }
+    };
+    await Promise.race([runLines(), signals.first]);
+    const cutBy = signals.heard();
     app.stopping = true;
-    console.log('Done.');
+    if (cutBy === null) console.log('Done.');
     const serverIds = app.framework.listMcplServers().map((s) => s.id);
-    console.log(batchTeardownNotice(serverIds));
+    console.log(batchTeardownNotice(serverIds, cutBy));
     const session = app.sessionManager.getActiveSession();
     if (session) {
       const dir = mcplStderrLogDir(app.sessionManager.getStorePath(session.id));
       const now = Date.now();
       await mkdir(dir, { recursive: true }).catch(() => {});
-      await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, BATCH_MCPL_LOG_NOTE)));
+      await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, batchMcplLogNote(cutBy))));
     }
     // The watcher is told while the framework stops: the report costs the stop no time.
     const told = stopBeacon();
     try { await stopFramework(app.framework); } finally { await told; }
     const webUiUrl = getWebUiModule(app.framework)?.listeningUrl();
-    if (webUiUrl) console.log(batchWebUiNotice(webUiUrl));
+    if (webUiUrl && signals.heard() === null) console.log(batchWebUiNotice(webUiUrl));
     return;
   }
 
@@ -910,12 +916,14 @@ async function runPiped(app: AppContext) {
       alerts.clear();
       if (setup) await opening('switch');
     };
-    let restarting = false;
-    hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });
+    hostUpdate.attachStop({ supervised: false, stop: () => { setTimeout(() => { rl.close(); }, 0); } });
     console.log('connectome-host (readline mode). Type /help for commands.');
     if (terminal.logging()) terminal.say(`Error log: ${terminal.logPath}`);
     let closed = false;
     rl.on('close', () => { closed = true; atPrompt = false; terminalAsker = null; });
+    // readline passes on its input's error, which hearStopSignals takes as the terminal's end.
+    rl.on('error', () => {});
+    void signals.first.then(() => { rl.close(); });
     if (setup) {
       terminalAsker = {
         ask: (name, purpose) => askHidden(rl, process.stdout, `${name} (${purpose}), typed hidden (Enter alone stores nothing)`),
@@ -940,11 +948,9 @@ async function runPiped(app: AppContext) {
     console.log('\nShutting down...');
     const told = stopBeacon();
     try { await stopFramework(app.framework); } finally { await told; }
-    if (restarting) {
-      await stopWebUiServer().catch((error: unknown) => {
-        terminal.say(`[webui] closing the Web UI's server for the restart failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }
+    await stopWebUiServer().catch((error: unknown) => {
+      terminal.say(`[webui] readline mode has ended, and closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
   } finally {
     onAlert = null;
     terminal.end();
@@ -1488,13 +1494,22 @@ async function main() {
       .notifyOpsAlert?.(kind, agentName, message, data);
   }
 
+  let endedBy: StopSignal | null = null;
   try {
     if (headless) {
       const { runHeadless, endHeadlessLog } = await import('./headless.js');
       beforeFatalExit = endHeadlessLog;
       await runHeadless(app, process.argv.slice(2));
     } else if (noTui) {
-      await runPiped(app);
+      const signals = hearStopSignals();
+      try {
+        await runPiped(app, signals);
+        // A switch under way stops the framework it has made.
+        if (signals.heard()) await app.switchSettled;
+      } finally {
+        signals.end();
+      }
+      endedBy = signals.heard();
     } else {
       const { runTui } = await import('./tui.js');
       try {
@@ -1508,6 +1523,12 @@ async function main() {
   } finally {
     credentials?.dispose();
     codexAdapter?.dispose();
+  }
+  // A signal has to end the process, whatever is still open: a batch's stdin, or an extension's timer. A batch then
+  // ends by it, as a run cut short; for the person at a prompt it's a /quit.
+  if (endedBy !== null) {
+    if (batch) endBySignal(endedBy);
+    process.exit(0);
   }
 }
 
