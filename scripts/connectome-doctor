@@ -153,23 +153,27 @@ def check_disk(name, path, risk, measured=None):
         # The kernel resolves path. One worked out here could be another directory's.
         fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
         try:
-            device, disk = os.fstat(fd).st_dev, os.fstatvfs(fd)
+            device = os.fstat(fd).st_dev
+            if device == measured:
+                return device
+            disk = os.fstatvfs(fd)
         finally:
             os.close(fd)
-        if device == measured:
-            return device
         used = disk.f_blocks - disk.f_bfree
         usable = used + disk.f_bavail
         if usable <= 0:
             raise OSError("its file system reports no usage")
-        mount = os.path.realpath(path)  # only to name the mount: an estimate, which misses some bind mounts
     except OSError as e:
         why = e.strerror or str(e)
         print(f"disk       : {C_RED}unknown{C_OFF}  ({why}): {where}")
         warn(f"disk usage for {where}, is unknown: {why}")
         return None
-    while not os.path.ismount(mount) and mount != "/":
-        mount = os.path.dirname(mount)
+    try:
+        mount = os.path.realpath(path)  # only to name the mount: an estimate, which misses some bind mounts
+        while not os.path.ismount(mount) and mount != "/":
+            mount = os.path.dirname(mount)
+    except OSError:  # a relative path, run from a directory that's gone
+        mount = "an unknown mount"
     pct = -(-100 * used // usable)  # rounded up, as df does
     col = C_GRN if pct < 80 else (C_YEL if pct < 88 else C_RED)
     free = disk.f_bavail * disk.f_frsize / 2**30

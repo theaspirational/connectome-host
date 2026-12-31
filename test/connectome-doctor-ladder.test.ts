@@ -1353,11 +1353,12 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
   test('is a finding from 88%, rounded up as df does, and measures an install on the same device once', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     const data = join(at.work, 'data');
-    usage(at, { [data]: 870 });
+    // The install's own usage isn't asked for: an error there would be a line and a finding.
+    usage(at, { [data]: 870, [at.work]: 'EIO' });
     const below = ladder(at).out;
     expect(disks(below)).toEqual([expect.stringMatching(/^disk {7}: 87% used {2}\(130\.0G free\) {2}on \//)]);
     expect(diskFindings(below)).toEqual([]);
-    usage(at, { [data]: 871 });
+    usage(at, { [data]: 871, [at.work]: 'EIO' });
     expect(diskFindings(ladder(at).out)).toEqual([expect.stringMatching(/^disk at 88% on \//)]);
   });
 
@@ -1390,7 +1391,22 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
     }
   });
 
-  test('a path the output\'s encoding can\'t hold is escaped, and the output\'s own error handling stays', async () => {
+  test('a mount that can\'t be named costs neither the usage nor the store warning', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    usage(at, { [join(at.work, 'data')]: 950 });
+    const gone = join(at.work, 'gone');
+    mkdirSync(gone);
+    // The kernel still follows .. from a removed directory; Python can't make the path absolute.
+    const { stdout } = spawnSync('sh', ['-c', 'cd "$1" && rmdir "$1" && exec python3 "$2" --data-dir ../data "$3" connectome-test.service', 'sh', gone, LADDER, at.work], {
+      encoding: 'utf-8',
+      env: { ...process.env, PATH: `${at.bins}:${process.env.PATH}`, PYTHONPATH: at.bins },
+      timeout: 30_000,
+    });
+    expect(disks(stdout)).toEqual(['disk       : 95% used  (50.0G free)  on an unknown mount: the data directory, ../data']);
+    expect(diskFindings(stdout)).toEqual([`disk at 95% on an unknown mount, which holds the data directory, ../data — ${RISK}`]);
+  });
+
+  test('a path the output\'s encoding can\'t hold is escaped in the disk lines, and the output\'s own error handling stays', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     const data = join(at.work, 'ж');
     mkdirSync(data);
