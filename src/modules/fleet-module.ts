@@ -2527,6 +2527,13 @@ export class FleetModule implements Module {
       .map((child) => ({ name: child.name }));
   }
 
+  /** Whether a child this host adopted, whose exit it isn't told of, has lost
+   *  its connection and its process is gone. Its status can still say ready. */
+  seenDead(childName: string): boolean {
+    const child = this.children.get(childName);
+    return child?.adopted === true && !child.process && !child.socket && this.pidIsGone(child.pid);
+  }
+
   async requestSwitch(childName: string, request: SwitchRequest, timeoutMs: number): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     const child = this.children.get(childName);
     if (child) await this.tryReopen(child, { withinBound: true });

@@ -380,8 +380,8 @@ export class LifecycleModule implements Module {
     if (holds.length === 0 && children === null) return '';
     const past = `To get past it: ${cancel === null ? '' : `${cancel}, or `}an ordinary stop or restart of ` +
       'the host by the person who runs it, which doesn\'t wait for that work and cuts it off.';
-    const waited = children === null ? '' : ` At the last check of the fleet children, which ended at ${this.when(children.at)}, ` +
-      `there was work at ${childrenAtWork(children.children)}.`;
+    const waited = children === null ? '' : ` These fleet children last reported work: ${childrenAtWork(children.children)}. ` +
+      `The newest of those reports arrived at ${this.when(children.at)}.`;
     return `${waited} ${holds.length === 0 ? past : holdLine(holds, past, (iso) => this.when(iso))}`;
   }
 

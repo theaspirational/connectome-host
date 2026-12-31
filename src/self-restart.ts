@@ -72,7 +72,7 @@ export class SelfRestartState {
     this.children = children;
   }
 
-  /** The fleet children the armed restart waited for when they were last asked. */
+  /** The fleet children that keep the armed restart waiting: each one's latest answer is that it is at work. */
   heldByChildren(): ChildrenHold | null {
     return this.armed ? this.children(this.armed.request.requestedAt) : null;
   }

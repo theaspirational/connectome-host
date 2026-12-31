@@ -15,11 +15,13 @@ interface Fleet {
   startedAt?: (at: number) => number;
   /** Undefined for an extension's older copy of the fleet. */
   connection?: (at: number) => number | undefined;
+  /** Undefined for an extension's older copy of the fleet. */
+  seenDead?: (name: string, at: number) => boolean;
 }
 
 /** A parent and its fleet on a fake clock. `reply` says what a look sent at a
  *  time is answered, and how long after; `null` is never answered. */
-function fakeHost(reply: (name: string, at: number) => Reply, { names = () => ['kid'], startedAt = () => 1, connection = () => 1 }: Fleet = {}) {
+function fakeHost(reply: (name: string, at: number) => Reply, { names = () => ['kid'], startedAt = () => 1, connection = () => 1, seenDead }: Fleet = {}) {
   let clock = 0;
   let quietSince: number | null = null;
   let armed: string | null = null;
@@ -30,8 +32,10 @@ function fakeHost(reply: (name: string, at: number) => Reply, { names = () => ['
   const fleet: RestartFleet = {
     runningChildren: () => names(clock).map((name) => ({ name })),
     getChildren: () => new Map(names(clock).map((name) => [name, { startedAt: startedAt(clock), connection: connection(clock) }])),
-    requestSwitch: (name, request) => new Promise((resolve) => {
+    ...(seenDead ? { seenDead: (name: string) => seenDead(name, clock) } : {}),
+    requestSwitch: (name, request, timeoutMs) => new Promise((resolve) => {
       asked.push({ name, at: clock, request });
+      due.push({ at: clock + timeoutMs, settle: () => resolve({ ok: false, error: 'timed out' }) });
       const { answer, after = 0 } = reply(name, clock);
       if (answer !== null) due.push({ at: clock + after, settle: () => resolve(answer) });
     }),
@@ -138,6 +142,18 @@ test('an idle answer counts for 2 s, and a child silent after it has 10 s from i
   expect(run.unanswered).toEqual([{ name: 'kid', why: 'it gave no answer in 10 s', at: 15_000 }]);
 });
 
+test('an idle answer 1.5 s old still counts, though the looks after it are unanswered', async () => {
+  const run = fakeHost((_name, at) => ({ answer: at === 0 ? IDLE : null }));
+  expect(await run.goesAt(from(1_000), 30_000)).toBe(1_500);
+  expect(run.askedAt()).toEqual([0, 1_000]);
+});
+
+test('a look stays open: the answer to the first one holds the restart 14 s later, though no other is answered', async () => {
+  const run = fakeHost((_name, at) => ({ answer: at === 0 ? MID_TURN : null, after: 14_000 }));
+  expect(await run.goesAt(from(13_900), 19_000)).toBeNull();
+  expect(run.waits[0]).toMatchObject({ at: 14_400, names: ['kid'] });
+});
+
 test('a busy answer holds the restart however late it comes, until a later idle one', async () => {
   // Hung until 14 s, then it answers every look sent till then; this host is at work itself until 13.9 s.
   const run = fakeHost((_name, at) => ({ answer: at < 20_000 ? MID_TURN : IDLE, after: Math.max(0, 14_000 - at) }));
@@ -156,6 +172,12 @@ test('a child that said it was busy and then falls silent holds the restart', as
   const run = fakeHost((_name, at) => ({ answer: at < 1_000 ? MID_TURN : null }));
   expect(await run.goesAt(always, 60_000)).toBeNull();
   expect(run.unanswered).toEqual([]);
+});
+
+test('a child that said it was busy and is then seen dead holds nothing, though the fleet still lists it', async () => {
+  const run = fakeHost((_name, at) => ({ answer: at < 1_000 ? MID_TURN : null }), { seenDead: (_name, at) => at >= 20_000 });
+  expect(await run.goesAt(always, 40_000)).toBe(20_000);
+  expect(run.children.heldBy(REQUEST)).toBeNull();
 });
 
 test('a hung child is sent ten looks and no more until it answers', async () => {
@@ -205,11 +227,15 @@ test('a child that turns up is asked before the restart goes, and a busy one tha
 });
 
 test('time that this process stood still isn\'t taken for a child\'s silence, since its answer may wait to be read', async () => {
-  const run = fakeHost((_name, at) => ({ answer: MID_TURN, after: at === 0 ? 300 : 0 }));
-  expect(await run.goesAt(always, 200)).toBeNull();
-  run.standStill(12_000);
+  const run = fakeHost((_name, at) => ({ answer: MID_TURN, after: Math.max(0, 9_900 - at) }));
+  expect(await run.goesAt(always, 9_500)).toBeNull();
+  run.standStill(1_500);
   expect(await run.goesAt(always, 14_000)).toBeNull();
-  expect(run.waits.length).toBeGreaterThan(0);
+  expect(run.waits[0]!.at).toBe(11_100);
+  const silent = fakeHost(() => ({ answer: null }));
+  expect(await silent.goesAt(always, 5_000)).toBeNull();
+  silent.standStill(1_500);
+  expect(await silent.goesAt(always, 30_000)).toBe(11_600);
 });
 
 test('a cancelled restart drops what was known, and one armed again asks at once and hears no answer to the one before', async () => {
@@ -223,4 +249,13 @@ test('a cancelled restart drops what was known, and one armed again asks at once
   expect(await unread.goesAt(always, 1_000)).toBeNull();
   expect(await unread.goesAt(always, 5_000, 'armed again')).toBe(1_500);
   expect(unread.waits).toEqual([]);
+});
+
+test('a restart armed again between two polls asks at once, though the child said it was busy less than 5 s before, and isn\'t held by that', async () => {
+  const run = fakeHost((_name, at) => ({ answer: at < 1_000 ? MID_TURN : IDLE }));
+  expect(await run.goesAt(never, 1_000)).toBeNull();
+  expect(run.children.heldBy(REQUEST)).not.toBeNull();
+  expect(await run.goesAt(always, 5_000, 'armed again')).toBe(1_500);
+  expect(run.askedAt()).toEqual([0, 1_000]);
+  expect(run.waits).toEqual([]);
 });

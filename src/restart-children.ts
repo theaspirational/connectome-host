@@ -7,8 +7,10 @@ const ASK_MS = 1_000;
 const ASK_BUSY_MS = 5_000;
 const IDLE_COUNTS_MS = 2_000;
 const SILENCE_MS = 10_000;
-/** A hung child reads its questions once it goes on, so they mustn't pile up,
- *  and stay open long enough that a late answer still counts. */
+const MAX_GAP_MS = 1_000;
+/** A hung child reads its questions once it goes on, so they mustn't pile up:
+ *  at this many open on a connection, asking pauses. Each stays open long
+ *  enough that a late answer still counts, and expires after an hour. */
 const OPEN_LOOKS = 10;
 const LOOK_LIMIT_MS = 3_600_000;
 
@@ -21,8 +23,10 @@ export interface ChildrenHold {
 }
 
 /** `startedAt` tells one launch of a child from the next, and `connection` one
- *  connection to it; an extension's older copy of the fleet has no such count. */
+ *  connection to it. An extension's older copy of the fleet has no such count,
+ *  so an answer or silence carries across its reconnects, and no `seenDead`. */
 export type RestartFleet = SwitchFleet & {
+  seenDead?(name: string): boolean;
   getChildren?(): ReadonlyMap<string, { readonly startedAt: number; readonly connection?: number }>;
 };
 
@@ -61,10 +65,11 @@ export class RestartChildren {
     }
     const fleet = request === null ? null : this.host.fleet();
     const now = this.now();
-    // After this process stood still, answers may be waiting to be read.
-    const passed = Math.min(now - this.polledAt, ASK_MS);
+    // After this process stood still, answers may be waiting to be read, so that time isn't a child's silence.
+    const gap = now - this.polledAt;
+    const passed = gap > MAX_GAP_MS ? 0 : gap;
     this.polledAt = now;
-    const names = (fleet?.runningChildren() ?? []).map(({ name }) => name);
+    const names = (fleet?.runningChildren() ?? []).map(({ name }) => name).filter((name) => fleet!.seenDead?.(name) !== true);
     for (const name of this.children.keys()) if (!names.includes(name)) this.children.delete(name);
     for (const name of names) {
       const child = this.child(fleet!, name);

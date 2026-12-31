@@ -22,6 +22,8 @@ type Fleet = {
   requestSwitch(name: string, request: object, timeoutMs: number): Promise<{ ok: boolean; data?: unknown; error?: string }>;
   handleToolCall(call: { id: string; name: string; input: unknown }): Promise<Result>;
   getChildren(): Map<string, Child>;
+  runningChildren(): Array<{ name: string }>;
+  seenDead(name: string): boolean;
   onChildEvent(name: string, callback: (name: string, event: Event) => void): () => void;
   setDetachMode(on: boolean): void;
   stop(): Promise<void>;
@@ -275,6 +277,16 @@ test('a child that says it is exiting is not connected to again, and this host l
   expect(logged.filter((line) => line.includes('"leaf"'))).toEqual([]);
 }, 30_000);
 
+test('an adopted child that exited is seen dead, though this host still lists it as running', async () => {
+  const { fleet, launch } = setup();
+  const leaf = await launch('leaf', { adoptedAlive: true });
+  expect(fleet.seenDead('leaf')).toBe(false);
+  fleet.sendToChild(leaf.child, { type: 'shutdown' });
+  await until(() => !leaf.alive() && leaf.child.socket === null, 'the child exiting');
+  expect(fleet.seenDead('leaf')).toBe(true);
+  expect(fleet.runningChildren()).toEqual([{ name: 'leaf' }]);
+}, 30_000);
+
 test('a child too busy to answer the connect at the close is tried again by the next send, which goes through', async () => {
   const { call, launch, failed } = setup();
   const leaf = await launch('leaf');
@@ -365,6 +377,8 @@ test('a socket that takes each connect and closes it before any ready gets one c
   }
   expect(accepted).toBe(5);
   expect(logged.filter((line) => line.includes('"leaf"'))).toEqual(failedOnce);
+  // Its process is there, so no lost connection or failed connect makes it dead.
+  expect([child.socket, fleet.seenDead('leaf')]).toEqual([null, false]);
 }, 30_000);
 
 test("a connection whose first line isn't a ready is refused, and nothing it carries reaches this host", async () => {

@@ -222,7 +222,7 @@ test('through the agent\'s own tool: a restart armed, held by a real child, canc
     const deadline = performance.now() + 10_000;
     for (;;) {
       const pending = await restart({ reason: 'asked again' });
-      if (pending.includes('there was work at fleet child "kid" (work reported by extension "memory"')) return pending;
+      if (pending.includes('These fleet children last reported work: fleet child "kid" (work reported by extension "memory"')) return pending;
       if (performance.now() > deadline) throw new Error(`the tool never named the child: ${pending}`);
       await Bun.sleep(100);
     }

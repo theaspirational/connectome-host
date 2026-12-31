@@ -372,7 +372,12 @@ starts there after it answered the last ask isn't waited for. A
 parent's `--exit-when-idle` doesn't ask its children, and an armed update doesn't
 ask those of a fleet module that an extension made from another copy of this
 package, though it tells them of the stop as below; an armed self-restart asks those
-too, where that copy has `runningChildren` and `requestSwitch`.
+too, where that copy has `runningChildren` and `requestSwitch`. An extension's older
+`FleetModule` can send looks, but without a connection count it can carry an answer or
+silence across reconnects and stop busy work, and it doesn't see that an adopted child
+exited, so that child's last busy answer holds the restart. Use this release of the module
+for a fresh wait per connection, that check, stop claims, reconnect log suppression and
+keeping replies out of peek.
 
 **How an armed self-restart asks its children.** From when it is armed, whether or
 not this host is quiet, it sends each running child a `look` (§2.1), which holds
@@ -385,13 +390,21 @@ Once this host has been quiet for its own 500 ms, it goes ahead if
 - each child has answered within the last 2 s that nothing is, or has left looks
   unanswered for 10 s.
 
-So a busy answer holds the restart, with no time limit and however late it comes,
-until the child answers that it is idle, or stops running. A child that said it was
-busy and then hangs holds it too. A child that can't be reached, hangs, or runs a
+So a busy answer holds the restart, with no time limit, until the child answers that
+it is idle, or stops running. A child that said it was
+busy and then hangs holds it too. An adopted child (§4.5) has stopped running once its
+connection is closed and no process has its pid. A child that can't be reached, hangs, or runs a
 release that doesn't know the request holds it for those 10 s only, and
 `headless.log` names it. What a child answered, and its 10 s, count for one
 connection to it: a child started again or connected to again is asked anew. A child
 still starting after its 10 s can be stopped by signal, without a stop claim.
+
+The parent keeps up to ten looks outstanding per child per arming and connection. It
+pauses sending at that limit. A look expires after an hour; only replies matched before
+expiry and processed before shutdown count. The 2 s run from receipt, not from when the
+child sampled its work. When more than a second passes between two of the parent's own
+checks (every 100 ms), as after a stall, that time adds nothing to a child's 10 s, since
+its answer may be waiting to be read.
 
 As an update's try does, a look connects again to a child whose socket another
 client took, which closes that client's connection. While a restart is armed, no
