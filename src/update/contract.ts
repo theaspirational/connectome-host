@@ -36,11 +36,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync,
-  statSync, symlinkSync, truncateSync, unlinkSync, writeSync,
+  closeSync, existsSync, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
+  symlinkSync, truncateSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { renamePath } from '../rename-path.js';
 import { syncPath } from '../sync-path.js';
+import { shellWord } from './install-command-name.js';
 
 /** The environment variable through which the entry point names the install's root. */
 export const INSTALL_ROOT_ENV = 'CONNECTOME_INSTALL_ROOT';
@@ -71,7 +73,8 @@ export interface InstallPaths {
   root: string;
   /** One exact npm install per release, at `releases/<version>/`. */
   releases: string;
-  /** A link to `releases/<version>`: the release that last committed on this install's data. */
+  /** A link to `releases/<version>`: the release that last committed on this install's data. On Windows it's a file that
+   *  holds that text (currentTarget). */
   current: string;
   /** Setup's record of the data directory this install serves (InstallRecord). */
   install: string;
@@ -475,7 +478,7 @@ export class ContractError extends Error {
 
 function pathSegment(value: unknown): value is string {
   return typeof value === 'string' && value !== '' && value !== '.' && value !== '..' &&
-    !value.includes('/') && !value.includes('\0') && Buffer.byteLength(value) <= NAME_MAX;
+    !value.includes('/') && !value.includes('\0') && !(process.platform === 'win32' && /[\\:]/.test(value)) && Buffer.byteLength(value) <= NAME_MAX;
 }
 
 function segment(value: string, what: string): string {
@@ -523,7 +526,7 @@ export function writeTextAtomic(path: string, text: string, mode?: number): void
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, path);
+    renamePath(tmp, path);
   } catch (error) {
     try {
       rmSync(tmp, { force: true });
@@ -624,10 +627,31 @@ export function readJournal(root: string): JournalLine[] {
   return lines;
 }
 
+/** What `current` names, `releases/<version>`: a link's target, or, on Windows, a file's text. Windows makes a link to a
+ *  file or directory only for an administrator or in Developer Mode, and refuses to rename a junction, which anyone may
+ *  make, over another, so moving one wouldn't be one step. */
+export function currentTarget(root: string): string {
+  const { current } = installPaths(root);
+  return process.platform === 'win32' ? readFileSync(current, 'utf-8').trim() : readlinkSync(current);
+}
+
+/** The directory of the release `current` names, reached through it. */
+export function currentDir(root: string): string {
+  const { current } = installPaths(root);
+  return process.platform === 'win32' && existsSync(current) ? join(root, currentTarget(root)) : current;
+}
+
+/** The shell command that points `current` at a release by hand. */
+export function pointCurrent(root: string, release: string, replace = true): string {
+  const { current } = installPaths(root);
+  return process.platform === 'win32' ? `Set-Content ${shellWord(current)} ${shellWord(`releases/${release}`)}`
+    : `ln ${replace ? '-sfn' : '-s'} ${shellWord(join('releases', release))} ${shellWord(current)}`;
+}
+
 /** The release `current` names, or null when there's no link yet. */
 export function readCurrent(root: string): string | null {
   try {
-    return basename(readlinkSync(installPaths(root).current));
+    return basename(currentTarget(root));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
@@ -638,7 +662,11 @@ export function readCurrent(root: string): string | null {
  *  At a switch, this is the commit. */
 export function moveCurrent(root: string, version: string): void {
   const { current } = installPaths(root);
-  const target = join('releases', segment(version, 'release'));
+  const target = `releases/${segment(version, 'release')}`;
+  if (process.platform === 'win32') {
+    writeTextAtomic(current, `${target}\n`);
+    return;
+  }
   // A link can't be made over one a crash left, so that one is removed first.
   const tmp = `${current}.tmp`;
   try {
@@ -647,7 +675,7 @@ export function moveCurrent(root: string, version: string): void {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   symlinkSync(target, tmp);
-  renameSync(tmp, current);
+  renamePath(tmp, current);
   syncDir(root);
 }
 

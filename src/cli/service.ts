@@ -5,21 +5,27 @@ import {
 import { createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { ContractError, SUPERVISED_ENV, installPaths, missingDataDir, writeTextAtomic } from '../update/contract.js';
+import { ContractError, ENTRY_POINT, INSTALL_ROOT_ENV, SUPERVISED_ENV, installPaths, missingDataDir, writeTextAtomic } from '../update/contract.js';
 import { lingerOf } from '../setup/linger.js';
 import { SHELL_NODE_TOP } from '../setup/packages.js';
 import { StoredSecrets, readEnvFile, writeEnvValue } from '../setup/secrets.js';
 import { readRecipeDocument } from '../recipe-document.js';
 import { dataDirOf, openHost, socketOf, type HostClient, type HostReady, type NoHost } from './host-socket.js';
 import type { CliCommand, CliContext } from './connectome.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { INSTALL_COMMAND, installCommandAt, shellWord } from '../update/install-command-name.js';
 import { systemdUnits } from '../update/systemd-units.js';
 import { lastingPath, lookup, serviceBun, type BunLookup } from '../update/service-bun.js';
 import {
   type ManagerSystem, agentState, childEnv, fileDirectory, launchctlFailure, ownerOf, readOr, runsHere, showUnit, stateOf, stderrOf, systemctlLine,
 } from './service-manager.js';
-import { Refusal, plain, plist, serviceUnits, systemdUnit, type Manager, type ServiceUnit } from './service-unit.js';
+import {
+  Refusal, plain, plist, serviceUnits, systemdUnit, type Manager, type ServiceUnit, type ServiceUnits,
+} from './service-unit.js';
 import { shownToPerson } from './shown.js';
+import {
+  installWindowsUnit, removeWindowsUnit, startWindowsUnit, startsAtSignIn, stopWindowsUnit, windowsHostPid, windowsOps,
+  type WindowsOps,
+} from './windows-service.js';
 
 const SHELL_PACKAGE = 'term-sessions-mcp';
 const SHELL_BIN = 'session-server';
@@ -34,7 +40,8 @@ const READY_WAIT_MS = 60_000;
 // launchctl print shows `exit timeout = 5` for an agent plist() writes, on macOS 26.
 const EXIT_TIMEOUT_S = 5;
 const UNLOAD_POLL_MS = 100;
-const serviceUsage = (cmd: string) => `${cmd} service install <recipe>`;
+const serviceUsage = (cmd: string) => `${cmd} service ${process.platform === 'win32'
+  ? '(install <recipe> | start | stop | remove)' : 'install <recipe>'}`;
 // Keep this install's own: a unit in one of these states has its process up, or coming up.
 const RUNNING = new Set(['active', 'activating', 'reloading']);
 
@@ -123,6 +130,8 @@ export const serviceCommand: CliCommand = {
   words: [
     'install: writes this install\'s service for the recipe, starts it, and waits for its host to answer. Run ' +
       'again, it writes the service again and restarts it.',
+    ...(process.platform === 'win32' ? ['start, stop: start the service, or stop it until the next sign-in.',
+      'remove: stops the service and takes it away. The install and its data stay.'] : []),
   ],
   run: (ctx) => runService(ctx),
 };
@@ -131,8 +140,48 @@ export async function runService(given: CliContext, sys: ServiceSystem = machine
   const ctx = shownToPerson(given, sys.env);
   const [verb, ...rest] = ctx.argv;
   if (verb === 'install' && rest.length === 1) return installService(ctx, sys);
+  if (sys.platform === 'win32' && rest.length === 0 && (verb === 'start' || verb === 'stop' || verb === 'remove')) {
+    return changeWindowsService(ctx, sys, verb);
+  }
   ctx.err(`Usage: ${serviceUsage(shellWord(join(ctx.root!, INSTALL_COMMAND)))}`);
   return 2;
+}
+
+async function changeWindowsService(ctx: CliContext, sys: ServiceSystem, verb: 'start' | 'stop' | 'remove',
+  ops: WindowsOps = windowsOps()): Promise<number> {
+  const names = serviceUnits(ctx.root!, sys.platform, sys.home);
+  try {
+    if (names === null || !isFile(names.host.file) || !mayRunHere(sys, names.manager, names.host, names.work)) {
+      throw new Refusal(`no service is set up for this install. ${serviceUsage(installCommandAt(ctx.root!))} sets one up.`);
+    }
+    if (verb !== 'start') outsideWindowsHost(ctx.root!, sys, names.host, verb === 'stop' ? 'stops' : 'removes');
+    if (verb === 'start') {
+      ctx.out(await startWindowsUnit(names.host, ops) === 'started' ? `Started ${names.host.name}.` : `${names.host.name} runs already.`);
+      return 0;
+    }
+    if (verb === 'remove') {
+      await removeWindowsUnit(names.host, ops);
+      ctx.out(`Stopped and removed ${names.host.name}. The install in ${ctx.root!} and its data stay.`);
+      return 0;
+    }
+    ctx.out(`Asking ${names.host.name} to stop. Its host lets its turns end first.`);
+    const how = await stopWindowsUnit(names.host, ops);
+    ctx.out(how === 'stopped' ? `${names.host.name} wasn't running.`
+      : how === 'asked' ? `Stopped ${names.host.name}. Windows starts it again at the next sign-in.`
+      : `Stopped ${names.host.name}. Its host didn't end in time, so it was ended: a turn under way was cut off.`);
+    return 0;
+  } catch (error) {
+    ctx.err(`connectome: ${errorText(error)}`);
+    return 1;
+  }
+}
+
+/** Windows ends a service's programs with it, so one the resident runs can't outlive the stop it asks for. */
+function outsideWindowsHost(root: string, sys: ServiceSystem, unit: ServiceUnit, does: string): void {
+  if (sys.env[SUPERVISED_ENV] !== '1' || sys.env[INSTALL_ROOT_ENV] === undefined ||
+    resolve(sys.env[INSTALL_ROOT_ENV]).toLowerCase() !== resolve(root).toLowerCase()) return;
+  throw new Refusal(`this command ${does} ${unit.name}, and runs inside it, so it would end partway. Nothing was changed. ` +
+    'Ask whoever uses this computer to run it from a window of their own.');
 }
 
 export async function installService(ctx: CliContext, sys: ServiceSystem = machine()): Promise<number> {
@@ -148,6 +197,47 @@ export async function installService(ctx: CliContext, sys: ServiceSystem = machi
         "Inspect this install's files and service-manager state, resolve the error, then repeat this command."}`);
     return 1;
   }
+}
+
+async function installOnWindows(ctx: CliContext, sys: ServiceSystem, root: string, recipe: string, cmd: string,
+  names: ServiceUnits, dataDir: string, raw: unknown, ops: WindowsOps = windowsOps()): Promise<number> {
+  const { host: unit, work } = names;
+  outsideWindowsHost(root, sys, unit, 'restarts');
+  if (!mayRunHere(sys, 'windows', unit, work)) {
+    throw new Refusal(`${unit.file} is the service of another install, in ${namedElsewhere(sys, 'windows', unit, work)?.runsIn ??
+      'a directory it doesn\'t name'}. Its name comes from this directory's name. Remove that service if nothing uses it, ` +
+      'or set this install up again in a directory of another name. Nothing was written.');
+  }
+  await noOtherHost(root, dataDir, 'windows', unit, sys, {}, String(await windowsHostPid(unit, ops) ?? 0));
+  if (recipeHasShell(raw)) {
+    ctx.out('The recipe names a shell client or setting. On Windows this sets up no shell daemon: run one yourself, or leave ' +
+      'the shell out of the recipe.');
+  }
+  const bun = serviceBun(sys.bun, sys.env.PATH ?? '', sys);
+  const log = join(work, 'logs', 'agent.log');
+  await installWindowsUnit({ unit, bun, entry: join(root, ENTRY_POINT), recipe, work, dataDir, log }, ctx.out, ops);
+  ctx.out(`Waiting up to ${READY_WAIT_MS / 1000} s for its host to answer.`);
+  let last = 'nothing answered';
+  for (const until = sys.now() + READY_WAIT_MS; sys.now() < until; await sys.sleep(500)) {
+    const host = await sys.openHost(root, until - sys.now());
+    if ('reason' in host) {
+      last = host.reason;
+      continue;
+    }
+    const { ready } = host;
+    host.close();
+    if (ready.pid !== await windowsHostPid(unit, ops)) {
+      last = `a host answers with pid ${ready.pid}, which ${unit.name} doesn't run`;
+      continue;
+    }
+    ctx.out(`Its host answers: pid ${ready.pid}, recipe ${ready.recipe}.`);
+    for (const line of serviceLines(root, sys) ?? []) ctx.out(line);
+    return 0;
+  }
+  ctx.err(`connectome: no host said it was ready within ${READY_WAIT_MS / 1000} s: ${last}.`);
+  ctx.out(`Its log shows what happened: ${serviceCommands(root, sys)?.log ?? log}. The service starts the host again each time ` +
+    `it fails. Put that right, then run ${cmd} service install ${shellWord(recipe)} again.`);
+  return 1;
 }
 
 interface ShellPlan {
@@ -208,6 +298,7 @@ async function install(ctx: CliContext, sys: ServiceSystem, root: string, recipe
   } catch (error) {
     throw new Refusal(`the recipe can't be read: ${errorText(error).replace(/\.+$/, '')}. Nothing was written.`);
   }
+  if (manager === 'windows') return installOnWindows(ctx, sys, root, recipe, cmd, names, dataDir, raw);
   const wantsShell = recipeHasShell(raw);
   const shellBin = wantsShell ? shellOf(work, sys) : null;
   const units = shellBin === null ? [names.host] : [names.shell, names.host];
@@ -394,7 +485,7 @@ function shellLost(sys: ServiceSystem, env: Record<string, string>, manager: Man
 }
 
 async function noOtherHost(root: string, dataDir: string, manager: Manager, unit: ServiceUnit, sys: ServiceSystem,
-  env: Record<string, string>): Promise<void> {
+  env: Record<string, string>, own?: string): Promise<void> {
   let host: HostClient | NoHost;
   try {
     host = await sys.openHost(root);
@@ -409,7 +500,7 @@ async function noOtherHost(root: string, dataDir: string, manager: Manager, unit
   }
   const answering = String(host.ready.pid);
   host.close();
-  if (answering === mainPid(manager, unit, sys, env)) return;
+  if (answering === (own ?? mainPid(manager, unit, sys, env))) return;
   throw new Refusal(`a host already serves ${dataDir}, on ${socketOf(root)}: pid ${answering}, and ${unit.name} ` +
     "doesn't run it. A second host there would stop at the store's lock. Stop that host, and whatever starts it again, " +
     'then repeat this service install command with the same recipe. Nothing was written.');
@@ -447,6 +538,11 @@ export function serviceCommands(root: string, sys: ServiceSystem = machine()): S
     return { manager: names.manager, units, log: `journalctl --user -u ${names.host.name} -f`,
       stop: systemctlLine(sys, `stop ${ids}`), start: systemctlLine(sys, `start ${ids}`) };
   }
+  if (names.manager === 'windows') {
+    const cmd = installCommandAt(root);
+    return { manager: names.manager, units, log: `Get-Content ${shellWord(join(names.work, 'logs', 'agent.log'))} -Tail 50 -Wait`,
+      stop: `${cmd} service stop`, start: `${cmd} service start` };
+  }
   const files = units.map((unit) => shellWord(unit.file)).join(' ');
   const start = units.map((unit) => `launchctl kickstart gui/${sys.uid}/${unit.name} 2>/dev/null || ` +
     `launchctl bootstrap gui/${sys.uid} ${shellWord(unit.file)}`).join('; ');
@@ -458,6 +554,19 @@ export function serviceLines(root: string, sys: ServiceSystem = machine()): stri
   const commands = serviceCommands(root, sys);
   if (commands === null) return null;
   const host = commands.units.at(-1)!;
+  if (commands.manager === 'windows') {
+    const starts = startsAtSignIn(host);
+    return [
+      `Its service is ${host.name}, in ${host.file}. It runs while this user is signed in to Windows` +
+        (starts === 'yes' ? ', and starts at each sign-in.' : starts === 'off'
+          ? '. It\'s turned off under Startup apps in Windows\' settings, so it doesn\'t start at sign-in: turn it on there.'
+          : `. Windows doesn't start it at sign-in: ${installCommandAt(root)} service install <recipe> puts that right.`),
+      `  follow its log, in PowerShell: ${commands.log}`,
+      `  stop it until the next sign-in: ${commands.stop}`,
+      `  start it: ${commands.start}`,
+      `  take it away: ${installCommandAt(root)} service remove`,
+    ];
+  }
   const shell = commands.units.length > 1 ? commands.units[0]! : undefined;
   const systemd = commands.manager === 'systemd-user';
   const both = shell === undefined ? '' : ' and its shell daemon';
@@ -619,8 +728,9 @@ async function removeShell(ctx: CliContext, sys: ServiceSystem, env: Record<stri
 
 function managerOf(sys: ServiceSystem): Manager {
   if (sys.platform === 'darwin') return 'launchd';
+  if (sys.platform === 'win32') return 'windows';
   if (sys.platform !== 'linux') {
-    throw new Refusal('service install writes systemd user units on Linux and launch agents on macOS, and this is ' +
+    throw new Refusal('service install writes systemd user units on Linux, launch agents on macOS and programs that start at sign-in on Windows, and this is ' +
       `${sys.platform}. Nothing was written.`);
   }
   const linger = sys.linger(sys.user);

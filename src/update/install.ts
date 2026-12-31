@@ -1,10 +1,11 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import {
   ContractError, copyLabelPath, installPaths, lastCopy, readCurrent, readJournal, readMark, releaseDir,
 } from './contract.js';
+import { renamePath } from '../rename-path.js';
 import { exists, syncPath } from './data-swap.js';
 import type { ReleaseHere } from './host.js';
 import { HOST_ENTRY, LAUNCHER, RELEASE_HOST } from './launcher.js';
@@ -75,7 +76,7 @@ export async function installRelease(
       try {
         await installInto(tmp, releaseDir(here.root, here.release), version, ops);
         await syncTree(tmp);
-        renameSync(tmp, release);
+        renamePath(tmp, release);
       } catch (error) {
         try {
           await fsp.rm(tmp, { recursive: true, force: true });
@@ -145,13 +146,13 @@ async function syncTree(dir: string): Promise<void> {
       if (entry.isDirectory()) await walk(path);
       else if (entry.isFile()) paths.push(path);
     }
-    paths.push(at);
+    if (process.platform !== 'win32') paths.push(at); // Windows can't sync a directory (sync-path.ts).
   };
   await walk(dir);
   let next = 0;
   await Promise.all(Array.from({ length: SYNC_WIDTH }, async () => {
     while (next < paths.length) {
-      const handle = await fsp.open(paths[next++]!, 'r');
+      const handle = await fsp.open(paths[next++]!, process.platform === 'win32' ? 'r+' : 'r');
       try {
         await handle.sync();
       } finally {
@@ -198,7 +199,7 @@ async function prune(here: ReleaseHere, version: string, ops: InstallOps, alsoNe
     const aside = name.endsWith(WORKING) ? path : `${path}${WORKING}`;
     let at = path;
     try {
-      if (aside !== path) renameSync(path, aside);
+      if (aside !== path) renamePath(path, aside);
       at = aside;
       syncPath(paths.releases);
       await fsp.rm(aside, { recursive: true, force: true });
@@ -214,7 +215,9 @@ export function machineInstallOps(): InstallOps {
     run: (manager, args, cwd) => new Promise((done) => {
       let output = '';
       const keep = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-2 * OUTPUT_TAIL); };
-      const child = spawn(manager === 'bun' ? process.execPath : 'npm', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      // Windows' npm is a batch file, which only its shell runs. An exact version is all of `args` that isn't fixed.
+      const child = spawn(manager === 'bun' ? process.execPath : 'npm', args,
+        { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: manager === 'npm' && process.platform === 'win32' });
       child.stdout.on('data', keep);
       child.stderr.on('data', keep);
       child.on('error', (error) => { done({ status: null, output: `${output}${errorText(error)}` }); });

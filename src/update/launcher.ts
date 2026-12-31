@@ -1,9 +1,10 @@
 import { checkPending, GuardRefusal, lockExisting } from '../backup/guard.js';
 import {
   accessSync, chmodSync, constants, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync,
-  renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync, writeSync,
+  rmdirSync, rmSync, statfsSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   ContractError, ENTRY_POINT, INSTALL_ROOT_ENV, ITEM_UPDATE_DIR, appendJournal, askedBy, childrenFilePath,
   connectedWhenMarked, copyItemName, copyLabelPath, goBackListPath, installPaths, isChildEntry, itemSetAsideDir, lastCopy,
@@ -12,6 +13,7 @@ import {
   type ChildrenFile, type CopyLabel, type GoBackList, type InstallRecord, type JournalLine, type LockRecord, type Mark,
   type PlaceKind,
 } from './contract.js';
+import { renamePath } from '../rename-path.js';
 import {
   PRIVATE_DIR_MODE, copyTree, drive, exists, keepFile, makeDirs, putFileBack, removeTree, replaceFile, sameContent,
   spaceTaken, syncEntries, syncPath, type FileKeep,
@@ -35,7 +37,8 @@ export interface LauncherOps {
   agentOverlay(): string;
   cwd(): string;
   bootId(): string | null;
-  pidAlive(pid: number): boolean;
+  /** Whether a process has this pid, and, given when a record of it was written, whether it can be the one that wrote it. */
+  pidAlive(pid: number, writtenAt?: string): boolean;
   groupAlive(pid: number): boolean;
   importModule(path: string): Promise<unknown>;
   freeBytes(path: string): number;
@@ -173,11 +176,11 @@ export function takeLock(root: string, ops: LauncherOps): void {
       const holder = readRecord<LockRecord>(lock, 'lock');
       if (holder === null) continue;
       if (holder.pid === process.pid) {
-        renameSync(mine, lock);
+        renamePath(mine, lock);
         syncPath(dirname(lock));
         return;
       }
-      if (ops.pidAlive(holder.pid) && (holder.bootId === null || bootId === null || holder.bootId === bootId)) {
+      if (ops.pidAlive(holder.pid, holder.at) && (holder.bootId === null || bootId === null || holder.bootId === bootId)) {
         throw new LockHeld(
           `Another start or maintenance job for this install holds its lock (${lock}): process ${holder.pid}, since ${holder.at}. ` +
           'Wait for maintenance to finish or stop the running host. Do not remove a live lock. ' +
@@ -189,7 +192,7 @@ export function takeLock(root: string, ops: LauncherOps): void {
       }
       const aside = `${lock}.${process.pid}.stale`;
       try {
-        renameSync(lock, aside);
+        renamePath(lock, aside);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         continue;
@@ -478,7 +481,7 @@ function copyWhole(source: string, target: string): void {
   copyTree(source, tmp);
   chmodSync(tmp, PRIVATE_DIR_MODE);
   syncPath(tmp);
-  renameSync(tmp, target);
+  renamePath(tmp, target);
   syncPath(dirname(target));
 }
 
@@ -500,10 +503,10 @@ function takeCopy(root: string, present: Place[], absent: Place[], from: string,
   writeJsonAtomic(copyLabelPath(copyTmp), label);
   if (existsSync(copy)) {
     removeTree(copyPrev);
-    renameSync(copy, copyPrev);
+    renamePath(copy, copyPrev);
     syncPath(root);
   }
-  renameSync(copyTmp, copy);
+  renamePath(copyTmp, copy);
   syncPath(root);
   dropCopyPrev(root, ops);
 }
@@ -533,7 +536,7 @@ function settleCopy(root: string, ops: LauncherOps): void {
   if (existsSync(copy)) {
     dropCopyPrev(root, ops);
   } else {
-    renameSync(copyPrev, copy);
+    renamePath(copyPrev, copy);
     syncPath(root);
   }
 }
@@ -1083,9 +1086,9 @@ async function decideLocked(root: string, ops: LauncherOps, record: Recovery): P
   try {
     current = readCurrent(root);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EINVAL') throw error;
+    if (!['EINVAL', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     throw new ContractError(`This install has no release to start: ${installPaths(root).current} is there and isn't a ` +
-      'link. Run setup again, which says how to put it right.');
+      `${process.platform === 'win32' ? 'file' : 'link'}. Run setup again, which says how to put it right.`);
   }
   if (current === null) {
     throw new ContractError(`This install has no release to start: ${installPaths(root).current} isn't there. Run setup again.`);
@@ -1122,6 +1125,8 @@ async function decideLocked(root: string, ops: LauncherOps, record: Recovery): P
 /** The entry point's flag for a Go back asked from a shell, and its choice to
  *  keep the newer data rather than restore the copy. */
 export const GO_BACK_FLAG = '--go-back';
+/** The entry point's flag that runs the service's supervisor on Windows (windows-supervisor.ts). */
+export const SUPERVISE_FLAG = '--supervise';
 export const KEEP_DATA_FLAG = '--keep-data';
 
 /** How long a Go back from a shell waits for the install's lock. A host
@@ -1285,6 +1290,20 @@ function signalReaches(target: number): boolean {
   }
 }
 
+/** Whether the process with this pid can be the one that wrote a record at `writtenAt`. Windows ends every process when its
+ *  user signs out, so a host there often leaves its lock, and gives a pid to another process soon after. Its start is
+ *  asked for only here, once a process with that pid is there, since PowerShell takes a moment to start. */
+function windowsMayHaveWritten(pid: number, writtenAt: string): boolean {
+  const asked = Bun.spawnSync(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.ProcessName; $p.StartTime.ToUniversalTime().ToString('o')`],
+  { stdout: 'pipe', stderr: 'ignore', windowsHide: true });
+  const [name, started] = asked.stdout.toString().trim().split(/\r?\n/);
+  if (!name) return true;
+  if (`${name}.exe`.toLowerCase() !== basename(process.execPath).toLowerCase()) return false;
+  const at = Date.parse(started ?? '');
+  return Number.isNaN(at) || at <= Date.parse(writtenAt) + 2_000;
+}
+
 export function machineOps(): LauncherOps {
   return {
     now: () => new Date(),
@@ -1299,7 +1318,8 @@ export function machineOps(): LauncherOps {
         return null;
       }
     },
-    pidAlive: (pid) => signalReaches(pid),
+    pidAlive: (pid, writtenAt) => signalReaches(pid) &&
+      (process.platform !== 'win32' || writtenAt === undefined || windowsMayHaveWritten(pid, writtenAt)),
     groupAlive: (pid) => signalReaches(-pid),
     importModule: (path) => import(path),
     sleep: (ms) => Bun.sleepSync(ms),
@@ -1311,10 +1331,15 @@ export function machineOps(): LauncherOps {
   };
 }
 
-export async function launch(root: string, argv: string[]): Promise<never> {
+/** Decides which release starts, and becomes its host: by execve, or, on Windows, which has none, by loading the host into
+ *  this process. Either way the host has the launcher's pid, which the lock names, and its streams, and its exit status is
+ *  the one its service sees. */
+export async function launch(root: string, argv: string[]): Promise<void> {
   const ops = machineOps();
+  if (argv[0] === SUPERVISE_FLAG) return (await import('../cli/windows-supervisor.js')).supervise(argv[1] ?? '');
   if (argv[0] === GO_BACK_FLAG) process.exit(await goBackFromStart(root, argv.slice(1), ops));
-  if (typeof process.execve !== 'function') {
+  const loads = process.platform === 'win32';
+  if (!loads && typeof process.execve !== 'function') {
     ops.report(`[update] Nothing started: this runtime has no process.execve, which the launcher needs to become the host (Bun ${process.versions.bun}).`);
     process.exit(1);
   }
@@ -1338,10 +1363,21 @@ export async function launch(root: string, argv: string[]): Promise<never> {
       ops.report(`[update] Whether a Go back is offered can't be told: ${errorText(error)}`);
     }
   }
+  if (loads) {
+    process.env[INSTALL_ROOT_ENV] = root;
+    process.argv = [process.execPath, entry, ...argv];
+    try {
+      await import(pathToFileURL(entry).href);
+    } catch (error) {
+      ops.report(`[update] ${start.release}'s host at ${entry} failed as it started: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+      process.exit(1);
+    }
+    return;
+  }
   try {
     // The runtime's own flags, as the service gave them, go to the host too,
     // so a --preload runs in the host as it did in the launcher, once each.
-    process.execve(process.execPath, [process.execPath, ...process.execArgv, entry, ...argv],
+    process.execve!(process.execPath, [process.execPath, ...process.execArgv, entry, ...argv],
       { ...process.env, [INSTALL_ROOT_ENV]: root });
   } catch (error) {
     ops.report(`[update] Nothing started: ${entry} couldn't run: ${errorText(error)}`);
