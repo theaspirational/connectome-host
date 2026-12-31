@@ -1146,7 +1146,7 @@ async function main() {
           : { token: config.authToken }),
         autoRefresh: config.anthropicAutoRefresh,
         baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
-        onWriteBack: (file, error) => credentialsRef?.observeWriteBack(file, error),
+        onWriteBack: (file, error, copy) => credentialsRef?.observeWriteBack(file, error, copy),
       })
     : null;
   // Subscription credentials draw down utilization windows instead of being

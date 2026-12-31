@@ -54,8 +54,10 @@ the wire they already watch. Kinds and what feeds them:
 | `auth-expired` / `auth-rejected` | a typed authentication error or HTTP 401/403 seen by the logging adapters, including local Codex existing-login refusals; `expired` when the file's expiry has passed | the next successful call, or a passing probe after an action |
 | `auth-login-required` | the Codex app-server's device-code prompt (URL + code ride in the alert) | the login completes |
 | `credential-unsaved` | a write of the Anthropic credential to its file that failed (after a refresh or a pasted token); raised beside the state, which it leaves as it was, and named by `unsaved` in the state while it stands | the next write that succeeds, including the one `recheck` makes while it stands |
+| `credential-file-copied` | a write of the Anthropic credential that replaced a file that no longer parsed as JSON (a hand edit while the host runs) and kept what it held in a copy, which the alert names | never: it reports one write |
 
-Each alert's `data.actions` lists what the host can run for that state:
+Each alert's `data.actions` lists what the host can run for that state
+(`credential-file-copied` has none):
 `refresh` (rotate with a refresh token / the app-server, when the source has
 not established that refresh is unavailable), `login` (Codex device-code flow;
 `account/logout` first when supported; omitted under existing-login-only policy), `set-token` (an
@@ -85,7 +87,12 @@ keeps its existing automatic app-server refresh on that retry.
   `https://platform.claude.com/v1/oauth/token` (JSON grant, Claude Code's
   public client id) and writes the new pair back to the same file, mode 0600.
   A write that fails leaves the new pair in use and raises
-  `credential-unsaved`. Point it at a COPY of `~/.claude/.credentials.json`,
+  `credential-unsaved`. A write keeps the other keys of a file it can read
+  and parse. If the file no longer parses as JSON, the host first copies it
+  as it is to `<file>.unparsed` beside it (`.unparsed-2` and so on when that
+  name is taken), mode 0600, and raises `credential-file-copied`. A file it
+  can't read is replaced without a copy.
+  Point it at a COPY of `~/.claude/.credentials.json`,
   never at that file: refresh tokens may be single-use, and two processes
   refreshing from one file invalidate each other. The refresh exchange follows
   the CLI's own request shape; it has not yet been exercised against the live

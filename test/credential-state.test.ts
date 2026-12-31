@@ -622,6 +622,29 @@ describe('CredentialMonitor — a credential not written to its file', () => {
     monitor.dispose();
   });
 
+  test('a write that kept a copy of the file raises one alert naming it, and a later re-check writes nothing', async () => {
+    let writes = 0;
+    const { monitor, alerts } = harness({ source: { writeBack: () => { writes++; }, probe: async () => {} } });
+    monitor.observeWriteBack('/x/creds.json', undefined, '/x/creds.json.unparsed');
+    monitor.observeWriteBack('/x/creds.json');
+    await monitor.runAction('recheck');
+    expect(writes).toBe(0);
+    expect(alerts.map((a) => a.kind)).toEqual(['credential-file-copied']);
+    expect(alerts[0]!.message).toContain('What it held is in /x/creds.json.unparsed');
+    expect(alerts[0]!.data).toEqual({ provider: 'anthropic', file: '/x/creds.json', copy: '/x/creds.json.unparsed' });
+    expect(monitor.snapshot().kind).toBe('ok');
+    expect(monitor.snapshot().unsaved).toBeUndefined();
+    monitor.dispose();
+  });
+
+  test('a write that ends a failure and kept a copy raises the copy and clears the failure', () => {
+    const { monitor, alerts } = harness();
+    monitor.observeWriteBack('/x/creds.json', 'ENOSPC: no space left');
+    monitor.observeWriteBack('/x/creds.json', undefined, '/x/creds.json.unparsed');
+    expect(alerts.map((a) => a.kind)).toEqual(['credential-unsaved', 'credential-file-copied', 'credential-unsaved-clear']);
+    monitor.dispose();
+  });
+
   test('/auth recheck writes the credential again while the alert stands, and only then', async () => {
     let writable = false;
     let writes = 0;

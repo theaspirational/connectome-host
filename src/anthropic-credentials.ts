@@ -31,7 +31,9 @@ export interface AnthropicCredentialsConfig {
   baseURL?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
-  onWriteBack?: (file: string, error?: string) => void;
+  /** `copy` is where this write kept what the file held, when that didn't
+   *  parse and so couldn't be carried over. */
+  onWriteBack?: (file: string, error?: string, copy?: string) => void;
 }
 
 interface StoredCredential {
@@ -65,7 +67,7 @@ export class AnthropicOAuthCredentials implements CredentialSource {
   private readonly now: () => number;
   private refreshing: Promise<void> | null = null;
   private generation = 0;
-  private readonly onWriteBack?: (file: string, error?: string) => void;
+  private readonly onWriteBack?: (file: string, error?: string, copy?: string) => void;
 
   constructor(config: AnthropicCredentialsConfig) {
     this.tokenEndpoint = config.tokenEndpoint ?? ANTHROPIC_OAUTH_TOKEN_URL;
@@ -236,15 +238,17 @@ export class AnthropicOAuthCredentials implements CredentialSource {
   writeBack(): void {
     if (!this.file) return;
     let error: string | undefined;
+    let copy: string | undefined;
     try {
-      this.writeFile(this.file);
+      copy = this.writeFile(this.file);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     }
-    this.onWriteBack?.(this.file, error);
+    this.onWriteBack?.(this.file, error, copy);
   }
 
-  private writeFile(file: string): void {
+  /** Returns the path of the copy it kept of a file that didn't parse. */
+  private writeFile(file: string): string | undefined {
     const stored: StoredCredential = {
       accessToken: this.accessToken,
       ...(this.refreshToken ? { refreshToken: this.refreshToken } : {}),
@@ -252,8 +256,12 @@ export class AnthropicOAuthCredentials implements CredentialSource {
     };
     // Preserve the file's other keys (Claude Code keeps scopes etc. there).
     let existing: Record<string, unknown> = {};
+    let unparsed: Buffer | undefined;
     try {
-      existing = parseHandWrittenJson(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      const held = readFileSync(file);
+      if (held.length > 0) unparsed = held;
+      existing = parseHandWrittenJson(held.toString('utf8')) as Record<string, unknown>;
+      unparsed = undefined;
       if (!existing || typeof existing !== 'object') existing = {};
     } catch {
       existing = {};
@@ -261,34 +269,58 @@ export class AnthropicOAuthCredentials implements CredentialSource {
     const next = this.fileShape === 'nested'
       ? { ...existing, claudeAiOauth: { ...(existing.claudeAiOauth as object ?? {}), ...stored, ...(stored.refreshToken ? {} : { refreshToken: undefined }), ...(stored.expiresAt !== undefined ? {} : { expiresAt: undefined }) } }
       : { ...existing, ...stored, ...(stored.refreshToken ? {} : { refreshToken: undefined }), ...(stored.expiresAt !== undefined ? {} : { expiresAt: undefined }) };
-    // Exclusive create: a pre-planted symlink or file at the temp path makes
-    // the open fail instead of the token following it somewhere else.
     const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
-    const fd = openSync(tmp, 'wx', 0o600);
+    writeNew(tmp, Buffer.from(JSON.stringify(next, null, 2) + '\n', 'utf8'));
+    let copy: string | undefined;
     try {
-      // writeSync may write fewer bytes than asked; a partial file renamed
-      // into place would be a truncated credential on the next start.
-      const bytes = Buffer.from(JSON.stringify(next, null, 2) + '\n', 'utf8');
-      let written = 0;
-      while (written < bytes.length) {
-        const n = writeSync(fd, bytes, written, bytes.length - written);
-        if (n <= 0) throw new Error(`short write to ${tmp}: ${written}/${bytes.length} bytes`);
-        written += n;
-      }
-      fsyncSync(fd);
-    } catch (err) {
-      closeSync(fd);
-      try { unlinkSync(tmp); } catch { }
-      throw err;
-    }
-    closeSync(fd);
-    try {
+      if (unparsed) copy = keepCopy(file, unparsed);
       renameSync(tmp, file);
     } catch (err) {
-      try { unlinkSync(tmp); } catch { }
+      // The file still holds what the copy does, so writes that keep failing
+      // don't pile copies up.
+      for (const path of copy === undefined ? [tmp] : [tmp, copy]) {
+        try { unlinkSync(path); } catch { }
+      }
       throw err;
     }
+    return copy;
   }
+}
+
+/** Keeps `bytes` in a new file beside `file` and returns its path. Whatever
+ *  already has a name, such as an earlier copy, is left alone. */
+function keepCopy(file: string, bytes: Buffer): string {
+  for (let n = 1; ; n++) {
+    const copy = `${file}.unparsed${n === 1 ? '' : `-${n}`}`;
+    try {
+      writeNew(copy, bytes);
+      return copy;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+  }
+}
+
+function writeNew(path: string, bytes: Buffer): void {
+  // Exclusive create: a pre-planted symlink or file at the path makes the
+  // open fail instead of the token following it somewhere else.
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    // writeSync may write fewer bytes than asked; a partial file renamed
+    // into place would be a truncated credential on the next start.
+    let written = 0;
+    while (written < bytes.length) {
+      const n = writeSync(fd, bytes, written, bytes.length - written);
+      if (n <= 0) throw new Error(`short write to ${path}: ${written}/${bytes.length} bytes`);
+      written += n;
+    }
+    fsyncSync(fd);
+  } catch (err) {
+    closeSync(fd);
+    try { unlinkSync(path); } catch { }
+    throw err;
+  }
+  closeSync(fd);
 }
 
 function describeError(body: unknown): string | undefined {

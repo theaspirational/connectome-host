@@ -1,9 +1,9 @@
 import { describe, expect, test, spyOn } from 'bun:test';
 import * as fs from 'node:fs';
-import { mkdtempSync, readFileSync, writeFileSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 const realOpenSync = fs.openSync;
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { AnthropicOAuthCredentials, ProbeError, CLAUDE_CODE_OAUTH_CLIENT_ID } from '../src/anthropic-credentials.js';
 
 type Call = { url: string; init: RequestInit };
@@ -151,6 +151,115 @@ describe('credentials file', () => {
     const path = tmpFile({ claudeAiOauth: { refreshToken: 'r' } });
     expect(() => new AnthropicOAuthCredentials({ credentialsFile: path })).toThrow(/no accessToken/);
   });
+});
+
+describe('a credentials file that stops being valid JSON while the host runs', () => {
+  const BROKEN = '{ "claudeAiOauth": { "accessToken": "a", "scopes": ["user:inference"], }, "note": "keep" }';
+  function running() {
+    const path = tmpFile({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r' } });
+    const writes: Array<{ error?: string; copy?: string }> = [];
+    const { fetchImpl } = fakeFetch(() => Response.json({ access_token: 'b', refresh_token: 'r2', expires_in: 60 }));
+    const creds = new AnthropicOAuthCredentials({
+      credentialsFile: path, fetchImpl, now: () => 0,
+      onWriteBack: (_file, error, copy) => writes.push({ ...(error !== undefined ? { error } : {}), ...(copy !== undefined ? { copy } : {}) }),
+    });
+    return { path, creds, writes, names: () => readdirSync(dirname(path)).sort() };
+  }
+
+  for (const [what, bytes] of [
+    ['a trailing comma', Buffer.from(BROKEN)],
+    ['UTF-16LE with its mark', Buffer.from('\uFEFF{"claudeAiOauth":{"accessToken":"a"},"note":"keep"}', 'utf16le')],
+  ] as const) {
+    test(`${what}: a refresh keeps its bytes in a 0600 copy, says where, and writes the new pair`, async () => {
+      const { path, creds, writes, names } = running();
+      writeFileSync(path, bytes);
+      chmodSync(path, 0o644);
+      await creds.refresh();
+      const copy = `${path}.unparsed`;
+      expect(readFileSync(copy).equals(bytes)).toBe(true);
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
+      expect(writes).toEqual([{ copy }]);
+      expect(names()).toEqual(['creds.json', 'creds.json.unparsed']);
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ claudeAiOauth: { accessToken: 'b', refreshToken: 'r2', expiresAt: 60_000 } });
+    });
+  }
+
+  test('a name that is taken is left alone, be it an earlier copy, the same bytes readable by others, or a link', () => {
+    const { path, creds, writes } = running();
+    writeFileSync(path, BROKEN);
+    creds.setToken('one');
+    creds.setToken('two');
+    chmodSync(`${path}.unparsed`, 0o644);
+    symlinkSync(path, `${path}.unparsed-2`);
+    writeFileSync(path, BROKEN);
+    creds.setToken('three');
+    writeFileSync(path, '{ another');
+    creds.setToken('four');
+    expect(writes).toEqual([{ copy: `${path}.unparsed` }, {}, { copy: `${path}.unparsed-3` }, { copy: `${path}.unparsed-4` }]);
+    expect(readFileSync(`${path}.unparsed`, 'utf8')).toBe(BROKEN);
+    expect(readFileSync(`${path}.unparsed-3`, 'utf8')).toBe(BROKEN);
+    expect(statSync(`${path}.unparsed-3`).mode & 0o777).toBe(0o600);
+    expect(readFileSync(`${path}.unparsed-4`, 'utf8')).toBe('{ another');
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ claudeAiOauth: { accessToken: 'four' } });
+  });
+
+  for (const [what, prepare] of [
+    ['missing', (path: string) => unlinkSync(path)],
+    ['empty', (path: string) => writeFileSync(path, '')],
+  ] as const) {
+    test(`a file that is ${what} is written with no copy`, () => {
+      const { path, creds, writes, names } = running();
+      prepare(path);
+      creds.setToken('pasted');
+      expect(writes).toEqual([{}]);
+      expect(names()).toEqual(['creds.json']);
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ claudeAiOauth: { accessToken: 'pasted' } });
+    });
+  }
+
+  test('a file that can\'t be read is still replaced, so that a rotated pair outlives the process', async () => {
+    const { path, creds, writes } = running();
+    const real = fs.readFileSync as (...args: unknown[]) => unknown;
+    const spy = spyOn(fs, 'readFileSync').mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (p === path) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      return real(p, ...rest);
+    }) as never);
+    try {
+      await creds.refresh();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(writes).toEqual([{}]);
+    expect(new AnthropicOAuthCredentials({ credentialsFile: path }).currentToken()).toBe('b');
+  });
+
+  for (const [what, fn, fails] of [
+    ['the copy can\'t be made', 'openSync', (args: unknown[], path: string) => args[0] === `${path}.unparsed`],
+    ['the file can\'t be replaced', 'renameSync', (args: unknown[], path: string) => args[1] === path],
+  ] as const) {
+    test(`when ${what}, each write fails, leaving the file as it was and nothing beside it; a later one succeeds`, () => {
+      const { path, creds, writes, names } = running();
+      writeFileSync(path, BROKEN);
+      const real = fs[fn] as (...args: unknown[]) => unknown;
+      const spy = spyOn(fs, fn).mockImplementation(((...args: unknown[]) => {
+        if (fails(args, path)) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+        return real(...args);
+      }) as never);
+      try {
+        creds.setToken('pasted');
+        creds.writeBack();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(writes).toEqual([{ error: 'EIO: i/o error' }, { error: 'EIO: i/o error' }]);
+      expect(names()).toEqual(['creds.json']);
+      expect(readFileSync(path, 'utf8')).toBe(BROKEN);
+      creds.writeBack();
+      expect(writes[2]).toEqual({ copy: `${path}.unparsed` });
+      expect(readFileSync(`${path}.unparsed`, 'utf8')).toBe(BROKEN);
+      expect(new AnthropicOAuthCredentials({ credentialsFile: path }).currentToken()).toBe('pasted');
+    });
+  }
 });
 
 describe('resolver', () => {

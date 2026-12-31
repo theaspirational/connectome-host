@@ -239,6 +239,14 @@ test('a truncated instructions document is an incident of its own kind, and its 
   expect(j.active).toEqual([]);
 });
 
+test('a copied credentials file is an incident of its own kind', async () => {
+  const h = await harness();
+  h.alert('credential-file-copied', 'kept in /x/creds.json.unparsed', 101); await h.settle();
+  const j = await journal(h.dir);
+  expect(j.active.map((a: any) => a.kind)).toEqual(['credential-file-copied']);
+  expect(JSON.stringify(j)).not.toContain('/x/creds.json');
+});
+
 const statusPosts = (calls: ToolCall[]) => calls.map(c => JSON.stringify(c)).filter(c => c.includes('Tracked incidents:'));
 
 test('superseding clear is journal-only; the successor closes the old incident with one status, no recovery post', async () => {

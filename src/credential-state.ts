@@ -241,9 +241,15 @@ export class CredentialMonitor {
     });
   }
 
-  observeWriteBack(file: string, error?: string): void {
+  observeWriteBack(file: string, error?: string, copy?: string): void {
     if (this.disposed) return;
     const provider = this.source.provider;
+    if (copy !== undefined) {
+      this.emit('credential-file-copied',
+        `${file} wasn't valid JSON when the ${provider} credential was written to it, so its other keys weren't carried over. ` +
+        `What it held is in ${copy}: put back the keys you need, but not its token, then delete the copy`,
+        { provider, file, copy });
+    }
     if (error === undefined) {
       if (this.unsaved === undefined) return;
       this.unsaved = undefined;
