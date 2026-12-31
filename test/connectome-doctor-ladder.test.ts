@@ -1023,14 +1023,31 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     const missing = ladder(at, [], cp1252).out;
     expect(missing).toMatch(/\n +the system manager has one that is active, with the working directory .*\/\\u0436\n/);
     expect(foundIn(missing)).toContainEqual(expect.stringMatching(/^service is inactive, and .*\/\\u0436\/gone, the data directory that setup recorded, is missing/));
-    // With no INSTALL_DIR, every path comes from the current directory and its record.
-    record(other, join(other, 'data'));
-    mkdirSync(join(other, 'logs'));
-    writeFileSync(join(other, 'logs', 'agent.log'), '');
-    const { out } = ladder(at, [], { ...cp1252, HOME: join(at.work, 'home') }, '', { args: [], cwd: other });
-    expect(out).toMatch(/^connectome-doctor . .*\/\\u0436  \(\\u0436-agent\.service\)\n/);
-    expect(out).toContain('=== findings ===');
-    expect(out).not.toContain('Traceback');
+  });
+
+  test('nor does the name of the current directory end the report, in its unit, its data or its log', async () => {
+    const at = await install({ listens: true, unit: 'ж-agent.service' });
+    const here = join(at.work, 'ж');
+    // A log that is there and can't be read is named in the most lines.
+    mkdirSync(join(here, 'logs', 'agent.log'), { recursive: true });
+    mkdirSync(join(here, 'connectome-host'));
+    writeFileSync(join(here, 'connectome-host', 'install.json'), JSON.stringify({ v: 1, dataDir: join(here, 'data') }));
+    const bare = () => ladder(at, [], { PYTHONIOENCODING: 'cp1252', HOME: join(at.work, 'home') }, '', { args: [], cwd: here }).out;
+    systemctl(at, { runsIn: here });
+    const read = bare();
+    await settled(at.host);
+    expect(read).toMatch(/^connectome-doctor . .*\/\\u0436  \(\\u0436-agent\.service\)\n/);
+    expect(read).toMatch(/\(stdout\/err -> .*\/\\u0436\/logs\/agent\.log\)/);
+    expect(read).toMatch(/recent failures in .*\/\\u0436\/logs\/agent\.log: not known/);
+    expect(read).toMatch(/SIGUSR2 sent, but .*\/\\u0436\/logs\/agent\.log can't be read/);
+    expect(foundIn(read)).not.toEqual([]);
+    rmSync(join(here, 'logs'), { recursive: true });
+    systemctl(at, NO_UNIT, NO_UNIT);
+    const missing = bare();
+    expect(missing).toMatch(/\njournal {4}: wasn't read: no \\u0436-agent\.service was found for this install\n/);
+    expect(missing).toMatch(/recent failures in \\u0436-agent\.service's journal: not known: it wasn't read \(no \\u0436-agent/);
+    expect(missing).toContain('live gate dump: not asked: no \\u0436-agent.service was found');
+    expect(foundIn(missing)).not.toEqual([]);
   }, 20_000);
 
   test('a system unit whose working directory is a link to the install\'s is the install\'s', async () => {
@@ -1140,6 +1157,19 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     expect(ladder(at).out).toContain(`\njournal    : can't be read: ${why}\n`);
   }, 20_000);
 
+  test('a gate dump that the user can read is shown, though not the rest of the system journal', async () => {
+    const at = await install({ listens: true });
+    systemctl(at, NO_UNIT, {});
+    // The user's own service: its entries are in the user's journal, here none since its start, and --system fails.
+    const polled = join(at.work, 'polled');
+    bin(at.bins, 'journalctl', `case "$*" in *--system*) echo 'insufficient permissions' >&2; exit 1 ;; ` +
+      `*"-o cat"*) if [ -e ${polled} ]; then echo '[diagnostics] {"later":1}'; fi; : > ${polled} ;; esac`);
+    const { out } = ladder(at);
+    await settled(at.host);
+    expect(out).toContain('live gate dump (SIGUSR2): {"later":1}');
+    expect(foundIn(out)).toContainEqual(expect.stringMatching(/journal can't be read \(insufficient permissions\), so its failures and deliveries aren't shown$/));
+  });
+
   test('a system journal that is only empty isn\'t called unreadable', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     systemctl(at, NO_UNIT, {});
@@ -1180,7 +1210,7 @@ describe.skipIf(ladderUnrunnable)('the ladder with no INSTALL_DIR (#704)', () =>
     };
     none(at.work);
     none(at.work, ['--data-dir', join(at.work, 'data')]);
-    for (const other of ['{"name":"another"}', '{}', '[]', '{']) {
+    for (const other of ['{"name":"another"}', '{}', '[]', '{', '['.repeat(200_000)]) {
       writeFileSync(join(at.work, 'package.json'), other);
       none(at.work);
     }

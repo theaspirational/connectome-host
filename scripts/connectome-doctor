@@ -130,7 +130,7 @@ def install_at(directory=None):
             return here, f"connectome-{slug}.service" if slug else None, recorded
         with open(os.path.join(here, "package.json"), encoding="utf-8") as f:
             return here if json.load(f)["name"] == "@animalabs/connectome-host" else None, None, None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None, None, None
 
 
@@ -353,7 +353,7 @@ elif last_error is None:
         f"{journalctl} -u {unit_q} -q --no-pager --since @{int(start_ts)} -g {shlex.quote(f'{ROUTE_SAID}|{FAILURE}')} "
         "-o short-unix", no_match=1)
 journal_error = last_error if last_error is not None else search_error
-journal_unread = ("can't be read" if last_error is not None else "wasn't searched" if start_ts is None
+journal_unread = ("wasn't read" if no_unit else "can't be read" if last_error is not None else "wasn't searched" if start_ts is None
                   else "couldn't be searched by pattern")
 journal = journal_entries(journal_text)
 log_redirect = None
@@ -375,7 +375,7 @@ elif os.path.exists(agent_log):
 else:
     journal_log = True
 if last_error is not None:
-    print(f"journal    : {C_RED}can't be read: {printable(last_error)}{C_OFF}")
+    print(f"journal    : {C_RED}{journal_unread}: {printable(last_error)}{C_OFF}")
 else:
     print(f"journal    : last entry {age(jts)}" + ("" if journal_log else f"  {C_DIM}(stdout/err -> {printable(agent_log)}){C_OFF}")
           + (f"  {C_RED}its search by pattern failed: {search_error}{C_OFF}"
@@ -384,7 +384,7 @@ else:
         warn(f"journalctl is STALE for this unit (unit logs to a file) — real logs: {agent_log}")
 if journal_log and journal_error is not None:
     warn(f"{unit}'s journal {journal_unread} ({journal_error}), so its failures"
-         + (", deliveries and gate dump" if last_error is not None else " and deliveries") + " aren't shown")
+         + (", deliveries and gate dump" if last_error is not None and hidden is None else " and deliveries") + " aren't shown")
 
 stages = []
 
@@ -913,7 +913,6 @@ if active in ("active", "running"):
                 if journal_log:
                     said, why = run(f"{journalctl} -u {unit_q} -o cat --no-pager --since @{signalled}", timeout=left,
                                     cut_is_end=True)
-                    why = why or (hidden if not said else None)
                 else:
                     said, why = read_text(agent_log, start=before)
                 finished = finished or said is not None
@@ -923,6 +922,8 @@ if active in ("active", "running"):
                         dump = ln
                 if dump is None and why is None:
                     time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            if journal_log and dump is None and why is None and not said:
+                why = hidden  # only now: a system unit that runs as this user logs where they can read it
         if refused is not None:
             print(f"live gate dump: {C_RED}SIGUSR2 couldn't be sent ({refused}){C_OFF}")
             warn(f"SIGUSR2 couldn't be sent ({refused}), so the gate dump isn't known")
