@@ -49,6 +49,16 @@ const fleet = {
     return () => { fleetListeners.delete(listener); };
   },
 };
+/** The second framework's fleet module, with a child of its own. */
+const secondFleetListeners = new Set<(childName: string, event: Trace) => void>();
+const secondFleet = {
+  ...fleet,
+  getChildren: () => new Map([['newkid', { ...fleetChild, name: 'newkid' }]]),
+  onChildEvent(_name: string, listener: (childName: string, event: Trace) => void) {
+    secondFleetListeners.add(listener);
+    return () => { secondFleetListeners.delete(listener); };
+  },
+};
 
 /** The agent's record in the `undone` scenarios, and which of its rows an undo took out of its window. */
 const history: Array<{
@@ -85,7 +95,7 @@ const contextManager = () => (scenario.startsWith('undone')
 
 /** The root agent's name; in `imported-name` the recipe gives none and the host took it from an import. */
 const rootName = scenario === 'imported-name' ? 'Hal' : 'agent';
-const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-quit-again', 'switch-elsewhere-summary'].includes(scenario) ? [fleet]
+const modulesOf = (name: string): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-notice', 'switch-elsewhere-summary'].includes(scenario) || scenario.startsWith('switch-elsewhere-quit') ? [name === 'first' ? fleet : secondFleet]
   : ['own-switch-once', 'subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
 /** How often each framework's module list was read, by name: twice each time the TUI takes one up. */
 const modulesRead: Record<string, number> = {};
@@ -101,7 +111,7 @@ function fakeFramework(name: string) {
     send(type: string, extra: Trace = {}) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
-    getAllModules: () => { modulesRead[name] = (modulesRead[name] ?? 0) + 1; return modulesOf(); },
+    getAllModules: () => { modulesRead[name] = (modulesRead[name] ?? 0) + 1; return modulesOf(name); },
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -156,6 +166,11 @@ async function heldPuppet(text: string): Promise<() => void> {
   await until(() => puppetCalls > before, 'the command to start');
   return () => { puppetGate = undefined; open(); };
 }
+/** What is typed or pasted to the quit question before another client's switch cancels it. */
+const QUIT_DRAFTS: Record<string, string> = {
+  'switch-elsewhere-quit': 'yes', 'switch-elsewhere-quit-words': 'no thanks',
+  'switch-elsewhere-quit-paste': 'yes\n', 'switch-elsewhere-quit-command': '/help',
+};
 /** The messages each framework took. */
 const pushed: string[] = [];
 /** While set, the framework refuses a send, as its closed queue does. */
@@ -487,13 +502,26 @@ async function play(): Promise<void> {
       await pressed(() => mockInput.pressKey('p'), 'p');
       await until(async () => (await frame()).includes('Peek proc: kid'), 'the peek');
       await switchElsewhere();
-      await step('peeking');
+      await step(`peeking, ${fleetListeners.size} listening to the old fleet`);
       await pressed(() => mockInput.pressEscape(), 'Escape');
     } else if (scenario.startsWith('switch-elsewhere-quit')) {
       await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
       await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
-      if (scenario === 'switch-elsewhere-quit') await mockInput.typeText('yes');
+      if (scenario === 'switch-elsewhere-quit-paste') await mockInput.pasteBracketedText(QUIT_DRAFTS[scenario]);
+      else if (scenario in QUIT_DRAFTS) await mockInput.typeText(QUIT_DRAFTS[scenario]);
       await switchElsewhere();
+    } else if (scenario === 'switch-elsewhere-notice') {
+      await pressed(() => mockInput.pressTab(), 'Tab');
+      await pressed(() => mockInput.pressArrow('down'), 'Down');
+      let stopped!: () => void;
+      const switched = switchElsewhere(new Promise((resolve) => { stopped = resolve; }));
+      await pressed(() => mockInput.pressKey('r'), 'r');
+      await until(async () => (await frame()).includes('restart kid refused'), 'the refusal to show');
+      stopped();
+      await switched;
+      await until(async () => (await frame()).includes('newkid'), 'the new session\'s fleet');
+      await step('fleet view');
+      await pressed(() => mockInput.pressEscape(), 'Escape');
     } else if (scenario === 'switch-elsewhere-held') {
       let stopped!: () => void;
       const switched = switchElsewhere(new Promise((resolve) => { stopped = resolve; }));
@@ -507,7 +535,7 @@ async function play(): Promise<void> {
     }
     await until(async () => (await frame()).includes('Session: other'), 'the switch to show');
     await step('switched');
-    if (scenario === 'switch-elsewhere-quit') {
+    if (scenario in QUIT_DRAFTS) {
       await pressed(() => mockInput.pressEnter(), 'Enter');
       await step('answered the cancelled question');
     }
@@ -515,7 +543,7 @@ async function play(): Promise<void> {
       await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
       await command('no');
     }
-    if (scenario === 'switch-elsewhere-quit' || scenario === 'switch-elsewhere-held') await pressed(() => mockInput.pressEnter(), 'Enter');
+    if (scenario in QUIT_DRAFTS || scenario === 'switch-elsewhere-held') await pressed(() => mockInput.pressEnter(), 'Enter');
     await command('hello there');
     await until(async () => (await frame()).includes('You: hello there'), 'the message to show');
     await step('sent');

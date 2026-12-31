@@ -901,7 +901,8 @@ by a reducer.
   chat ↔ fleet tree. With children running, `/quit` or Ctrl+C asks
   `Stop them before exit? [y/N/d]`: `y` kills, `d` detaches, Enter/`n`
   cancels, other text cancels and is restored to the input; a second Ctrl+C
-  force-quits.
+  force-quits. A session switch from the Web UI cancels the question, and the
+  next Enter leaves what was typed in the input, unsent.
 - **WebUI `?scope=<child>`** — `/debug/context{,/makeup,/coverage,/curve,/preview,/maintenance}`,
   `/healthz`, `/quota` and `/media` accept `?scope=<child>` and are answered by
   that child through `FleetModule.requestPanel()` (404 unknown child, 502 for

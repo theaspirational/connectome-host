@@ -16,10 +16,7 @@
  * comes while piped mode still runs; after a batch's last line, the host
  * goes on to its teardown. The framework's traces don't say which events
  * started a turn, so the wait can't tell its line's turn from another turn
- * of the primary's, such as a wake's. A batch sends no line while such a
- * turn is seen running (`running`), since it would take that turn's end for
- * its line's, and its teardown would cut the line's answer off. That wait
- * has the cap too, and past it the line goes in as the next line does.
+ * of the primary's, such as a wake's.
  */
 
 import { STREAM_END_TRACES, TURN_SETTLED_TRACES, traceError } from './state/turn-trace.js';
@@ -34,9 +31,6 @@ export interface PipedOutput {
 export interface PipedTurns {
   onTrace(event: { type: string; [key: string]: unknown }): void;
   waitForTurn(capMs?: number | null): Promise<void>;
-  /** Whether a turn of the primary's has started and not settled, other than
-   *  one a wait has reached its cap on. */
-  running(): boolean;
   /** The host follows another framework, whose turns owe nothing to the
    *  failures counted so far, and a line waiting on the old one's turn is
    *  released. */
@@ -55,7 +49,6 @@ export function createPipedTurns(
   const streams = new Map<string, 'open' | 'failed'>();
   let failures = createTurnFailures();
   let settle: (() => void) | null = null;
-  let cappedOn = false;
 
   function onTrace(event: { type: string; [key: string]: unknown }): void {
     const agent = typeof event.agentName === 'string' ? event.agentName : undefined;
@@ -110,7 +103,6 @@ export function createPipedTurns(
     }
     streams.delete(agent);
     if (primary) {
-      cappedOn = false;
       const done = settle;
       settle = null;
       done?.();
@@ -124,7 +116,6 @@ export function createPipedTurns(
       const timer = capMs === null ? undefined : setTimeout(() => {
         if (settle !== done) return;
         settle = null;
-        cappedOn = streams.has(primaryAgentName);
         out.error(`(no answer after ${capMs / 1000} s: going on without it)`);
         resolve();
       }, capMs);
@@ -135,14 +126,13 @@ export function createPipedTurns(
 
   function switched(): void {
     streams.clear();
-    cappedOn = false;
     failures = createTurnFailures();
     const done = settle;
     settle = null;
     done?.();
   }
 
-  return { onTrace, waitForTurn, running: () => streams.has(primaryAgentName) && !cappedOn, switched };
+  return { onTrace, waitForTurn, switched };
 }
 
 export interface TraceSource {

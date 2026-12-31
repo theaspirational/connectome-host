@@ -119,7 +119,7 @@ interface Session {
 }
 
 function startReadline(options: {
-  crash?: boolean; background?: boolean; env?: Record<string, string>; prepare?: (dir: string) => void; holdFirstStop?: boolean;
+  crash?: boolean; background?: boolean; env?: Record<string, string>; prepare?: (dir: string) => void; holdFirstStop?: boolean; webui?: boolean;
 } = {}): Session {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'readline-stderr-')));
   options.prepare?.(dir);
@@ -132,7 +132,8 @@ function startReadline(options: {
       name: 'agent', provider: 'mock', systemPrompt: 'You are a mock agent for offline host testing.',
       mock: { echoMode: false, defaultResponse: 'Hello there, person.', streamChunkSize: 4, streamChunkDelayMs: 40 },
     },
-    modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+    modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false,
+      ...(options.webui ? { webui: { host: '127.0.0.1', port: 0 } } : {}) },
     extensions: { probe: { kind: 'module', path: extension, config: {
       crash: options.crash === true, background: options.background === true, ...(options.holdFirstStop ? { marks: dir } : {}),
     } } },
@@ -303,6 +304,42 @@ test('in readline mode, input that ends while a session switch is under way star
     expect(await session.exited).toBe(0);
     expect(session.lines().some((line) => line.includes('the switch didn\'t finish; the next start opens session later ['))).toBe(true);
   } finally {
+    await session.close();
+  }
+}, 120_000);
+
+test('in readline mode, a session switch the webui asked for is shown, and a message typed during it and one typed after it are answered in the new session', async () => {
+  const session = startReadline({ holdFirstStop: true, webui: true });
+  let ws: WebSocket | undefined;
+  try {
+    await prompted(session);
+    const listening = () => /\[webui\] listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(session.screen())?.[1];
+    await until(() => listening() !== undefined, 30_000, 'the webui', session.screen);
+    ws = new WebSocket(`${listening()!.replace(/^http/, 'ws')}/ws`);
+    const messages: string[] = [];
+    ws.onmessage = (event) => { messages.push(String(event.data)); };
+    const welcomes = () => messages.flatMap((text, at) => (JSON.parse(text).type === 'welcome' ? [at] : []));
+    await until(() => welcomes().length > 0, 30_000, 'the webui\'s welcome', session.screen);
+    ws.send(JSON.stringify({ type: 'command', command: '/session new later', corrId: 'w1' }));
+    await until(() => existsSync(join(session.dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework', session.screen);
+    session.type('typed during\r');
+    await until(() => session.lines().some((line) => line.includes('typed during')), 10_000, 'the typed line', session.screen);
+    writeFileSync(join(session.dir, 'stop-go'), '');
+    const answers = () => {
+      const lines = session.lines();
+      const notice = lines.findIndex((line) => line.includes('Session switched (by another client): later'));
+      return notice === -1 || lines.at(-1) !== '> ' ? 0 : lines.slice(notice).filter((line) => line.endsWith('person.')).length;
+    };
+    await until(() => answers() === 1, 30_000, 'the answer to the message typed during the switch', session.screen);
+    session.type('typed after\r');
+    await until(() => answers() === 2, 30_000, 'the answer to the message typed after it', session.screen);
+    // The page's second welcome is the new session's, and both messages come after it.
+    for (const typed of ['typed during', 'typed after']) {
+      expect(messages.findIndex((text) => text.includes(typed))).toBeGreaterThan(welcomes()[1]!);
+    }
+    ws.close();
+  } finally {
+    ws?.close();
     await session.close();
   }
 }, 120_000);

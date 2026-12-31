@@ -175,7 +175,14 @@ describe("the TUI's status line, through runTui", () => {
 });
 
 describe('a session switch another client makes, through runTui', () => {
-  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-quit-again', 'switch-elsewhere-held']) {
+  /** The draft to the cancelled quit question, by scenario: how the input shows it, and what the second Enter sends. */
+  const DRAFTS: Record<string, { shown: string; sends: string[] }> = {
+    'switch-elsewhere-quit': { shown: 'yes', sends: ['second: yes'] },
+    'switch-elsewhere-quit-words': { shown: 'no thanks', sends: ['second: no thanks'] },
+    'switch-elsewhere-quit-paste': { shown: '[paste #1: "yes…" 4ch, 2L]', sends: ['second: yes\n'] },
+    'switch-elsewhere-quit-command': { shown: '/help', sends: [] },
+  };
+  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-notice', ...Object.keys(DRAFTS), 'switch-elsewhere-quit-again', 'switch-elsewhere-held']) {
     test(`${scenario}: the TUI shows the new session, and the answer to a message sent there`, async () => {
       const steps = await play(scenario);
       const switched = steps.get('switched')!;
@@ -185,11 +192,16 @@ describe('a session switch another client makes, through runTui', () => {
       expect(switched.modulesRead.second).toBe(2);
       // The new session is only read: its `_config` mount isn't written over what is on disk.
       expect(switched.mountRefreshes).toEqual([]);
-      if (scenario === 'switch-elsewhere-quit') {
+      const draft = DRAFTS[scenario];
+      if (draft) {
         const cancelled = steps.get('answered the cancelled question')!;
         expect(cancelled.frame).toContain('quit cancelled: another client switched the session');
+        expect(cancelled.frame).toContain('press Enter again to send this');
+        expect(cancelled.frame.trimEnd().split('\n').at(-1)!.trim()).toBe(draft.shown);
+        expect(cancelled.frame).not.toContain('/session new');
         expect(cancelled.pushed).toEqual([]);
-        expect(steps.get('sent')!.pushed).toEqual(['second: yes', 'second: hello there']);
+        expect(steps.get('sent')!.pushed).toEqual([...draft.sends, 'second: hello there']);
+        if (scenario === 'switch-elsewhere-quit-command') expect(steps.get('sent')!.frame).toContain('/session new');
       } else if (scenario === 'switch-elsewhere-quit-again') {
         expect(steps.get('sent')!.frame).toContain('(quit cancelled)');
         expect(steps.get('sent')!.pushed).toEqual(['second: hello there']);
@@ -197,7 +209,12 @@ describe('a session switch another client makes, through runTui', () => {
         expect(steps.get('during the switch')!.pushed).toEqual([]);
         expect(steps.get('sent')!.pushed).toEqual(['second: typed during the switch', 'second: hello there']);
       } else if (scenario === 'switch-elsewhere-peek') {
-        expect(steps.get('peeking')!.frame).not.toMatch(/peek.proc/i);
+        const peeking = steps.get('peeking, 0 listening to the old fleet')!;
+        expect(peeking.frame).not.toMatch(/peek.proc/i);
+        expect(peeking.frame).toMatch(/\bnewkid\b/);
+        expect(peeking.frame).not.toMatch(/\bkid\b/);
+      } else if (scenario === 'switch-elsewhere-notice') {
+        expect(steps.get('fleet view')!.frame).not.toContain('refused');
       }
       // The old turn's count isn't shown for the new one.
       const sent = steps.get('sent')!.frame;

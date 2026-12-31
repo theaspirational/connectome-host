@@ -2593,6 +2593,7 @@ export async function runTui(app: AppContext): Promise<void> {
     expandedNodes.clear();
     expandedNodes.add(rootAgentName);
     fleetCursor = 0;
+    fleetNotice = null;
     initTreeAggregator();
   }
 
@@ -2831,8 +2832,8 @@ export async function runTui(app: AppContext): Promise<void> {
     }
   });
 
-  /** Another client's switch cancelled the quit question, and nothing was
-   *  entered since: an answer to the question isn't a message to the agent. */
+  /** Another client's switch cancelled the quit question, and Enter wasn't
+   *  pressed since: what the input holds may be the answer to the question. */
   let quitCancelledBySwitch = false;
 
   let resolveExit: (() => void) | null = null;
@@ -2926,9 +2927,9 @@ export async function runTui(app: AppContext): Promise<void> {
       addLine('  (not sent: another client is switching the session — your message is still in the input)', YELLOW);
       return;
     }
-    const answersCancelledQuit = quitCancelledBySwitch && raw !== '' && !raw.startsWith('/') && resolveQuitConfirm(raw) !== 'cancel-keep-input';
+    const keepDraft = quitCancelledBySwitch && raw !== '';
     quitCancelledBySwitch = false;
-    if (answersCancelledQuit) {
+    if (keepDraft) {
       addLine('  (not sent: the session switch cancelled the quit question — press Enter again to send this)', YELLOW);
       return;
     }

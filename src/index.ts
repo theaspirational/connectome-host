@@ -812,19 +812,8 @@ async function runPiped(app: AppContext) {
     if (setup && TURN_SETTLED_TRACES.has(e.type) && e.agentName === app.agentName) queueMicrotask(() => endIfFinished());
   });
   traces.follow(app.framework);
-  let afterSwitch = async (_elsewhere = false): Promise<void> => {};
+  let afterSwitch = async (): Promise<void> => {};
   let switchingHere = false;
-  app.onFrameworkReplaced = () => {
-    if (switchingHere) return;
-    turns.switched();
-    traces.follow(app.framework);
-    const line = `Session switched (by another client): ${app.sessionManager.getActiveSession()?.name ?? 'unknown'}`;
-    if (batch) console.log(line);
-    else say(line);
-    void afterSwitch(true);
-  };
-
-  const switchEnd = async (): Promise<void> => { while (app.switching) await app.switchSettled; };
 
   async function processLine(line: string): Promise<boolean> {
     const trimmed = line.trim();
@@ -856,20 +845,19 @@ async function runPiped(app: AppContext) {
         if (switched) await afterSwitch();
       }
     } else {
-      // The framework a switch is stopping takes no input, and a batch would
-      // take the end of a turn already running for this line's.
-      while (app.switching || (batch && turns.running())) await (app.switching ? app.switchSettled : turns.waitForTurn());
-      if (app.stopping) {
-        say('The host is stopping, so this message wasn\'t sent.');
-        return false;
+      if (!batch && app.switching) {
+        // The framework a switch is stopping takes no input.
+        while (app.switching) await app.switchSettled;
+        if (app.stopping) {
+          say('The host is stopping, so this message wasn\'t sent.');
+          return false;
+        }
       }
       app.framework.pushEvent({
         type: 'external-message', source: 'cli',
         content: trimmed, metadata: {}, triggerInference: true,
       });
       await turns.waitForTurn(setup && !batch ? null : undefined);
-      // Another client's switch ends the wait before it has settled.
-      await switchEnd();
     }
     return false;
   }
@@ -882,8 +870,6 @@ async function runPiped(app: AppContext) {
     console.log(`Processing ${lines.length} commands...`);
     for (const line of lines) {
       console.log(`> ${batchEchoLine(line)}`);
-      // A command would be refused while another client's switch is under way.
-      await switchEnd();
       if (await processLine(line)) break;
     }
     app.stopping = true;
@@ -931,10 +917,17 @@ async function runPiped(app: AppContext) {
       });
       await answered;
     };
-    afterSwitch = async (elsewhere = false) => {
+    afterSwitch = async () => {
       alerts.clear();
-      // The setup conversation's opening is for a switch typed at this prompt.
-      if (setup && !elsewhere) await opening('switch');
+      if (setup) await opening('switch');
+    };
+    // Another client's switch (the Web UI's). A batch run doesn't follow one.
+    app.onFrameworkReplaced = () => {
+      if (switchingHere) return;
+      turns.switched();
+      traces.follow(app.framework);
+      alerts.clear();
+      say(`Session switched (by another client): ${app.sessionManager.getActiveSession()?.name ?? 'unknown'}`);
     };
     let restarting = false;
     hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });
