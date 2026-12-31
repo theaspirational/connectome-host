@@ -731,8 +731,8 @@ export class NoticesModule implements Module {
   /** Sends `lastLines` one at a time, each only while no other post is open, no
    *  reply outage is on, and nothing waits in `owedLines` or, for a status
    *  channel, in an episode's `pending`; if that never empties, neither does
-   *  this. Called again after each post, recovery, reconnect and episode end. A
-   *  line that can't have been posted is kept for the next reconnect. */
+   *  this. Called again after each post, announced recovery, flush and episode
+   *  end. A line that can't have been posted is kept for the next reconnect. */
   private sendLast(): void {
     if (this.lastLines.size === 0) return;
     this.lastChain = this.lastChain.then(async () => {
