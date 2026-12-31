@@ -1278,8 +1278,9 @@ export function App() {
       </div>
       <div class="flex flex-1 min-h-0">
         {/* The chat and the panel beside it. A container, so that the panel can go
-            by the width the sidebar leaves them. On a phone it makes no box. */}
-        <div ref={chatAndPanel} class="@container relative flex flex-1 min-w-0 max-md:contents">
+            by the width the sidebar leaves them. On a phone it is no container and
+            makes no box. */}
+        <div ref={chatAndPanel} class="md:@container relative flex flex-1 min-w-0 max-md:contents">
           <main class={`flex-1 flex-col min-w-0 md:flex ${mobilePane() === 'main' ? 'flex' : 'hidden'}`}>
             <ViewTabs
               view={mainView()}

@@ -5,4 +5,4 @@
   the chat until closed, and the sidebar stays usable. The stream and branches
   panels do the same below about 1024 px, where they left the chat under
   256 px, and none at 768 px. Opening a child's chat, a dry run or an update
-  from the sidebar closes a panel that covers the chat.
+  closes a panel that covers the chat.

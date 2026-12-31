@@ -200,9 +200,9 @@ describe('a panel and the chat beside it', () => {
   const phone = ['fixed', 'inset-0', 'z-30', 'w-auto', 'border-l-0'].map((name) => `max-md:${name}`);
   const over = ['absolute', 'inset-0', 'z-30', 'w-auto', 'border-l-0'];
 
-  test('share a container without the sidebar in it, which is no box on a phone', () => {
+  test('share a container without the sidebar in it, which is no container and no box on a phone', () => {
     const row = app.match(/<div ref=\{chatAndPanel\} class="([^"]*)">([\s\S]*?)\n        <\/div>\n([^\n]*)/);
-    expect(row?.[1]?.split(' ')).toEqual(expect.arrayContaining(['@container', 'relative', 'flex', 'flex-1', 'min-w-0', 'max-md:contents']));
+    expect(row?.[1]?.split(' ')).toEqual(expect.arrayContaining(['md:@container', 'relative', 'flex', 'flex-1', 'min-w-0', 'max-md:contents']));
     for (const inside of ['<main ', '<StreamPanel', '<UsagePanel', '<BranchPanel']) expect(row?.[2]).toContain(inside);
     expect(row?.[2]).not.toContain('<aside');
     expect(row?.[3]).toContain('<aside ');
