@@ -757,7 +757,7 @@ export function fleetChildRepair(line: string): AuditRepair | undefined {
     : undefined;
 }
 
-function isLoadRepairReport(value: unknown): value is LoadRepairReport {
+export function isLoadRepairReport(value: unknown): value is LoadRepairReport {
   const v = value as Partial<Record<keyof LoadRepairReport, unknown>> | null;
   const numberOrNull = (x: unknown) => x === null || typeof x === 'number';
   const timeOrNull = (x: unknown) => x === null || typeof x === 'string';

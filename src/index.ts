@@ -139,6 +139,7 @@ import { ownSettingsAnswer, startOwnSettings, type OperatorRecipe } from './own-
 import { changesSettings } from './own-settings-table.js';
 import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.js';
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
+import { alertHeldLoadRepairs, holdLoadRepairs } from './held-load-repairs.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import { freshStrategies, loadExtensions, newExtensionWork, type ExtensionRegistry, type ExtensionWork } from './extensions.js';
 import { tokenCommandProvider } from './token-command.js';
@@ -593,6 +594,9 @@ agents: [agentConfig],
     maintenanceIntervalMs: recipe.maintenanceIntervalMs,
     inferenceBounds: recipe.inferenceBounds,
     toolResultInlineMaxChars: recipe.toolResultInlineMaxChars,
+  }).catch((error: unknown) => {
+    holdLoadRepairs(config.dataDir, strategy, agentName, storePath);
+    throw error;
   });
 
   try {
@@ -628,8 +632,6 @@ agents: [agentConfig],
           notify(alert.kind, agentName, alert.message, alert.data);
         });
       }
-
-      wireLoadRepairAlert(strategy, framework, agentName, storePath);
     }
 
     aboutModule.setFramework(framework);
@@ -684,8 +686,11 @@ agents: [agentConfig],
       (framework as unknown as Record<symbol, WebUiModule>)[webUiModuleSymbol] = webUiModule;
     }
 
+    // Last, so a setup that fails still holds its load's repairs for holdLoadRepairs.
+    wireLoadRepairAlert(strategy, framework, agentName, storePath);
     return framework;
   } catch (error) {
+    holdLoadRepairs(config.dataDir, strategy, agentName, storePath);
     detachBeacon();
     await stopAfterFailedSetup(framework, onCleanupStopFailed);
     throw error;
@@ -1426,6 +1431,7 @@ async function main() {
           setupSynesthete(this);
           setupMcplStderrLog(this, newStorePath);
           getWebUiModule(next)?.setApp(this);
+          alertHeldLoadRepairs(config.dataDir, next.notifyOps.bind(next));
         },
         stopServer: stopWebUiServer,
       }, (line) => console.error(`${line} (switching to session ${id})`));
@@ -1487,6 +1493,7 @@ async function main() {
     (framework as unknown as { notifyOpsAlert?: (k: string, a: string, m: string, d?: Record<string, unknown>) => void })
       .notifyOpsAlert?.(kind, agentName, message, data);
   }
+  alertHeldLoadRepairs(config.dataDir, framework.notifyOps.bind(framework));
 
   try {
     if (headless) {
