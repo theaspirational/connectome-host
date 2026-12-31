@@ -141,13 +141,38 @@ if active not in ("active", "running"):
 if start_ts and NOW - start_ts < 300:
     warn(f"service started only {age(start_ts)} — recent restart/crash?")
 
-df = sh("df -h / | tail -1").split()
-if len(df) >= 5:
-    pct = int(df[4].rstrip("%"))
+
+def nearest_reachable(path):
+    at = os.path.realpath(path)
+    while not os.path.exists(at) and at != os.path.dirname(at):
+        at = os.path.dirname(at)
+    return at
+
+
+def check_disk(name, path, risk):
+    at = nearest_reachable(path)
+    where = f"the {name} directory, {path}"
+    if not os.path.exists(path):
+        where = f"{at}, the nearest reachable parent of {where}"
+    out, why = run(f"df -h --output=pcent,avail,target -- {shlex.quote(at)}")
+    fields = (out or "").strip().split("\n")[-1].split(None, 2)
+    if why is None and not (len(fields) == 3 and re.fullmatch(r"\d+%", fields[0])):
+        why = "df gives no usage for it"
+    if why is not None:
+        print(f"disk       : {C_RED}can't be measured: {why}{C_OFF}  {where}")
+        warn(f"the disk of {where}, can't be measured ({why}), so whether it's filling up isn't known")
+        return
+    used, free, mount = fields
+    pct = int(used[:-1])
     col = C_GRN if pct < 80 else (C_YEL if pct < 88 else C_RED)
-    print(f"disk /     : {col}{df[4]} used{C_OFF}  ({df[3]} free)")
+    print(f"disk       : {col}{used} used{C_OFF}  ({free} free)  on {mount}: {where}")
     if pct >= 88:
-        warn(f"disk at {pct}% — agents corrupt stores when writes fail (see 2026-07-02)")
+        warn(f"disk at {pct}% on {mount}, which holds {where} — {risk}")
+
+
+check_disk("data", data_dir, "agents corrupt stores when writes fail (see 2026-07-02)")
+if os.stat(nearest_reachable(install_dir)).st_dev != os.stat(nearest_reachable(data_dir)).st_dev:
+    check_disk("install", install_dir, "logs kept there are lost when writes fail")
 
 DELIVERY = "routeSpeech delivery"
 DELIVERED = r"\[routeSpeech\] .*: routed \d+ chars -> \S"

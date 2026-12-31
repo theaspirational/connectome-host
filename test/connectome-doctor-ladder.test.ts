@@ -88,6 +88,18 @@ function systemctl(at: Install, unit: Unit = {}): void {
   ].join('\n'));
 }
 
+/** A df that answers for the last path it's given: the first volume whose paths have it, or else one with room at /. */
+function df(at: Install, volumes: { paths: string[]; used: string; mount: string }[]): void {
+  bin(at.bins, 'df', [
+    'for path; do :; done',
+    'echo "Use% Avail Mounted on"',
+    'case "$path" in',
+    ...volumes.map((v) => `  ${v.paths.map((p) => `"${p}"`).join('|')}) echo " ${v.used}  2.0G ${v.mount}" ;;`),
+    '  *) echo " 10%   90G /" ;;',
+    'esac',
+  ].join('\n'));
+}
+
 async function install(opts: {
   listens: boolean; journalFails?: string; dumpReadFails?: boolean; dumpReadHangs?: boolean; dumpsTo?: string;
   grepRefused?: string; dumpAfterRead?: boolean; mainPidNow?: string;
@@ -103,7 +115,7 @@ async function install(opts: {
   const at = { work, bins, host, started: now - 60, now, mainPidNow: opts.mainPidNow };
   systemctl(at);
   const journal = join(work, 'journal.txt');
-  bin(bins, 'df', String.raw`printf 'Filesystem Size Used Avail Use%% Mounted on\n/dev/x 100G 10G 90G 10%% /\n'`);
+  df(at, []);
   bin(bins, 'journalctl', opts.journalFails !== undefined
     ? `echo "${opts.journalFails}" >&2; exit 1`
     : [
@@ -1308,5 +1320,53 @@ describe.skipIf(ladderUnrunnable)('the ladder, its round on the review of 3c6be0
       const { out } = ladder(at);
       expect([raw, out]).toEqual([raw, expect.stringMatching(/inference \(llm call\)\s+\S+ \S+\s+\(\s*\d+s ago\)\s+answered/)]);
     }
+  });
+});
+
+describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
+  const disks = (out: string): string[] => out.split('\n').filter((line) => line.startsWith('disk '));
+  const full = (at: Install): string[] => foundIn(ladder(at).out).filter((line) => line.startsWith('disk '));
+
+  test('measures the data directory\'s volume, not /, and names both in the line and the finding', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const data = join(at.work, 'data');
+    df(at, [{ paths: [data], used: '95%', mount: '/mnt/agent data' }]);
+    expect(disks(ladder(at).out)).toEqual([`disk       : 95% used  (2.0G free)  on /mnt/agent data: the data directory, ${data}`]);
+    expect(full(at)).toEqual([`disk at 95% on /mnt/agent data, which holds the data directory, ${data} — agents corrupt stores when writes fail (see 2026-07-02)`]);
+  });
+
+  test('--data-dir on another device than the install gets its own line beside the install\'s', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    df(at, [{ paths: ['/proc'], used: '40%', mount: '/proc' }, { paths: [at.work], used: '88%', mount: '/srv' }]);
+    // /proc is its own device on every Linux.
+    const { out } = ladder(at, ['--data-dir', '/proc']);
+    expect(disks(out)).toEqual([
+      'disk       : 40% used  (2.0G free)  on /proc: the data directory, /proc',
+      `disk       : 88% used  (2.0G free)  on /srv: the install directory, ${at.work}`,
+    ]);
+    expect(foundIn(out)).toContain(`disk at 88% on /srv, which holds the install directory, ${at.work} — logs kept there are lost when writes fail`);
+  });
+
+  test('a data directory that isn\'t there is measured at its nearest existing parent, and the line says so', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const there = join(at.work, "agent's disk");
+    mkdirSync(there);
+    const missing = join(there, 'not', 'made');
+    df(at, [{ paths: [there], used: '91%', mount: '/mnt/data' }]);
+    const { out } = ladder(at, ['--data-dir', missing]);
+    const where = `${there}, the nearest reachable parent of the data directory, ${missing}`;
+    expect(disks(out)).toEqual([`disk       : 91% used  (2.0G free)  on /mnt/data: ${where}`]);
+    expect(foundIn(out)).toContain(`disk at 91% on /mnt/data, which holds ${where} — agents corrupt stores when writes fail (see 2026-07-02)`);
+  });
+
+  test('a disk that df can\'t measure is a finding, not a crash', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const data = join(at.work, 'data');
+    df(at, [{ paths: [data], used: '-', mount: '/mnt/data' }]);
+    expect(foundIn(ladder(at).out)).toContain(`the disk of the data directory, ${data}, can't be measured (df gives no usage for it), so whether it's filling up isn't known`);
+    bin(at.bins, 'df', 'echo "df: Input/output error" >&2; exit 1');
+    const { out } = ladder(at);
+    expect(disks(out)).toEqual([`disk       : can't be measured: df: Input/output error  the data directory, ${data}`]);
+    expect(out).toContain('=== findings ===');
   });
 });
