@@ -216,7 +216,9 @@ export class SubscriptionGcModule implements Module {
             'get also reports the read-only channel_idle_default, ' +
             'channel_idle_counters (ambient chars since your last activation), ' +
             'and channel_idle_pinned (channels held open by a channel mode; ' +
-            'not affected by update or reset — change the channel mode instead).',
+            'not affected by update or reset — change the channel mode instead). ' +
+            'The limits and counters are one set for every agent in this host, subagents included: a change or reset by any of ' +
+            "them applies to all, and any agent's activation restarts the counters.",
         },
       },
       keys: ['channel_idle_limits'],

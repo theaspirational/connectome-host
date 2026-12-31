@@ -678,6 +678,22 @@ against the CWD. A `dataDir` is kept and compared resolved, a restored
 record's too, so `data/x/` and `data/x` are one directory. Resolving is
 lexical: a path through a symlink is another directory's path.
 
+**Trust.** Give the fleet tools only to an agent you'd trust with everything its
+children can do. `fleet--launch`, `fleet--send`, `fleet--command` and
+`fleet--relay` give it their authority, whatever its own `agent.allowedTools`
+and `agent.denyTools` say: a child runs under its own recipe's tools, in the
+parent's environment, and does what the parent's agent asks of it. A recipe also
+names commands to run, its MCP servers. To narrow
+that:
+
+- `allowedRecipes` limits which recipes `fleet--launch` starts (below). It checks
+  the path, not what the file holds, so keep the allowed files where the agent
+  can't write. Prefer whole paths: a trailing `*` compares only the start of the
+  path as given, so `recipes/*` also allows `recipes/../other.json`.
+- `childCommands` limits `fleet--command` (below).
+- `agent.denyTools` in the parent's recipe refuses its agent, subagents included,
+  the fleet tools it names; in a child's recipe, it limits that child.
+
 **Allowlist.** Active when `allowedRecipes` is set or any child is declared; it
 then contains `allowedRecipes` plus every declared child recipe (including
 `autoStart: false` ones). A launch outside it returns a tool error telling the

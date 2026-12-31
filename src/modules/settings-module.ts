@@ -27,6 +27,10 @@ const OWN_TOOL_DESCRIPTION =
   'comes from, what it takes, how to change it in your settings file, and what your file changes at the host\'s next ' +
   'start. It changes nothing.';
 
+/** Ends each reasoning field's description: the settings aren't kept by agent (#80). */
+const SHARED =
+  ' One value for every agent in this host, subagents included: a change or reset by any of them applies to all.';
+
 export interface ReasoningSettings {
   enabled: boolean;
   budgetTokens: number;
@@ -162,11 +166,11 @@ export class SettingsModule implements Module {
         reasoning_enabled: {
           type: 'boolean',
           description:
-            'Extended thinking (reasoning) on subsequent inference calls.',
+            'Extended thinking (reasoning) on subsequent inference calls.' + SHARED,
         },
         reasoning_budget_tokens: {
           type: 'number',
-          description: 'Token budget for thinking blocks (min 1024).',
+          description: 'Token budget for thinking blocks (min 1024).' + SHARED,
         },
         reasoning_display: {
           type: 'string',
@@ -178,17 +182,17 @@ export class SettingsModule implements Module {
             'sent back to you, you get your full reasoning, not the summary: this changes only what ' +
             'is recorded as readable text. On a model the host knows returns the notes you write ' +
             "between tool calls as thinking blocks, 'omitted' is sent as 'updates' through " +
-            "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text.",
+            "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text." + SHARED,
         },
         reasoning_effort: {
           type: 'string',
           enum: [...REASONING_EFFORTS],
           description:
-            "How much effort you put into your own turns (thinking depth and overall token spend): " +
+            "How much effort goes into turns (thinking depth and overall token spend): " +
             "'low', 'medium', 'high', 'xhigh', 'max', or 'default' (the model's own default). " +
             'Takes effect on your next inference call and persists across restarts; reset restores the recipe effort. Changing it ' +
             'makes the next call re-read your whole context uncached (one-time cost). Levels your ' +
-            'model does not support are not sent. Memory compression is unaffected.',
+            'model does not support are not sent. Memory compression is unaffected.' + SHARED,
         },
       },
       keys: ['reasoning_enabled', 'reasoning_budget_tokens', 'reasoning_display', 'reasoning_effort'],

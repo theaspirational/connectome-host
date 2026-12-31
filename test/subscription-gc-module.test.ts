@@ -147,6 +147,18 @@ describe('agent_settings extension (channel_idle_limits)', () => {
     expect(ext.get('agent').channel_idle_limits).toEqual({ C1: 'off' });
   });
 
+  test('the limits are one set for every agent, and the field says so', async () => {
+    const mod = new SubscriptionGcModule();
+    await mod.start(mockCtx().ctx);
+    const ext = mod.getAgentSettingsExtension();
+    ext.update('a', { channel_idle_limits: { C1: 'off' } });
+    expect(ext.get('b').channel_idle_limits).toEqual({ C1: 'off' });
+    ext.reset('b');
+    expect(ext.get('a').channel_idle_limits).toEqual({});
+    expect((ext.properties.channel_idle_limits as { description: string }).description).toContain('every agent in this host');
+    await mod.stop();
+  });
+
   test('get reports read-only status: default, counters, pins', async () => {
     const mod = new SubscriptionGcModule({ defaultLimitChars: 10 });
     const { ctx } = mockCtx();

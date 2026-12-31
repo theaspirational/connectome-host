@@ -1922,11 +1922,12 @@ const fleetShape = {
   /** Children to manage. autoStart children launch when the framework starts. */
   children: listOf(fleetChild, 'a list').optional(),
   /**
-   * Allowlist for `fleet--launch`. With neither this nor a recipe in
-   * `children` there is no allowlist; otherwise it holds these patterns
-   * and every recipe path named in `children`. A launch call targeting a
-   * recipe outside the allowlist fails with an error telling the agent to
-   * ask the user to extend `allowedRecipes`.
+   * Allowlist for `fleet--launch`, which gives this host's agent the authority
+   * of the child it starts, whatever the agent's own tool lists say. With
+   * neither this nor a recipe in `children` there is no allowlist; otherwise
+   * it holds these patterns and every recipe path named in `children`. A
+   * launch call targeting a recipe outside the allowlist fails with an error
+   * telling the agent to ask the user to extend `allowedRecipes`.
    *
    * Pattern syntax (intentionally minimal to keep matcher and intent aligned):
    *   - Literal exact match: `"recipes/miner.json"`
@@ -2307,6 +2308,9 @@ const modulesShape = {
    * start) and optionally an allowlist of recipe paths the conductor may
    * spawn at will.
    *
+   * High trust: the fleet's tools give this host's agent its children's
+   * authority, and `true` sets no allowlist (docs/fleet-protocol.md §4.1).
+   *
    * Recipe path resolution: relative paths in `children[].recipe` are resolved
    * at load time against the directory of the parent recipe file (or URL
    * base), NOT the process CWD. This lets a recipe bundle live anywhere on
@@ -2368,7 +2372,8 @@ const modulesShape = {
    * Counters reset on every activation — the agent sees all subscribed channels
    * in context, compressed if large — and persist across restarts. The agent
    * can override the per-channel limit at runtime via `agent_settings` (field
-   * `channel_idle_limits`).
+   * `channel_idle_limits`). Limits and counters are one set for every agent in
+   * the host, and any agent's activation resets the counters.
    *
    * `false` disables entirely. `defaultLimitChars` sets the global default
    * (20000 if omitted). `serverId` names the one MCPL server that the module

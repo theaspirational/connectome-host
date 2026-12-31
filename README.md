@@ -507,9 +507,11 @@ and is refused all the same.
 The list refuses calls by name. It doesn't cover:
 
 - **Other hosts.** A fleet child follows its own recipe: give each child recipe
-  the same `denyTools`, or deny `fleet--launch`, `fleet--send` and
+  the same `denyTools`, or deny `fleet--launch`, `fleet--send`, `fleet--relay` and
   `fleet--command` too (`fleet--command` can run `/puppet` in a child, unless the
-  parent's recipe limits it with `modules.fleet.childCommands`).
+  parent's recipe limits it with `modules.fleet.childCommands`). These four tools
+  give an agent its children's authority: "Trust" in
+  [`docs/fleet-protocol.md`](docs/fleet-protocol.md) §4.1 says how to narrow it.
 - **New names.** With `modules.mcplAdmin` on, `mcpl-admin--mcpl_deploy` can run
   a server again under another prefix, so deny it too.
 - **Extensions.** A call that a module makes itself isn't checked, and an agent
@@ -697,7 +699,7 @@ provider and [docs/subscription-transport.md](docs/subscription-transport.md).
 
 ### Anthropic effort
 
-For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
+For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. It and the other `reasoning_*` settings there are one set for every agent in the host, subagents included: a change by one agent applies to all of them. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
 
 ### OpenAI reasoning
 
@@ -995,7 +997,7 @@ unknown-key warning, like those at the other levels.
 
 **More agents**
 
-- **Fleets** (opt-in, `modules.fleet`) — a conductor launches and supervises other recipes as headless child processes; one agent tree across processes in both UIs ([`docs/fleet-protocol.md`](docs/fleet-protocol.md))
+- **Fleets** (opt-in, `modules.fleet`) — a conductor launches and supervises other recipes as headless child processes; one agent tree across processes in both UIs ([`docs/fleet-protocol.md`](docs/fleet-protocol.md)). Its tools give the conductor the children's authority: enable it only for an agent you'd trust with that
 - **Subagent forking** (opt-in, `modules.subagents`) — spawn/fork parallel in-process agents, shown in the fleet tree (Tab)
 - **Persistent lessons** (opt-in, `modules.lessons`) — knowledge store with confidence scores and tags. Automatic retrieval-injection of lessons into context (`modules.retrieval`) is a separate opt-in — it adds per-turn context churn and retrieval-model calls, so enable it only for agents that actually curate a lesson library
 - **Fetch** (opt-in, `modules.fetch`) — `fetch--fetch` reads a web page as text, with HTML turned into markdown, whole or through a small model that answers a prompt. Set `local: true` to let it read workspace files too, within what the workspace's own `read` takes. See [below](#the-fetch-tool)
@@ -1212,7 +1214,7 @@ From npm, `bun add @animalabs/connectome-host` or `npm install @animalabs/connec
 | `CODEX_BASE_URL` | ChatGPT Codex backend | Optional subscription transport override |
 | `CODEX_GATE_TOKEN` | — | `openai-codex` through an inference gate that holds the ChatGPT logins (gate's `/codex` leg): no Codex CLI or login on this host. Requires `CODEX_BASE_URL` pointing at the gate |
 | `MODEL` | from recipe, else `claude-opus-4-6` (`gpt-5.4` for `openai-codex`) | Override model (wins over the recipe) |
-| `DATA_DIR` | `./data` | Session, recipe and log storage |
+| `DATA_DIR` | `./data` | Session, recipe and log storage; one for each agent ("Several agents from one checkout", below) |
 | `MCPL_AGENT_OVERLAY_FILE` | — | Set by a fleet for each child: the child's own agent overlay, the servers it deployed and unloaded for itself (`modules.mcplAdmin`), `mcpl-servers.agent.child.json` in its data directory. A host whose environment doesn't set it keeps its overlay in `mcpl-servers.agent.json` in its working directory |
 | `AGENT_TIMEZONE` | process timezone | Agent-facing clock when the recipe sets no `agent.timezone` |
 | `SLEEP_PRIVILEGED_FILE` | `./sleep-privileged.json` | Who may wake the agent during `sleep` |
@@ -1266,6 +1268,40 @@ back to. It prints a line on stderr for each store under each agent name it open
 was refused and every one there was audited, 1 otherwise. Run it with the
 agents stopped: "Updating an install" in
 [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) says when.
+
+### Several agents from one checkout
+
+Run one process per agent, each with its own recipe and its own `DATA_DIR`:
+
+```bash
+DATA_DIR=./data/ada   bun src/index.ts recipes/ada.json   # terminal 1
+DATA_DIR=./data/boris bun src/index.ts recipes/boris.json # terminal 2
+```
+
+The data directory holds an agent's sessions, memory, saved recipe and logs, so
+give each agent the same one at every start, and never one to two agents. On
+Linux with glibc, a start in a data directory that another host is using is
+refused, where the filesystem supports locks. Elsewhere nothing checks. The
+recipe has no setting for it. A `DATA_DIR` in `.env` is every agent's in that
+folder, unless the command or the service sets its own.
+
+Agents that start in the same folder still share:
+
+- **The Web UI's port,** 7340. A second host on the same one doesn't start: give
+  each recipe its own `modules.webui.port`.
+- **The workspace's default `./input` and `./output`.** Name `mounts` in each
+  recipe. `/export` writes to `./output` all the same.
+- **Files that a variable can move:** `sleep-privileged.json`
+  (`SLEEP_PRIVILEGED_FILE`), and `mcpl-servers.agent.json`, the servers an agent
+  deploys for itself (`MCPL_AGENT_OVERLAY_FILE`).
+- **The rest:** `.env`, `mcpl-servers.json`, `logs/failures.log`, and fleet
+  children's default `./data/<name>`.
+
+To keep all of that apart, start each agent from a folder of its own.
+
+For one agent that launches and supervises the others, use a fleet
+([`docs/fleet-protocol.md`](docs/fleet-protocol.md)): its recipe gives each
+child's `dataDir`.
 
 ## Web UI
 

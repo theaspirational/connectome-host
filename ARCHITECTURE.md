@@ -239,17 +239,17 @@ Built in `createFramework()`. Tools are exposed as `<module>--<tool>`.
 |---|---|---|---|
 | `TuiModule` | — | always | Turns external input (TUI, readline, WebUI, headless) into user messages. |
 | `TimeModule` | — | always | `time--now`; session-start timestamp in the agent's timezone. |
-| `SettingsModule` | — | always | Adds reasoning controls to `agent_settings`; with `ownSettings`, the utility `settings--own` and the start's note about the resident's file. |
+| `SettingsModule` | — | always | Adds reasoning controls to `agent_settings`, one value for every agent in the host; with `ownSettings`, the utility `settings--own` and the start's note about the resident's file. |
 | EventGate (framework) | `wake` | **on** | Per-session `config/gate.json`; `sleep`/`wake`, `wake_add_rule`/`wake_remove_rule`, `gate_status`, `event_tags`. See [`docs/ATTENTION-AND-GATING.md`](docs/ATTENTION-AND-GATING.md). |
 | `WorkspaceModule` (framework) | `workspace` | **on** | Mounted filesystem backed by Chronicle (`workspace--read/write/edit/ls/glob/grep/…`). Defaults: `input` (read-only `./input`), `products` (read-write `./output`). |
-| `SubscriptionGcModule` | `subscriptionGc` | **on** | Auto-closes channels whose ambient traffic since the agent last ran exceeds a limit (20k chars). |
+| `SubscriptionGcModule` | `subscriptionGc` | **on** | Auto-closes channels whose ambient traffic since the agent last ran exceeds a limit (20k chars). Its limits in `agent_settings` and its counts are one set for every agent in the host, and any agent's run restarts the counts. |
 | `ChannelModeModule` | `channelMode` | **on** with the gate | `channel-mode--set_channel_mode`: mentions-only ↔ debounced ambient. |
 | `HistoryModule` (framework) | `history` | off | `history--stats/extract/search/overview` over the agent's own uncompressed record. `history: { semantic: { url, … } }` adds `history--semantic_search` over a remote embed index, namespaced `<prefix>/<session id>` (`src/history-semantic.ts`). |
 | `InstructionsModule` | `instructions` | off | A shared living instructions file injected into every agent every turn. |
 | `SubagentModule` | `subagents` | off | `subagent--spawn/fork/peek/hud/concurrency/return`: in-process ephemeral agents (depth ≤3, adaptive concurrency). |
 | `LessonsModule` | `lessons` | off | `lessons--create/update/query/list/boost/demote/deprecate`: a confidence-scored store. Storage only. |
 | `RetrievalModule` | `retrieval` | off | Needs lessons. Model-driven selection of up to 5 lessons, injected after the last user message. |
-| `FleetModule` | `fleet` | off | `fleet--launch/list/status/send/command/peek/kill/restart/relay/await`: supervises headless children. |
+| `FleetModule` | `fleet` | off | `fleet--launch/list/status/send/command/peek/kill/restart/relay/await`: supervises headless children. High trust: they give the agent the children's authority (`docs/fleet-protocol.md` §4.1). |
 | `ActivityModule` | `activity` | off | `activity--show_in/hide_in`: typing indicators. |
 | `McplAdminModule` | `mcplAdmin` | off | `mcpl_list/deploy/restart/unload`: the agent manages its own MCPL servers. |
 | `LifecycleModule` | `selfRestart` | off | `lifecycle--restart`: the agent restarts its own host once its turn ends; headless only, exit code 75 for the supervisor, cooldown between restarts (`src/self-restart.ts`). |

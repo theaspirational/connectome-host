@@ -324,3 +324,16 @@ describe('recipe effort baseline and explicit override across restarts', () => {
     expect((await started(destination, 'low')).mod.getReasoning().effort).toBe('low');
   });
 });
+
+test('the reasoning settings are one value for every agent, and each field says so', async () => {
+  const { ext } = await started();
+  ext.update('a', { reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high' });
+  expect(ext.get('b')).toEqual({
+    reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high',
+  });
+  ext.reset('b');
+  expect(ext.get('a').reasoning_enabled).toBe(false);
+  for (const key of ext.keys) {
+    expect([key, (ext.properties[key] as { description: string }).description]).toEqual([key, expect.stringContaining('every agent in this host')]);
+  }
+});
