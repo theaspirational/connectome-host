@@ -3,8 +3,8 @@
   rows moved, so the headings past the edge were cut off and the others no
   longer stood above their values.
 - Web UI: on a device whose primary input can't hover or is a coarse pointer,
-  such as a phone or a tablet, the controls that show on hover are always
-  shown: a message's **roll back** and **suppress**, the **all** toggles beside
+  such as a phone or a tablet, the controls that show on hover show without
+  one: a message's **roll back** and **suppress**, the **all** toggles beside
   a thinking block or a tool call, and **checkout** in the branches panel.
   There a message's buttons take their own space beside its name and time, and
   tool results shown under their calls have a line for them, which shows how

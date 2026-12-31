@@ -143,6 +143,16 @@ describe('a tool result shown under its call', () => {
     }
   });
 
+  test('has its buttons beside its first line, not over it, and stacked where they have no room', () => {
+    const row = lastRow([call, result], { canRollback: true, canSuppress: true });
+    expect(row.split('"')[0]!.split(' ')).toContain('touch:flow-root');
+    expect(row.match(/class="(absolute [^"]*)"/)?.[1]?.split(' '))
+      .toEqual(expect.arrayContaining(['touch:relative', 'touch:float-right', 'touch:max-w-full', 'touch:flex-wrap']));
+    // What stands beside them goes below rather than shrink to nothing.
+    expect(row).toMatch(/class="hidden touch:block min-w-\[min\(100%,10rem\)\] /);
+    expect(lastRow([{ ...call, toChild: 'miner', text: 'hello' }], { canSuppress: true })).toMatch(/<summary class="[^"]* touch:min-w-\[min\(100%,10rem\)\] /);
+  });
+
   test('keeps its label and its deselect button when its call is loaded after it was selected', () => {
     const selecting = { canSuppress: true, selecting: true, selected: ['r'] };
     expect(lastRow([result], selecting)).toContain('the payload');
@@ -155,6 +165,10 @@ describe('a tool result shown under its call', () => {
     expect(lastRow([call, result])).not.toContain('tool result');
     expect(lastRow([call, result], {})).not.toContain('tool result');
   });
+});
+
+test('the confirm dialogs preview a message as its line does, tool results included', () => {
+  expect(read('src/App.tsx')).toMatch(/const previewOf = [^;]*;\s*return `\$\{who\}: \$\{bodyPreview\(m\)\}`;/);
 });
 
 test('the call ledger is one box that scrolls sideways, its header and rows on the same columns', () => {
@@ -170,4 +184,6 @@ test('the call ledger is one box that scrolls sideways, its header and rows on t
   const layout = (classes: string[]): string[] => classes.filter((name) => /^(grid|gap-|px-)/.test(name));
   expect(layout(header!).some((name) => name.startsWith('grid-cols-'))).toBe(true);
   expect(layout(row)).toEqual(layout(header!));
+  // The flags may go to the line below the verdict.
+  expect(usage).toMatch(/\{props\.row\.verdict\}<\/span>\s*<wbr \/>\s*<span [^>]*>\{flags\(\)\}/);
 });

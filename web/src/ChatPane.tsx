@@ -177,9 +177,10 @@ function MessageRow(props: {
     <div class={`group relative ${actionable() ? 'pr-2 touch:flow-root' : ''} ${props.selected ? 'ring-1 ring-rose-800/70 rounded bg-rose-950/10' : ''} ${props.undone ? 'opacity-50' : ''}`}>
       <Show when={actionable()}>
         {/* With `touch` the buttons are always shown, so they float beside the
-            row's first line, not over it, and keep their width while rows are
-            selected: a line that wraps anew would move the chat's end. */}
-        <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
+            row's first line, not over it, stack where the chat is too narrow
+            for both, and keep their width while rows are selected: a line that
+            wraps anew would move the chat's end. */}
+        <div class={`absolute right-0 top-0 z-10 flex gap-1 touch:relative touch:float-right touch:ml-2 touch:max-w-full touch:flex-wrap ${props.selecting ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 touch:opacity-100'} transition-opacity`}>
           <Show when={props.canRollback}>
             <button
               type="button"
