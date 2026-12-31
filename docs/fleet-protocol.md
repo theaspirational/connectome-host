@@ -73,7 +73,7 @@ emitted, the replay ends with `lifecycle` `replay-truncated` saying how many
 were cut. After that, events emitted while no client is connected are
 dropped, not buffered: a later client sends `describe` for a `snapshot`.
 
-**Shutdown.** A shutdown starts on `{"type":"shutdown"}`, on `/quit` sent as a `command`, on SIGTERM or SIGINT, or on `--exit-when-idle`. An agent's armed self-restart (`modules.selfRestart`) starts one too. It waits until the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, including a running background script and work that a recipe extension reports (§1.3), and then until its fleet children aren't at work (§1.3). An update's switch starts one too, whether a person asked for it or an agent armed it (`modules.selfUpdate`). `connectome stop-if-idle` starts one of its own (§1.2).
+**Shutdown.** A shutdown starts on `{"type":"shutdown"}`, on `/quit` sent as a `command`, on SIGTERM or SIGINT, or on `--exit-when-idle`. An agent's armed self-restart (`modules.selfRestart`) starts one too. It waits until the host has said `lifecycle:idle` (below) and nothing at all has been in flight for ≥500 ms, including a running background script and work that a recipe extension reports (§1.3), and until its fleet children aren't at work (§1.3). An update's switch starts one too, whether a person asked for it or an agent armed it (`modules.selfUpdate`). `connectome stop-if-idle` starts one of its own (§1.2).
 
 The child emits
 `lifecycle:exiting`; from then on it starts no session switch, and one under
@@ -368,23 +368,29 @@ always reports work, holds an armed restart or update until the host is stopped
 the ordinary way, the agent cancels it, or, for an update, a person's own Restart
 takes its place. A fleet child tells its parent's armed restart or update of its
 own extensions' work, as of its other work in flight, each time it is asked; work
-that starts there after the last ask isn't waited for. A parent's
+that starts there after it answered the last ask isn't waited for. An ask lasts
+until its slowest child has answered, up to 10 s. A parent's
 `--exit-when-idle` doesn't ask its children, and an armed update doesn't ask those
 of a fleet module that an extension made from another copy of this package, though
-it tells them of the stop as below; an armed self-restart asks those too.
+it tells them of the stop as below; an armed self-restart asks those too, where that
+copy has `runningChildren` and `requestSwitch`.
 
-**How an armed self-restart asks its children.** Once this host itself has been
-quiet for 500 ms, it sends each running child a `look` (§2.1), which holds nothing
-there. While a child says that anything is going there (a turn, a wake on its way
+**How an armed self-restart asks its children.** As soon as this host itself is
+quiet, it sends each running child a `look` (§2.1), which holds nothing there. While a child says that anything is going there (a turn, a wake on its way
 to one, a background script, a subagent run, an operator's work, an extension's
-work), the restart waits, with no time limit, and asks again every 5 s. It goes
-ahead once no child was at work at two looks at least 500 ms apart, with this host
-quiet throughout. A child that doesn't answer doesn't hold it: one that can't be
-reached, one that says nothing for 10 s, or one of a release that doesn't know the
-request. It is still asked at each look, and one that took a second or more to fail
-gets 1 s from then on, until it answers. `headless.log` names that child once. As an
-update's try does, a look connects again to a child whose socket another client took, which
-closes that client's connection.
+work), the restart waits, with no time limit, and asks again no sooner than 5 s
+later. It goes ahead once no child was at work at two looks at least 500 ms apart,
+with this host quiet throughout. A child that was started, or became ready, since
+those looks is asked first, twice as well.
+
+A child that doesn't answer doesn't hold the restart: one that can't be reached, one
+that says nothing for 10 s, or one of a release that doesn't know the request. It is
+still asked at each look. For one that took a second or more to fail, a look waits
+250 ms from then on, until it reports work, so a hung child costs the restart its 10 s
+once and after that at most 250 ms at each look. `headless.log` names such a child once
+for each armed restart and launch, and again if it was still starting then. So this host
+must stay quiet for about 1 s, or longer where a child answers slowly. As an update's try does, a look connects again
+to a child whose socket another client took, which closes that client's connection.
 
 When an armed self-restart, an armed update or `--exit-when-idle` goes ahead,
 the parent's `shutdown` says that the stop is claimed (`stopClaimed`, §2.1), and
@@ -397,9 +403,9 @@ default sends SIGTERM after 10 s (`gracefulShutdownMs`) and SIGKILL after anothe
 status names the extension and says since when, and how to get past it: in
 `/update`, `connectome status`, the Web UI's Health and the agent's
 `lifecycle--update` with `check`. For an armed self-restart, the agent's tools say the
-same when it asks for a restart again, or checks, and they name a fleet child that
-the restart waited for when it was last asked, with what was going there and when
-that was. "Since when" is when the
+same when it asks for a restart again, or checks. They also name the fleet children
+that reported work at the last look, with what was going there and when that look
+ended. "Since when" is when the
 host first saw the work hold that restart or update, or, where only a fleet
 child's extension holds it, when the child was first asked and found the work.
 A hold ends once the host has found the extension idle at two looks at least
@@ -413,10 +419,11 @@ the old start, and can look older than it is.
 
 `headless.log` names the extension that a stop waits for, such as `the armed
 restart waits for work reported by extension "memory"`, when the wait begins,
-with since when and the ways past it. For an armed self-restart it also names a
-fleet child that holds it, what is going there and since when. It says so again once an hour while the
-wait lasts. When another extension is at work by then, or a wait has ended and
-the next one begins, it says so at once, but at most once a minute.
+with since when and the ways past it. For an armed self-restart it also names the
+fleet children that reported work at the last look, and says since when every look has
+found some child at work, which needn't be the same one. It says so again once an hour while the
+wait lasts. When another extension is at work by then, what the fleet children
+report has changed, or a wait has ended and the next one begins, it says so at once, but at most once a minute.
 A count that can't be read is logged once for each extension and each restart or
 update armed. A fleet child's own `headless.log` names its extension. The
 request says when the update was armed, so an update that is cancelled and armed
@@ -725,13 +732,13 @@ prompt. autoStart, autoRestart and `fleet--restart` bypass the check.
 | `fleet--status` | `name?` | Detailed record (shows the *requested* subscription, before the forced union below). |
 | `fleet--send` | `name, content` | Send a `text` command. |
 | `fleet--command` | `name, command` | Send a `command`; returns immediately — output arrives as `command-output` events (see `fleet--peek`). For a command that the fleet sent, `/auth` leaves out the credential's two messages, which can hold the provider's words. |
-| `fleet--peek` | `name, lines?=50` | Last N events from the child's 500-event ring buffer, each without a failure's own text: an `error` or `attemptError` at any depth that holds text or an object reads `"left out"`, but for a `tool:failed` event's own `error`, which shows, and `stack`, `providerErrorCode`, an alert's `message` and `data`, and an `errorType` of `safety` are left out. The buffer keeps no streamed chunk (`inference:tokens`). When a round with text ends, this host puts its text into the buffer as an `inference:round_text` (`agentName, content`), just before the event that ended the round. Where the child then sends an `inference:speech` for that round, the speech takes its place. A round whose start this host didn't see has none. A reply that the provider refused at its end can still show in either. A `note` in the result says so. The buffer keeps each event that it holds whole, and holds no `panel-response`, which goes only to its request. |
+| `fleet--peek` | `name, lines?=50` | Last N events from the child's 500-event ring buffer, each without a failure's own text: an `error` or `attemptError` at any depth that holds text or an object reads `"left out"`, but for a `tool:failed` event's own `error`, which shows, and `stack`, `providerErrorCode`, an alert's `message` and `data`, and an `errorType` of `safety` are left out. The buffer keeps no streamed chunk (`inference:tokens`). When a round with text ends, this host puts its text into the buffer as an `inference:round_text` (`agentName, content`), just before the event that ended the round. Where the child then sends an `inference:speech` for that round, the speech takes its place. A round whose start this host didn't see has none. A reply that the provider refused at its end can still show in either. A `note` in the result says so. The buffer keeps each event that it holds whole, and holds no `panel-response` and no `update-response`, which only answer this host's own requests. |
 | `fleet--kill` | `name` | `shutdown`, wait `gracefulShutdownMs`, SIGTERM, wait `sigtermEscalationMs`, SIGKILL. |
 | `fleet--restart` | `name` | Kill, then relaunch with the same recipe, dataDir, subscription, `env` and `autoRestart`. Cancels a pending automatic restart and starts a fresh retry budget (§4.6), as a `fleet--launch` of the same name does. |
 | `fleet--relay` | `from, to, prefix?` | Send to `to` the last `inference:speech` this host has had from `from` since its connection to `from` last opened. Refused when that frame is `""`, a round with no text, and while this host has no connection to a `from` that may be running (below). |
 | `fleet--await` | `names[], timeoutMs?=300000, requireAll?=true` | Block until the named children emit `lifecycle:idle`; fails fast on crash/exit and on a child it can't reach (below), partial result on timeout. A child counts as idle while its last `lifecycle:idle` came after its last `inference:started` and covers every `text` this host has sent it on the connection (`texts`), read again on each of its events and every 200 ms. An idle with no `texts`, from an older child, counts. A text a wake-gate debounce holds can be covered before its turn (the idle row). An adopted or reconnected child counts as idle when its `ready` says `idle`. An await already waiting counts a child that went idle and then exited, was restarted or lost its connection; one that exits before going idle fails the wait, and so does an await begun after a child has exited. An await begun on a child this host has no connection to counts no idle from before the loss: only one its next connection brings. A `command` isn't work: an await before a command's turn starts answers from the earlier idle. |
 
-**A closed connection.** A running child's connection is its parent's. When a `ready` child closes it without having said `lifecycle:exiting`, as it does on its deadline for a parent that stopped reading (§1) or when another client connects, the parent connects again at once. The new connection is the child's only once its `ready`, the first line a child writes to each connection, names the recorded pid, within 3 s for the connect and 3 s for the `ready`; until then nothing it carries reaches the parent's record of the child, and the parent then sends `subscribe` with the child's subscription. That closes any other client connected then, so a client attached to a fleet child by hand loses its connection as soon as the parent's comes. The parent doesn't connect again while it is stopping, detaching included, while it is stopping or restarting that child, or once it has seen the child's process end. A connect that fails is logged with its reason. Only a request to the child tries again: each `fleet--send`, `fleet--command`, `fleet--relay` and `fleet--await` for it, and each `update-request` to it (§2.1), from a release switch or, in the background, from an armed self-restart (§1.3), finding no connection to a child that may be running, tries to connect once, and answers with the reason only if that fails too; one that finds a connect already under way waits for its outcome instead, unless, as for a `fleet--await` already answered by its other children, its answer stops turning on it. If the connection closes again within 30 s of a connect's `ready`, the parent leaves it closed, since another client may hold it, and logs that; until 30 s after that close, those four tools make no connect of their own: unless a connect the switch started is under way, they answer at once, saying so and from when they try again, a `fleet--relay` once a connect under way to its other child has ended. The switch's requests still try then, since a switch sends a child three at most, and a child whose resume can't be sent stays quiesced. So do an armed self-restart's, since a child that can't be asked is stopped at its work. A Web UI panel's request (§4.8) doesn't try, since panels poll: it answers 502 with the child's state. A child's reply made while the parent had no connection didn't reach it, so each connect forgets the child's last reply, and `fleet--relay` from it waits for the next one. While the parent has no connection to a child that may be running, `fleet--relay` from it refuses to pass on the reply it holds, which may not be the latest, until it has seen the child's process end.
+**A closed connection.** A running child's connection is its parent's. When a `ready` child closes it without having said `lifecycle:exiting`, as it does on its deadline for a parent that stopped reading (§1) or when another client connects, the parent connects again at once. The new connection is the child's only once its `ready`, the first line a child writes to each connection, names the recorded pid, within 3 s for the connect and 3 s for the `ready`; until then nothing it carries reaches the parent's record of the child, and the parent then sends `subscribe` with the child's subscription. That closes any other client connected then, so a client attached to a fleet child by hand loses its connection as soon as the parent's comes. The parent doesn't connect again while it is stopping, detaching included, while it is stopping or restarting that child, or once it has seen the child's process end. A connect that fails is logged with its reason. Only a request to the child tries again: each `fleet--send`, `fleet--command`, `fleet--relay` and `fleet--await` for it, and each `update-request` to it (§2.1), from a release switch or, in the background, from an armed self-restart (§1.3), finding no connection to a child that may be running, tries to connect once, and answers with the reason only if that fails too; one that finds a connect already under way waits for its outcome instead, unless, as for a `fleet--await` already answered by its other children, its answer stops turning on it. If the connection closes again within 30 s of a connect's `ready`, the parent leaves it closed, since another client may hold it, and logs that; until 30 s after that close, those four tools make no connect of their own: unless a connect for an update or an armed self-restart is under way, they answer at once, saying so and from when they try again, a `fleet--relay` once a connect under way to its other child has ended. The switch's requests still try then, since a switch sends a child three at most, and a child whose resume can't be sent stays quiesced. So do an armed self-restart's, since a child that can't be asked is stopped at its work. A Web UI panel's request (§4.8) doesn't try, since panels poll: it answers 502 with the child's state. A child's reply made while the parent had no connection didn't reach it, so each connect forgets the child's last reply, and `fleet--relay` from it waits for the next one. While the parent has no connection to a child that may be running, `fleet--relay` from it refuses to pass on the reply it holds, which may not be the latest, until it has seen the child's process end.
 
 The conductor is not fed fleet state in its context and is not woken by fleet
 events; it learns about children by calling these tools.

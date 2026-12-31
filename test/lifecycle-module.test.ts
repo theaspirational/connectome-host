@@ -108,7 +108,7 @@ describe('LifecycleModule', () => {
     expect(await pending()).not.toContain('It waits now');
   });
 
-  test('the pending restart\'s answer names the fleet children it waited for when they were last asked, what is going there, and the ways past', async () => {
+  test('the pending restart\'s answer names the fleet children that reported work at the last check, what is going there, and the ways past', async () => {
     const { module, state } = setup();
     const asked: string[] = [];
     state.attachChildren((request) => {
@@ -121,8 +121,8 @@ describe('LifecycleModule', () => {
     await module.handleToolCall(call({ reason: 'first' }));
     const held = String((await module.handleToolCall(call({ reason: 'second' }))).data);
     expect(asked).toEqual([T0.toISOString()]);
-    expect(held).toMatch(/When the host last asked its fleet children, at [^,]*11:30[^,]*, it had to wait for fleet child "kid" \(mid-turn: clerk; /);
-    expect(held).toContain('fleet child "kid" (mid-turn: clerk; subagent runs; 2 background scripts), fleet child "tot" (1 background script), and');
+    expect(held).toMatch(/At the last check of the fleet children, which ended at [^,]*11:30[^,]*, there was work at fleet child "kid" \(mid-turn: clerk; /);
+    expect(held).toContain('fleet child "kid" (mid-turn: clerk; subagent runs; 2 background scripts), fleet child "tot" (1 background script). To get past it');
     expect(held).toContain('To get past it: `cancel: true`, or an ordinary stop or restart of the host');
     state.attachHolds(() => [{ extension: 'memory', since: '2026-10-20T11:30:00.000Z' }]);
     const both = String((await module.handleToolCall(call({ reason: 'third' }))).data);

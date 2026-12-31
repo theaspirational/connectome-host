@@ -50,6 +50,9 @@ function readHostVersion(): string | undefined {
   }
 }
 
+const CHILDREN_ASKED = 'Once this host is quiet, the restart also waits, with no time limit, while a fleet child reports work. A child ' +
+  'that doesn\'t answer or can\'t read the request doesn\'t hold it, and work that a child starts after the last check can be cut off.';
+
 const TOOL_DESCRIPTION =
   'Restart your own host process. Use it to pick up something that only takes effect at start: ' +
   'an edited recipe or config, rebuilt host code, or to recover from a state you cannot get out of otherwise. ' +
@@ -237,7 +240,7 @@ export class LifecycleModule implements Module {
         data:
           `A restart is already pending, asked for by ${this.asker(pending, caller)} at ${this.when(pending.requestedAt)} ` +
           `(reason: ${pending.reason}). It happens once this turn ends and nothing is in flight, work that an extension ` +
-          `reports and a fleet child's work included. \`cancel: true\` disarms it.${this.restartHeld('`cancel: true`')}`,
+          `reports included. ${CHILDREN_ASKED} \`cancel: true\` disarms it.${this.restartHeld('`cancel: true`')}`,
       };
     }
 
@@ -290,10 +293,11 @@ export class LifecycleModule implements Module {
       success: true,
       data:
         `Restart armed at ${this.when(armed.requestedAt)}. It happens once this turn ends and nothing is in flight, ` +
-        'work that an extension reports and a fleet child\'s work included: ' +
+        'work that an extension reports included: ' +
         `the host exits with code ${SELF_RESTART_EXIT_CODE} for whatever supervises it to start it again, and if nothing does, ` +
         'it stays down until someone starts it. With prompt caching on, a restart that picks up changed tools or a ' +
         'changed system prompt writes your prompt cache afresh on your first turn after it. ' +
+        `${CHILDREN_ASKED} ` +
         'To disarm it before then, call this again with cancel: true.',
     };
   }
@@ -320,7 +324,7 @@ export class LifecycleModule implements Module {
     const by = call.callerAgentName ?? null;
     const plainRestart = (pending: NonNullable<ReturnType<SelfRestartState['armedRequest']>>): string =>
       `a plain restart (lifecycle--restart) is pending, asked for by ${this.asker(pending, call.callerAgentName)} at ` +
-      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle and nothing is in flight, a fleet child's work included, and ` +
+      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle, nothing is in flight and no fleet child that answers reports work, and ` +
       (this.selfRestart ? 'lifecycle--restart with cancel: true disarms it, for an agent given that tool.'
         : 'it isn\'t yours to cancel, since ' +
         'lifecycle--restart isn\'t granted here.') +
@@ -375,8 +379,8 @@ export class LifecycleModule implements Module {
     if (holds.length === 0 && children === null) return '';
     const past = `To get past it: ${cancel === null ? '' : `${cancel}, or `}an ordinary stop or restart of ` +
       'the host by the person who runs it, which doesn\'t wait for that work and cuts it off.';
-    const waited = children === null ? '' : ` When the host last asked its fleet children, at ${this.when(children.at)}, it had to ` +
-      `wait for ${childrenAtWork(children.children)}, and it does so however long that takes.`;
+    const waited = children === null ? '' : ` At the last check of the fleet children, which ended at ${this.when(children.at)}, ` +
+      `there was work at ${childrenAtWork(children.children)}.`;
     return `${waited} ${holds.length === 0 ? past : holdLine(holds, past, (iso) => this.when(iso))}`;
   }
 

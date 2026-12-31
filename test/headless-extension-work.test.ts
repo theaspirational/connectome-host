@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,7 +13,7 @@ const EXTENSION = fileURLToPath(new URL('./fixtures/reporting-extension.ts', imp
 
 function start(
   reports: 'counter' | 'rejects' | 'nothing',
-  { modules, registers, fleet, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'late-fleet' | 'notices'; fleet?: object; prepare?: (dir: string) => void } = {},
+  { modules, registers, fleet, callsRestart, prepare }: { modules?: Record<string, unknown>; callsRestart?: boolean; registers?: 'fleet' | 'late-fleet' | 'notices'; fleet?: object; prepare?: (dir: string) => void } = {},
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'extension-work-')));
   prepare?.(dir);
@@ -22,7 +22,7 @@ function start(
     name: 'Extension work test',
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
     modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, ...modules },
-    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers, fleet } } },
+    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers, fleet, callsRestart } } },
   }));
   const host = Bun.spawn([process.execPath, INDEX, recipe, '--headless'], {
     cwd: dir, env: { ...process.env, DATA_DIR: dir, CONNECTOME_IDLE_STOP: '1' }, stdout: 'ignore', stderr: 'pipe',
@@ -138,10 +138,12 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
 }, 40_000);
 
 const kid = (dir: string): string => join(dir, 'kid');
-function startWithChild(registers?: 'fleet' | 'late-fleet') {
+function startWithChild(registers?: 'fleet' | 'late-fleet', { callsRestart = false } = {}) {
   const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
   return start('counter', {
-    ...(registers ? { registers, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
+    callsRestart,
+    ...(registers ? { registers, fleet: { autoStart: [child] } }
+      : { modules: { fleet: { children: [child] }, ...(callsRestart ? { selfRestart: true } : {}) } }),
     prepare: (dir) => {
       mkdirSync(kid(dir));
       writeFileSync(join(dir, 'kid.json'), JSON.stringify({
@@ -195,6 +197,47 @@ for (const { whose, registers } of [
     }
   }, 40_000);
 }
+
+test('through the agent\'s own tool: a restart armed, held by a real child, cancelled and armed again waits anew, and goes once the child is done', async () => {
+  const run = startWithChild(undefined, { callsRestart: true });
+  let calls = 0;
+  const restart = async (input: object): Promise<string> => {
+    const n = ++calls;
+    writeFileSync(join(run.dir, 'call.tmp'), JSON.stringify(input));
+    renameSync(join(run.dir, 'call.tmp'), join(run.dir, `call-${n}`));
+    await run.until(`called-${n}`);
+    const { success, data } = JSON.parse(run.read(`called-${n}`)) as { success: boolean; data?: unknown };
+    expect(success).toBe(true);
+    return String(data);
+  };
+  const heldByKid = async (): Promise<string> => {
+    const deadline = performance.now() + 10_000;
+    for (;;) {
+      const pending = await restart({ reason: 'asked again' });
+      if (pending.includes('there was work at fleet child "kid" (work reported by extension "memory"')) return pending;
+      if (performance.now() > deadline) throw new Error(`the tool never named the child: ${pending}`);
+      await Bun.sleep(100);
+    }
+  };
+  try {
+    await childReady(run);
+    run.write('kid/start-review-1-1');
+    await run.until('kid/review-1-1-started');
+    expect(await restart({ reason: 'first' })).toContain('while a fleet child reports work');
+    expect(await heldByKid()).toContain('(reason: first)');
+    expect(await restart({ cancel: true })).toContain('Cancelled the restart');
+    expect(await restart({ reason: 'second' })).toContain('Restart armed at');
+    expect(await restart({ reason: 'asked at once' })).not.toContain('there was work at');
+    expect(await heldByKid()).toContain('(reason: second)');
+    expect(run.host.exitCode).toBeNull();
+    run.write('kid/release-review-1-1');
+    expect(await run.host.exited).toBe(75);
+    expect(run.has('kid/review-1-1-saved')).toBe(true);
+    expect(run.read('headless.log').split('the armed restart waits for fleet child "kid"')).toHaveLength(3);
+  } finally {
+    await run.finish({ withChild: true });
+  }
+}, 60_000);
 
 for (const { how, claimed, code, stop, registers } of [
   { how: 'its parent\'s armed restart', claimed: true, code: 75, stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },

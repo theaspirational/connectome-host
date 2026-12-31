@@ -2183,7 +2183,7 @@ export class FleetModule implements Module {
           'host connecting to it again, so another client may hold it, and this host stopped connecting to it by ' +
           `itself. This host tries to connect to it once at the first ${retried} after ` +
           `${formatZonedDateTime(Date.now() + (c.closingAgainUntil! - this.monotonic()), this.config.timeZone)}, and until then they answer this way, ` +
-          'unless this host is already connecting to it for an update, when they wait for that connect. ' +
+          'unless this host is already connecting to it for an update or an armed self-restart, when they wait for that connect. ' +
           `fleet--restart for '${name}' stops it and starts it again`
       : c.status === 'ready' && c.reopenFailure !== undefined
         ? `is ready, but its connection to this host closed, and connecting to it again failed: ${c.reopenFailure}. ` +

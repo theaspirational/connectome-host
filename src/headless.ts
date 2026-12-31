@@ -1051,8 +1051,8 @@ export async function runHeadless(
       return typeof fleet?.runningChildren === 'function' && typeof fleet.requestSwitch === 'function' ? fleet as FleetModule : null;
     },
     standing: (request) => app.stopping !== true && selfRestart.armedRequest()?.requestedAt === request,
-    waits: (request, { since, children }) => sayChildrenWait(request, `${childrenAtWork(children)}, since ${since}`, (names) =>
-      `the armed restart waits for ${names}, with no time limit: ${exitRequest().past}`),
+    waits: (request, { since, children }) => sayChildrenWait(request, `${childrenAtWork(children)}; every look since ${since} found a fleet child at work`, (names) =>
+      `the armed restart waits for ${names}. There is no time limit: ${exitRequest().past}`),
     unanswered: (name, why) => log(`the armed restart doesn't wait for fleet child "${name}" while it doesn't say what is going there: ${why}`),
   });
   selfRestart.attachChildren((request) => restartChildren.heldBy(request));
@@ -1487,10 +1487,12 @@ export async function runHeadless(
         exitSince = 0;
         return;
       }
-      if (exitSince === 0) { exitSince = now; return; }
+      if (exitSince === 0) exitSince = now;
+      // Asked from the first quiet poll, so that the children's 500 ms runs with this host's own.
+      const childrenLetGo = restartArmed && restartChildren.letGo(selfRestart.armedRequest()!.requestedAt, exitSince);
       if (now - exitSince < IDLE_CONFIRM_MS || !idleEmitted) return;
       if (restartArmed) {
-        if (!restartChildren.letGo(selfRestart.armedRequest()!.requestedAt, exitSince)) return;
+        if (!childrenLetGo) return;
         clearInterval(idlePoll);
         extensionWork.stopClaimed = true;
         void gracefulShutdown('self-restart', SELF_RESTART_EXIT_CODE);

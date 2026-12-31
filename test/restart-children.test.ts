@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { RestartChildren } from '../src/restart-children.js';
+import { RestartChildren, type RestartFleet } from '../src/restart-children.js';
 import { lookAtChild, type SwitchFleet, type SwitchRequest } from '../src/update/quiesce.js';
 
 const REQUEST = '2026-10-20T12:00:00.000Z';
@@ -19,8 +19,10 @@ function setup(answers: Record<string, Answer | (() => Answer | Promise<Answer>)
   const unanswered: string[] = [];
   let clock = 1_000;
   let standing = true;
-  const fleet: SwitchFleet = {
+  const launched = new Map<string, { startedAt: number; status: string }>();
+  const fleet: RestartFleet = {
     runningChildren: () => Object.keys(answers).map((name) => ({ name })),
+    getChildren: () => launched,
     requestSwitch: async (name, request, limit) => {
       asked.push(name);
       limits.push(limit);
@@ -40,7 +42,7 @@ function setup(answers: Record<string, Answer | (() => Answer | Promise<Answer>)
     monotonic: () => clock,
   });
   return {
-    answers, asked, requests, limits, waited, sinces, unanswered, children,
+    answers, asked, requests, limits, waited, sinces, unanswered, children, launched,
     pass: (ms: number) => { clock += ms; },
     disarm: () => { standing = false; },
     poll: async (quietSince = 1, request = REQUEST): Promise<boolean> => {
@@ -127,9 +129,12 @@ test('children that can\'t be reached, throw or don\'t know the request don\'t h
   expect(run.unanswered).toEqual(['mute', 'older', 'broken']);
 });
 
-test('after waiting out a child that doesn\'t answer, the others are asked again, so a turn begun meanwhile holds the restart', async () => {
+test('after waiting out a child that doesn\'t answer the second look, the others are asked again, so a turn begun meanwhile holds the restart', async () => {
   let give = (_answer: Answer): void => {};
-  const run = setup({ kid: IDLE, mute: () => new Promise<Answer>((resolve) => { give = resolve; }) });
+  const run = setup({ kid: IDLE, mute: IDLE });
+  await run.poll();
+  run.answers.mute = () => new Promise<Answer>((resolve) => { give = resolve; });
+  run.pass(500);
   await run.poll();
   run.pass(10_000);
   expect(await run.poll()).toBe(false);
@@ -140,7 +145,7 @@ test('after waiting out a child that doesn\'t answer, the others are asked again
   run.pass(500);
   await run.poll();
   expect(await run.poll()).toBe(false);
-  expect(run.asked).toEqual(['kid', 'mute', 'kid', 'mute']);
+  expect(run.asked).toEqual(['kid', 'mute', 'kid', 'mute', 'kid', 'mute']);
   expect(run.waited).toEqual(['kid']);
 });
 
@@ -154,30 +159,114 @@ test('a child whose first answer was lost is asked again, and holds the restart 
   expect(run.waited).toEqual(['kid']);
 });
 
-test('a hung child that has used up its 10 s once doesn\'t hold the restart of a host that is quiet only in short stretches', async () => {
-  let give = (_answer: Answer): void => {};
-  const run = setup({ hung: () => new Promise<Answer>((resolve) => { give = resolve; }) });
-  await run.poll(1);
-  run.pass(10_000);
-  give(MUTE);
-  await Bun.sleep(0);
-  expect(run.limits).toEqual([10_000]);
-  await run.poll(2);
-  run.pass(1_000);
-  give(MUTE);
-  await Bun.sleep(0);
+/** A fleet whose looks take time on the fake clock: `null` never answers. */
+function timed(answer: (name: string, at: number) => { answer: Answer | null; after?: number }, names: string[]) {
+  let clock = 1_000;
+  const asked: Array<{ name: string; at: number }> = [];
+  const due: Array<{ at: number; settle: () => void }> = [];
+  const children = new RestartChildren({
+    fleet: () => ({
+      runningChildren: () => names.map((name) => ({ name })),
+      requestSwitch: (name, _request, limit) => new Promise((resolve) => {
+        asked.push({ name, at: clock });
+        const { answer: given, after = 0 } = answer(name, clock);
+        const lost = given === null || after > limit;
+        due.push({ at: clock + (lost ? limit : after), settle: () => resolve(lost ? { ok: false, error: 'no answer' } : given) });
+      }),
+    }),
+    standing: () => true, waits: () => {}, unanswered: () => {}, monotonic: () => clock,
+    wait: (ms) => new Promise((settle) => { due.push({ at: clock + ms, settle }); }),
+  });
+  return {
+    asked,
+    /** Polls every 100 ms. `quietSince` gives the stretch of quiet at a time, or null while this host is at work. */
+    async goesAt(quietSince: (at: number) => number | null, until: number): Promise<number | null> {
+      for (; clock < until; clock += 50) {
+        for (const look of due.splice(0)) {
+          if (look.at <= clock) look.settle(); else due.push(look);
+        }
+        await Bun.sleep(0);
+        const quiet = quietSince(clock);
+        if (clock % 100 === 0 && quiet !== null && children.letGo(REQUEST, quiet)) return clock;
+      }
+      return null;
+    },
+  };
+}
+/** Quiet for `quietMs` of every 2.5 s. */
+const windows = (quietMs: number) => (at: number): number | null => (at % 2_500 < quietMs ? 1 + Math.floor(at / 2_500) : null);
+
+test('a child that never answers doesn\'t hold the restart of a host that is quiet for only 900 ms at a time, once it has used up its 10 s', async () => {
+  const run = timed(() => ({ answer: null }), ['hung', 'hung too']);
+  const went = await run.goesAt(windows(900), 60_000);
+  expect(went).not.toBeNull();
+  expect(went!).toBeLessThan(17_000);
+});
+
+test('children that by turns are idle and hang, never both at once, don\'t hold the restart for good', async () => {
+  const looks = new Map<string, number>();
+  const run = timed((name) => {
+    const nth = (looks.get(name) ?? 0) + 1;
+    looks.set(name, nth);
+    return { answer: (nth % 2 === 0) === (name === 'a') ? IDLE : null };
+  }, ['a', 'b']);
+  const went = await run.goesAt(() => 1, 120_000);
+  expect(went).not.toBeNull();
+  expect(went!).toBeLessThan(25_000);
+});
+
+for (const after of [50, 400]) {
+  test(`a child that hung once and then reports work, each time after ${after} ms, holds the restart until it is idle`, async () => {
+    const run = timed((_name, at) => (at < 5_000 ? { answer: null } : { answer: at < 40_000 ? MID_TURN : IDLE, after }), ['kid']);
+    expect(await run.goesAt(() => 1, 100_000)).toBeGreaterThan(40_000);
+  });
+}
+
+test('a busy child is asked no sooner than 5 s after it said so, though this host has a new stretch of quiet meanwhile', async () => {
+  const run = timed(() => ({ answer: MID_TURN }), ['kid']);
+  expect(await run.goesAt((at) => 1 + Math.floor(at / 700), 21_000)).toBeNull();
+  const gaps = run.asked.slice(1).map(({ at }, i) => at - run.asked[i]!.at);
+  expect(gaps.length).toBeGreaterThanOrEqual(3);
+  expect(Math.min(...gaps)).toBeGreaterThanOrEqual(5_000);
+});
+
+for (const [how, before, after] of [
+  ['became ready', { startedAt: 1, status: 'starting' }, { startedAt: 1, status: 'ready' }],
+  ['was started again', { startedAt: 1, status: 'ready' }, { startedAt: 2, status: 'ready' }],
+] as const) {
+  test(`a child that ${how} while the last look waited for another child is asked before the restart goes, and holds it`, async () => {
+    let give = (_answer: Answer): void => {};
+    const run = setup({ late: before.status === 'starting' ? MUTE : IDLE, slow: IDLE });
+    run.launched.set('late', before);
+    await run.poll();
+    run.answers.slow = () => new Promise<Answer>((resolve) => { give = resolve; });
+    run.pass(500);
+    await run.poll();
+    run.launched.set('late', after);
+    run.answers.late = MID_TURN;
+    run.pass(2_000);
+    give(IDLE);
+    await Bun.sleep(0);
+    run.answers.slow = IDLE;
+    expect(await run.poll()).toBe(false);
+    expect(run.waited).toEqual(['late']);
+    run.answers.late = IDLE;
+    run.pass(5_000);
+    await run.poll();
+    run.pass(500);
+    await run.poll();
+    expect(await run.poll()).toBe(true);
+  });
+}
+
+test('a child that turns up once the others are cleared, before the next poll, is asked first', async () => {
+  const run = setup({ kid: IDLE });
+  await run.poll();
   run.pass(500);
-  await run.poll(2);
-  run.pass(1_000);
-  give(MUTE);
-  await Bun.sleep(0);
-  expect(await run.poll(2)).toBe(true);
-  expect(run.limits).toEqual([10_000, 1_000, 1_000]);
-  run.answers.hung = IDLE;
-  await run.poll(3);
-  run.pass(500);
-  await run.poll(3);
-  expect(run.limits.slice(3)).toEqual([1_000, 10_000]);
+  await run.poll();
+  run.answers.fresh = MID_TURN;
+  expect(await run.poll()).toBe(false);
+  expect(run.waited).toEqual(['fresh']);
 });
 
 test('a look ends at its limit though the fleet never settles the request', async () => {
@@ -198,6 +287,7 @@ test('a new stretch of this host\'s quiet asks afresh, and a look begun before i
   run.answers.kid = IDLE;
   expect(await run.poll(2)).toBe(false);
   expect(await run.poll(2)).toBe(false);
+  expect(run.asked).toHaveLength(3);
   run.pass(500);
   await run.poll(2);
   expect(await run.poll(2)).toBe(true);

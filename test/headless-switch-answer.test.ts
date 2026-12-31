@@ -107,6 +107,19 @@ test('a fleet child holding a text its framework refused says turn work is in fl
   expect(answer.data).toMatchObject({ drained: true, inFlight: ['turn work'] });
 }, 20_000);
 
+for (const [mode, named] of [['subagents', 'subagent runs'], ['refused-text', 'turn work']] as const) {
+  test(`a fleet child with ${named} in flight says so in its answer to a look, for its parent's armed restart`, async () => {
+    const child = await askedChild(mode);
+    try {
+      if (mode === 'refused-text') child.send({ type: 'text', content: 'hello while the framework takes none' });
+      const answer = await child.ask({ op: 'look', since: '2026-10-20T12:00:00.000Z' });
+      expect(answer).toMatchObject({ ok: true, data: { drained: true, inFlight: [named] } });
+    } finally {
+      child.end();
+    }
+  }, 20_000);
+}
+
 test('a fleet child mid-turn answers the switch\'s quiesce undrained, naming the agent in its turn, and names no turn work beside it', async () => {
   const answer = await answerToQuiesce('mid-turn');
   expect(answer.ok).toBe(true);

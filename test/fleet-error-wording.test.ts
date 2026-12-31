@@ -115,7 +115,7 @@ describe('fleet refusals name what the agent can do', () => {
         '30 s of this host connecting to it again, so another client may hold it, and this host stopped connecting ' +
         'to it by itself. This host tries to connect to it once at the first fleet--send, fleet--command, ' +
         'fleet--relay or fleet--await for it after ')}\\S+ \\[[^\\]]+\\]${escaped(', and until then they answer ' +
-        'this way, unless this host is already connecting to it for an update, when they wait for that connect. ' +
+        'this way, unless this host is already connecting to it for an update or an armed self-restart, when they wait for that connect. ' +
         "fleet--restart for 'dropped' stops it and starts it again.")}$`,
     ));
     expect((await launch('closed')).success).toBe(true);

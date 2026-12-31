@@ -6,4 +6,5 @@
   restart until the agent cancels it (`cancel: true`) or the host is stopped the ordinary way. `headless.log` and the
   agent's `lifecycle--restart` and `lifecycle--update check` name the child and what is going there. A child that
   doesn't answer doesn't hold it, nor does one on a release before this one, which can't read the request: restart such
-  a child on this release first. Unchanged: `--exit-when-idle`, SIGTERM and `/quit` don't ask the children.
+  a child on this release first. Work that a child starts after the last check can still be cut off. An extension's own
+  copy of `FleetModule` needs this release too, or the answers fill what `fleet--peek` shows. Unchanged: `--exit-when-idle`, SIGTERM and `/quit` don't ask the children.

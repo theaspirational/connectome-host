@@ -752,7 +752,9 @@ connection at each try. That goes on until the restart goes ahead, or until the
 agent's `lifecycle--update cancel` or the person's own Restart ends the wait.
 The agent's restart also waits while a recipe extension, here or on a fleet
 child, reports work under way, and so does its plain `lifecycle--restart`, which
-waits for any other work of a fleet child too. There is no time limit. While it waits, `/update`,
+also waits while a fleet child reports any other work. A child that doesn't answer,
+or can't read the request, doesn't hold the plain restart, and work that a child
+starts after the last check can be cut off. There is no time limit. While it waits, `/update`,
 `connectome status`, the Web UI's Health and the agent's own check name the
 extension and say since when; for a plain `lifecycle--restart`, only the agent's
 own tools do. `headless.log` names it too (`waits for work reported by extension

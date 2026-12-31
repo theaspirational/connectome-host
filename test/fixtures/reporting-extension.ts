@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PassthroughStrategy } from '@animalabs/context-manager';
-import type { AgentFramework, Module } from '@animalabs/agent-framework';
+import type { AgentFramework, Module, ModuleContext } from '@animalabs/agent-framework';
 import type { ExtensionApi } from '../../src/extensions.ts';
 import { FleetModule, type FleetModuleConfig } from '../../src/modules/fleet-module.ts';
 import { noticeHomeDirectory } from '../../src/modules/notice-home.ts';
@@ -75,10 +75,24 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
     }, 5);
   }
   api.registerStrategy('reporting', () => new ReportingStrategy());
+  // Calls lifecycle--restart as an agent would, with the input that a test wrote.
+  const callRestart = async (ctx: ModuleContext): Promise<void> => {
+    for (let n = 1; !api.stopClaimed; await Bun.sleep(5)) {
+      if (!existsSync(at(`call-${n}`))) continue;
+      const input = JSON.parse(readFileSync(at(`call-${n}`), 'utf8')) as Record<string, unknown>;
+      mark('called.tmp', JSON.stringify(await ctx.callTool({ id: `fixture-${n}`, name: 'lifecycle--restart', input })));
+      renameSync(at('called.tmp'), at(`called-${n}`));
+      n++;
+    }
+  };
   api.registerModule(({ strategyFactory }) => ({
     name: 'reporting',
     getTools: () => [],
-    async start() { strategyFactory(); mark(`load-${load}`); },
+    async start(ctx) {
+      strategyFactory();
+      mark(`load-${load}`);
+      if (config.callsRestart === true) void callRestart(ctx);
+    },
     async handleToolCall() { return { success: false, error: 'no tools' }; },
     async onProcess() { return {}; },
     async stop() {
