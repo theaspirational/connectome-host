@@ -94,17 +94,20 @@ describe('SubscriptionGcModule', () => {
     await m.stop();
   });
 
-  test("another agent's turn start clears the counts too, and the field and the close notice say so", async () => {
+  test("another agent's start or restart of inference clears the counts too, and the field and the close notice say so", async () => {
     const m = new SubscriptionGcModule({ defaultLimitChars: 10 });
     const { ctx, traceListeners } = mockCtx();
     await m.start(ctx);
     const ext = m.getAgentSettingsExtension();
     await m.onProcess(ambient('c1', 'abcd'), PS);
-    traceListeners[0]({ type: 'inference:started', agentName: 'a-subagent' });
-    await m.onProcess(ambient('c1', 'abcd'), PS);
-    expect(ext.get('lena').channel_idle_counters).toEqual({ 'discord:g1:c1': 4 });
+    // The second is a restart within the turn, as at a context budget.
+    for (let n = 0; n < 2; n++) {
+      traceListeners[0]({ type: 'inference:started', agentName: 'a-subagent' });
+      await m.onProcess(ambient('c1', 'abcd'), PS);
+      expect(ext.get('lena').channel_idle_counters).toEqual({ 'discord:g1:c1': 4 });
+    }
     const r = await m.onProcess(ambient('c1', 'abcdefgh'), PS);
-    const since = 'since any agent in this host last started a turn';
+    const since = 'since any agent in this host last started or restarted inference';
     for (const text of [
       (ext.properties.channel_idle_limits as { description: string }).description,
       JSON.stringify(r.addMessages),

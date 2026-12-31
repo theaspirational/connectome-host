@@ -177,6 +177,24 @@ describe('toolResultInlineMaxChars', () => {
     expect(refused).toContain('The reasoning_* settings are shared by every agent in this host, subagents included');
   }, 60_000);
 
+  test("a longer answer that's cut at that cap still says which settings are shared (#80)", async () => {
+    // With a server and none called discord, the answers carry channel_idle_warning.
+    const mcpServers = { zulip: { command: process.execPath, args: [join(import.meta.dir, 'idle-stop-mcp-server.mjs')] } };
+    const answers = await delivered({ toolResultInlineMaxChars: 1000, mcpServers }, [
+      ['toolsets--open', { toolset: 'settings' }],
+      ['toolsets--act', { tool: 'agent_settings', args: {
+        action: 'update', reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high',
+        channel_idle_limits: { C1: 'off' }, same_round_think_text_policy: 'private',
+      } }],
+      ['toolsets--act', { tool: 'agent_settings', args: { action: 'get' } }],
+    ]);
+    for (const answer of answers.slice(1)) {
+      expect(() => JSON.parse(answer)).toThrow();
+      expect(answer).toMatch(/"reasoning_scope":\s*"host"/);
+      expect(answer).toMatch(/"channel_idle_scope":\s*"host"/);
+    }
+  }, 60_000);
+
   test("the framework the host builds takes the recipe's value: agent_settings get reports it, from framework-config", async () => {
     expect(await inlineCapReported({ toolResultInlineMaxChars: 30_000 })).toEqual({
       tool_result_inline_max_chars: null,

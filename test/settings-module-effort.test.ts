@@ -343,5 +343,5 @@ test('the reasoning settings are one value for every agent, and each field and g
   }
   expect(said('reasoning_enabled')).toContain('reasoning_scope "host"');
   expect(said('reasoning_budget_tokens')).toContain("Stored, but the host doesn't use it.");
-  expect(said('reasoning_display')).toContain('Used only while reasoning_enabled is on.');
+  expect(said('reasoning_display')).toContain('Used only while reasoning_enabled is on, for Anthropic models that take adaptive thinking.');
 });

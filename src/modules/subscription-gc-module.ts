@@ -37,8 +37,9 @@ interface GcState {
 }
 
 /** What clears every counter: each `inference:started`, whichever agent's. A
- *  streamed turn has one, at its start, however many model calls it makes. */
-const COUNTED_SINCE = 'any agent in this host last started a turn';
+ *  turn has one at its start and one at each restart within it, such as a
+ *  context-budget restart. Ordinary tool rounds in the same stream have none. */
+const COUNTED_SINCE = 'any agent in this host last started or restarted inference';
 
 const FLUSH_DEBOUNCE_MS = 2000;
 
@@ -297,7 +298,6 @@ export class SubscriptionGcModule implements Module {
       channel_idle_counters: { ...this.state.counters },
       channel_idle_pinned: Object.keys(this.state.pins),
       channel_idle_server: this.serverId,
-      channel_idle_scope: 'host',
       ...(this.framework !== null && this.framework.listMcplServers().length > 0 && this.isInactive()
         ? {
             channel_idle_warning:
@@ -306,6 +306,7 @@ export class SubscriptionGcModule implements Module {
               '(modules.subscriptionGc.serverId in the recipe): tell them if these limits matter to you.',
           }
         : {}),
+      channel_idle_scope: 'host',
     };
   }
 

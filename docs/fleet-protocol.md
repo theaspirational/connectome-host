@@ -708,6 +708,13 @@ then contains `allowedRecipes` plus every declared child recipe (including
 agent to ask the user to extend `allowedRecipes` — there is no interactive
 prompt. autoStart, autoRestart and `fleet--restart` bypass the check.
 
+**Launching a declared child.** An entry in `children` allows a `fleet--launch` of
+its recipe, but a fresh one doesn't apply the entry's `dataDir`, `env`,
+`subscription` or `autoRestart`, even with the same name and recipe. The child
+gets the call's `dataDir` or `./data/<name>`, and the parent's environment, logins
+included. If the entry's values matter, leave the child on auto-start, which
+applies them, and deny the agent `fleet--launch`; `fleet--restart` keeps them.
+
 **Child commands.** Without `childCommands`, the agent's `fleet--command` sends
 a child any slash command but `/bug`, which only a person runs. That includes
 `/puppet`, `/undo` and `/session delete`. With `childCommands`, it sends only

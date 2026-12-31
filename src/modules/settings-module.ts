@@ -30,7 +30,9 @@ const OWN_TOOL_DESCRIPTION =
 /** Said of settings that aren't kept by agent (#80), in their fields'
  *  descriptions. Those are seen only with the whole schema, which the built-in
  *  toolset doesn't list, so agent_settings' answers carry a scope of "host" too:
- *  two short fields, since a recipe can cap an answer at 1000 characters. */
+ *  two short fields, since a recipe can cap an answer at 1000 characters. A
+ *  longer answer loses its middle, so reasoning_scope is the first of its
+ *  extension's fields and channel_idle_scope the last. */
 export const SHARED_BY_ALL =
   'Shared by every agent in this host, subagents included: what one changes or resets changes for all.';
 
@@ -187,7 +189,7 @@ export class SettingsModule implements Module {
             'is recorded as readable text. On a model the host knows returns the notes you write ' +
             "between tool calls as thinking blocks, 'omitted' is sent as 'updates' through " +
             "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text. " +
-            'Used only while reasoning_enabled is on. ' + SHARED_BY_ALL,
+            'Used only while reasoning_enabled is on, for Anthropic models that take adaptive thinking. ' + SHARED_BY_ALL,
         },
         reasoning_effort: {
           type: 'string',
@@ -201,7 +203,7 @@ export class SettingsModule implements Module {
         },
       },
       keys: ['reasoning_enabled', 'reasoning_budget_tokens', 'reasoning_display', 'reasoning_effort'],
-      get: () => ({ ...reasoningSettingsView(this.current().reasoning), reasoning_scope: 'host' }),
+      get: () => ({ reasoning_scope: 'host', ...reasoningSettingsView(this.current().reasoning) }),
       update: (_agentName, patch) => {
         const { reasoning, effortOverride } = this.current();
         const next = { ...reasoning };

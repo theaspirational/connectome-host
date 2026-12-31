@@ -657,6 +657,8 @@ const cacheKeepaliveShape = {
 };
 const cacheKeepalive: z.ZodType<Exact<typeof cacheKeepaliveShape>> = z.looseObject(cacheKeepaliveShape, takes('an object'));
 
+/** agent_settings' four reasoning_* values are shared by every agent in the
+ * host: its answers' `reasoning_scope` is `"host"`. */
 const thinkingShape = {
   enabled: trueOrFalse(),
   budgetTokens: aboveZero('a positive number (finite)').optional(),
@@ -2365,7 +2367,8 @@ const modulesShape = {
   /**
    * Auto-unsubscribe noisy ambient channels. On by default. Per subscribed
    * channel, the host counts ambient characters since any agent in it, a
-   * subagent included, last started a turn. A mention, a DM and an event
+   * subagent included, last started or restarted inference (tool rounds in the
+   * same stream don't count as a start). A mention, a DM and an event
    * tagged `chat:addressed` aren't ambient. When a channel crosses its limit
    * before the next such start, it's auto-unsubscribed (delivery stops, and the
    * surface starts tracking what's then missed). A channel the agent opened

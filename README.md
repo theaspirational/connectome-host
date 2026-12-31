@@ -352,9 +352,10 @@ so rotated credentials take effect on restart. The exceptions are fleet
 children's `recipe` and extensions' `path`, which are stored resolved: keep
 secrets out of them, since a `${TOKEN}` in a child-recipe URL lands in the
 snapshot as the token itself. Treat the data directory as sensitive anyway —
-it holds the agent's history, and a fleet parent currently persists its
-children's resolved `env` there (#162). A variable that has disappeared since
-fails the start loudly instead of falling back to the default recipe.
+it holds the agent's history, and the saved recipe keeps literal values in
+children's `env`. The fleet's own child records leave `env` out, though older
+ones may still hold it. A variable that has disappeared since fails the start
+loudly instead of falling back to the default recipe.
 
 ### System prompt from URL
 
@@ -585,6 +586,8 @@ Set `toolHints` in the recipe, or in `mcpl-servers.json` for a server the recipe
 
 From agent-framework 0.29.0 the tools an agent reaches for rarely live in a built-in toolset, `settings`, out of the tool list: agent-framework's own (agent settings, wake rules, gate status, event tags, tool visibility, heartbeat status and trigger, workspace status), every module utility, and this host's MCPL administration (`mcpl-admin--*`) and observer grants (`observers--*`). An agent opens it with `toolsets--open {"toolset": "settings"}`, calls one with `toolsets--act {"tool": "<name>", "args": {...}}`, and `toolsets--look {"toolset": "settings"}` lists them. The framework's single `utils` tool is gone; its utilities are in `settings`. An agent whose `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act` has no `settings` toolset: the tools placed there stay in its tool list, and it calls a module utility, which is never in a tool list, by its own name, with no schema shown.
 
+Every agent in the host, subagents included, shares `agent_settings`' four `reasoning_*` values and, with subscription GC, `channel_idle_limits`: what one changes or resets changes for all. Successful get, update and reset answers mark this with the read-only `"reasoning_scope": "host"` and `"channel_idle_scope": "host"`. A fleet child is a host of its own.
+
 Each MCPL server can also be presented as a tab. `presentation` on its entry sets how agents are shown it at first: `"full"` (the default: its tools in the tool list), `"tab"` (connected, its events still arriving, its tools starting out of the tool list: `toolsets--open {"server": "<id>"}` lists them for `toolsets--act`, and `toolsets--open {"server": "<id>", "full": true}` puts them back in the list), or `"closed-tab"` (a tab that also starts out disconnected). Each agent can change how it's shown a server later, which this setting doesn't decide. An agent whose `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act` isn't shown tabs. A release on trial commits without connecting a closed tab, since it's kept disconnected on purpose.
 
 ```json
@@ -699,7 +702,7 @@ provider and [docs/subscription-transport.md](docs/subscription-transport.md).
 
 ### Anthropic effort
 
-For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. Every agent in the host, subagents included, shares this effort and the other `reasoning_*` settings: what one changes or resets changes for all. The tool's answers say so with `"reasoning_scope": "host"`. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
+For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set, for every agent in the host. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
 
 ### OpenAI reasoning
 
@@ -1284,19 +1287,19 @@ in the data directory it has (`./data` if you never set one).
 The data directory holds an agent's sessions, memory, saved recipe and logs, so
 give each agent the same one at every start, and never one to two agents. On
 Linux with glibc, a start in a data directory that another host is using is
-refused, where the filesystem supports locks. Elsewhere nothing checks. The
-recipe has no setting for it. A `DATA_DIR` in `.env` is every agent's in that
+refused, where the filesystem supports locks. Elsewhere, don't rely on that. A
+recipe can't set the data directory. A `DATA_DIR` in `.env` is every agent's in that
 folder, unless the command or the service sets its own.
 
 Agents that start in the same folder still share:
 
-- **The Web UI's port,** 7340. A second host on the same one doesn't start: give
-  each recipe its own `modules.webui.port`.
+- **The Web UI's default address and port,** where recipes enable it. A second
+  host on the same ones doesn't start: give each its own `modules.webui.port`.
 - **The workspace's default `./input` and `./output`.** Set
   `modules.workspace.mounts` in each recipe.
 - **The lessons export.** `/export`, `/quit` and a session switch write an
-  agent's lessons to `lessons-export.json` and `.md` in `./output`, wherever its
-  mounts are, over the last agent's.
+  agent's lessons, if it has any, to `lessons-export.json` and `.md` in
+  `./output`, wherever its mounts are, over the last agent's.
 - **Files that a variable can move:** `sleep-privileged.json`
   (`SLEEP_PRIVILEGED_FILE`), and `mcpl-servers.agent.json`
   (`MCPL_AGENT_OVERLAY_FILE`), the servers an agent deployed or unloaded for
@@ -1308,20 +1311,23 @@ To keep these files apart, start each agent from a folder of its own, as
 `bun /path/to/connectome-host/src/index.ts <recipe>`. Ports and logins still
 need care there:
 
-- **Web UIs** on one machine need a port each.
+- **Web UIs** on one address need a port each.
 - **A Claude login** with a refresh token (`ANTHROPIC_OAUTH_CREDENTIALS_FILE`):
   one host's refresh can end the other's. Give each agent a login of its own.
-- **A ChatGPT login** (`openai-codex`): hosts under one OS user share
-  `~/.codex/auth.json`, and a new login from one host signs out the old one
-  first. For separate logins, give each agent its own `CODEX_HOME` and sign in
-  there.
+- **A ChatGPT login** through the local Codex CLI (`openai-codex`): hosts under
+  one OS user share `~/.codex/auth.json` by default, and logging in again from
+  one tries to sign out the old login first. For separate logins, give each
+  agent its own `CODEX_HOME` and sign in there.
 
 For one agent that launches and supervises the others, use a fleet
-([`docs/fleet-protocol.md`](docs/fleet-protocol.md)). Each child gets a data
-directory of its own, `./data/<name>` unless its entry sets `dataDir`, and an
-agent overlay in it. Children run in the parent's folder and inherit its
-environment, so they share the rest of the first list above, and the logins
-unless an entry's `env` sets others.
+([`docs/fleet-protocol.md`](docs/fleet-protocol.md)). Children run in the
+parent's folder and inherit its environment, logins included, so they share the
+first list above, but for the agent overlay: each has its own in its data
+directory, by default `./data/<name>`. Auto-start applies the `dataDir` and `env`
+of a child's entry. A fresh `fleet--launch` doesn't, even for a child that has an
+entry: it uses the directory in the call or the default, and the parent's logins.
+If an entry's `dataDir` or `env` matters, leave that child on auto-start and deny
+the agent `fleet--launch`.
 
 A supported offline backup needs data directories outside the checkout:
 [`docs/OFFLINE.md`](docs/OFFLINE.md) says what else it asks for.
