@@ -356,7 +356,7 @@ export function App() {
     if (isObserver() || request === null) return;
     batch(() => {
       openChat(null);
-      setMobilePane('main');
+      showMainPane();
     });
     wire.send(request);
   };
@@ -606,6 +606,13 @@ export function App() {
   };
   // Phones: one pane at a time below md; what puts its result in the main pane switches to it.
   const [mobilePane, setMobilePane] = createSignal<'main' | 'side'>('main');
+  let chatAndPanel!: HTMLDivElement;
+  /** Bring the main pane into view: on a phone switch to it, and close a panel
+   *  that lies over it. A panel beside it stays open. */
+  const showMainPane = (): void => {
+    setMobilePane('main');
+    if ([...chatAndPanel.children].some((el) => getComputedStyle(el).position !== 'static')) closePanel();
+  };
   const [dryContext, setDryContext] = createSignal<DryContextData | null>(null);
 
   const [panelScope, setPanelScope] = createSignal<string>('local');
@@ -882,7 +889,7 @@ export function App() {
     if (!chat || (src.kind === 'child-event-agent' && src.agentName !== chat.state()?.agent)) return false;
     batch(() => {
       openChat(chat.name);
-      setMobilePane('main');
+      showMainPane();
     });
     return true;
   };
@@ -1270,156 +1277,160 @@ export function App() {
         <button type="button" aria-pressed={mobilePane() === 'side'} class={`flex-1 py-2 ${mobilePane() === 'side' ? 'text-neutral-100 border-b-2 border-cyan-600' : 'text-neutral-500'}`} onClick={() => setMobilePane('side')}>Panels</button>
       </div>
       <div class="flex flex-1 min-h-0">
-        <main class={`flex-1 flex-col min-w-0 md:flex ${mobilePane() === 'main' ? 'flex' : 'hidden'}`}>
-          <ViewTabs
-            view={mainView()}
-            parent={parent}
-            parentName={parentName()}
-            chat={shownChildName()}
-            childChats={childChats()}
-            dry={dryContext() !== null}
-            onChat={openChat}
-            onView={showView}
-            onClose={closeChat}
-          />
-          <div class="relative flex-1 min-h-0">
-            <ChatPane
-              chat={parent}
-              actions={{
-                canRollback: canRollback(),
-                canSuppress: canSuppress(),
-                selecting: selecting(),
-                selected: selected(),
-                onRollback: (id) => beginRollback(id),
-                onSelect: (id) => (selecting() ? toggleSelected(id) : startSelecting(id)),
-              }}
-              empty={
-                <div class="text-neutral-500 text-sm italic">
-                  Connected. Type a message or /help to begin.
-                </div>
-              }
-            >
-              <Show when={selecting()}>
-                <SelectionBar count={selected().size} onSuppress={beginSuppressSelected} onClear={clearSelection} />
-              </Show>
-            </ChatPane>
-            <For each={childChats().filter((c) => c.opened())}>{(child) => (
-              <div class={`absolute inset-0 flex flex-col ${child.active() ? '' : 'invisible'}`}>
-                <ChildBar
-                  child={child}
-                  readOnly={isObserver()}
-                  onStart={() => child.restart()}
-                  onEvents={treesShown() && child.state() ? () => openChildEvents(child.name) : undefined}
-                />
-                <div class="relative flex-1 min-h-0">
-                  <ChatPane chat={child} scope={child.name} empty={<ChildEmpty child={child} />} />
-                </div>
-              </div>
-            )}</For>
-            <Show when={mainView() !== 'chat'}>
-              <div class="absolute inset-0 overflow-y-auto px-4 py-3 space-y-3">
-                <Show when={mainView() === 'dry'}>
-                  <DryContext data={dryContext()} onClose={() => { setDryContext(null); showView('chat'); }} />
-                </Show>
-                <Show when={mainView() === 'context'}>
-                  <ContextDocument
-                    scope={panelScope()}
-                    session={shownSession()}
-                    refreshKey={windowEpoch()}
-                    canRollback={canRollback() && panelScope() === 'local'}
-                    onRollback={(id, preview, chosenIn) => beginRollback(id, preview, chosenIn)}
-                  />
-                </Show>
-              </div>
-            </Show>
-          </div>
-
-          <div class="border-t border-neutral-800 px-4 py-3 bg-neutral-950 relative">
-            <CommandSuggestions
-              draft={shownBox().draft()}
-              onPick={(cmd) => shownBox().setDraft(cmd + ' ')}
+        {/* The chat and the panel beside it. A container, so that the panel can go
+            by the width the sidebar leaves them. On a phone it makes no box. */}
+        <div ref={chatAndPanel} class="@container relative flex flex-1 min-w-0 max-md:contents">
+          <main class={`flex-1 flex-col min-w-0 md:flex ${mobilePane() === 'main' ? 'flex' : 'hidden'}`}>
+            <ViewTabs
+              view={mainView()}
+              parent={parent}
+              parentName={parentName()}
+              chat={shownChildName()}
+              childChats={childChats()}
+              dry={dryContext() !== null}
+              onChat={openChat}
+              onView={showView}
+              onClose={closeChat}
             />
-            <Show when={!shownChild() && unsentNote(wire, unsent(), draft())}>
-              {(note) => <div role="status" class="mb-2 text-xs text-amber-300">{note()}</div>}
-            </Show>
-            <div class="flex gap-2">
-              <textarea
-                class="flex-1 bg-neutral-900 text-neutral-100 border border-neutral-800 rounded px-3 py-2 resize-none focus:outline-none focus:ring-1 focus:ring-neutral-600 font-mono text-base md:text-sm"
-                rows="2"
-                placeholder={blocked() ?? (shownChild() ? `Message ${shownChildName()}, or /help` : 'Type a message, /help, or @childname')}
-                value={shownBox().draft()}
-                onInput={(e) => shownBox().setDraft(e.currentTarget.value)}
-                onKeyDown={onKey}
+            <div class="relative flex-1 min-h-0">
+              <ChatPane
+                chat={parent}
+                actions={{
+                  canRollback: canRollback(),
+                  canSuppress: canSuppress(),
+                  selecting: selecting(),
+                  selected: selected(),
+                  onRollback: (id) => beginRollback(id),
+                  onSelect: (id) => (selecting() ? toggleSelected(id) : startSelecting(id)),
+                }}
+                empty={
+                  <div class="text-neutral-500 text-sm italic">
+                    Connected. Type a message or /help to begin.
+                  </div>
+                }
+              >
+                <Show when={selecting()}>
+                  <SelectionBar count={selected().size} onSuppress={beginSuppressSelected} onClear={clearSelection} />
+                </Show>
+              </ChatPane>
+              <For each={childChats().filter((c) => c.opened())}>{(child) => (
+                <div class={`absolute inset-0 flex flex-col ${child.active() ? '' : 'invisible'}`}>
+                  <ChildBar
+                    child={child}
+                    readOnly={isObserver()}
+                    onStart={() => child.restart()}
+                    onEvents={treesShown() && child.state() ? () => openChildEvents(child.name) : undefined}
+                  />
+                  <div class="relative flex-1 min-h-0">
+                    <ChatPane chat={child} scope={child.name} empty={<ChildEmpty child={child} />} />
+                  </div>
+                </div>
+              )}</For>
+              <Show when={mainView() !== 'chat'}>
+                <div class="absolute inset-0 overflow-y-auto px-4 py-3 space-y-3">
+                  <Show when={mainView() === 'dry'}>
+                    <DryContext data={dryContext()} onClose={() => { setDryContext(null); showView('chat'); }} />
+                  </Show>
+                  <Show when={mainView() === 'context'}>
+                    <ContextDocument
+                      scope={panelScope()}
+                      session={shownSession()}
+                      refreshKey={windowEpoch()}
+                      canRollback={canRollback() && panelScope() === 'local'}
+                      onRollback={(id, preview, chosenIn) => beginRollback(id, preview, chosenIn)}
+                    />
+                  </Show>
+                </div>
+              </Show>
+            </div>
+
+            <div class="border-t border-neutral-800 px-4 py-3 bg-neutral-950 relative">
+              <CommandSuggestions
+                draft={shownBox().draft()}
+                onPick={(cmd) => shownBox().setDraft(cmd + ' ')}
               />
-              <div class="flex flex-col gap-1">
-                <button
-                  type="button"
-                  class="px-4 py-1.5 bg-neutral-800 hover:bg-neutral-700 rounded text-sm disabled:opacity-40"
-                  disabled={blocked() !== undefined}
-                  onClick={submitShown}
-                >
-                  Send
-                </button>
-                <Show when={!shownChild()}>
+              <Show when={!shownChild() && unsentNote(wire, unsent(), draft())}>
+                {(note) => <div role="status" class="mb-2 text-xs text-amber-300">{note()}</div>}
+              </Show>
+              <div class="flex gap-2">
+                <textarea
+                  class="flex-1 bg-neutral-900 text-neutral-100 border border-neutral-800 rounded px-3 py-2 resize-none focus:outline-none focus:ring-1 focus:ring-neutral-600 font-mono text-base md:text-sm"
+                  rows="2"
+                  placeholder={blocked() ?? (shownChild() ? `Message ${shownChildName()}, or /help` : 'Type a message, /help, or @childname')}
+                  value={shownBox().draft()}
+                  onInput={(e) => shownBox().setDraft(e.currentTarget.value)}
+                  onKeyDown={onKey}
+                />
+                <div class="flex flex-col gap-1">
                   <button
                     type="button"
-                    class="px-4 py-1.5 bg-rose-900/40 hover:bg-rose-900/60 text-rose-200 rounded text-xs font-mono"
-                    onClick={interrupt}
-                    title="Cancel any in-flight inference (Esc parity)"
+                    class="px-4 py-1.5 bg-neutral-800 hover:bg-neutral-700 rounded text-sm disabled:opacity-40"
+                    disabled={blocked() !== undefined}
+                    onClick={submitShown}
                   >
-                    Stop
+                    Send
                   </button>
-                </Show>
+                  <Show when={!shownChild()}>
+                    <button
+                      type="button"
+                      class="px-4 py-1.5 bg-rose-900/40 hover:bg-rose-900/60 text-rose-200 rounded text-xs font-mono"
+                      onClick={interrupt}
+                      title="Cancel any in-flight inference (Esc parity)"
+                    >
+                      Stop
+                    </button>
+                  </Show>
+                </div>
               </div>
+              <Show when={!isObserver() && writesTo()} keyed>
+                {(child) => <NoteChoice child={child} parentName={parentName()} disabled={!wire.fullAuthority()} />}
+              </Show>
             </div>
-            <Show when={!isObserver() && writesTo()} keyed>
-              {(child) => <NoteChoice child={child} parentName={parentName()} disabled={!wire.fullAuthority()} />}
-            </Show>
-          </div>
-        </main>
+          </main>
 
-        <Show when={focusedNode() && panelMode() === 'stream'}>
-          {(_) => {
-            const node = focusedNode()!;
-            return (
-              <StreamPanel
-                label={node.label}
-                scopeHint={streamHint(node.streamSource)}
-                lines={streamLines()}
+          <Show when={focusedNode() && panelMode() === 'stream'}>
+            {(_) => {
+              const node = focusedNode()!;
+              return (
+                <StreamPanel
+                  label={node.label}
+                  scopeHint={streamHint(node.streamSource)}
+                  lines={streamLines()}
+                  onClose={closePanel}
+                  onStop={stopFocusedNode}
+                  canStop={canStopFocused()}
+                />
+              );
+            }}
+          </Show>
+          <Show when={focusedNode() && panelMode() === 'usage'}>
+            {(_) => (
+              <UsagePanel
+                node={focusedNode()!}
+                sessionUsage={usage()}
+                perAgentCost={perAgentCost()}
+                callLedger={callLedger()}
+                quota={usageQuotaScope() === null ? quota() : focusedQuota()}
                 onClose={closePanel}
-                onStop={stopFocusedNode}
-                canStop={canStopFocused()}
               />
-            );
-          }}
-        </Show>
-        <Show when={focusedNode() && panelMode() === 'usage'}>
-          {(_) => (
-            <UsagePanel
-              node={focusedNode()!}
-              sessionUsage={usage()}
-              perAgentCost={perAgentCost()}
-              callLedger={callLedger()}
-              quota={usageQuotaScope() === null ? quota() : focusedQuota()}
+            )}
+          </Show>
+          <Show when={panelMode() === 'branches'}>
+            <BranchPanel
+              branches={branches()}
+              currentId={branchesCurrentId() ?? welcome()?.branch.id ?? null}
+              loading={branchesLoading()}
+              readOnly={wire.observerState() === 'observer'}
+              onCheckout={checkoutBranch}
+              onRefresh={() => { refreshBranches(); refreshOpLog(); }}
               onClose={closePanel}
+              operatorLog={features().has('operator-log') ? opLog() : null}
+              operatorLogPath={opLogPath()}
+              operatorLogLoading={opLogLoading()}
+              onRefreshLog={refreshOpLog}
             />
-          )}
-        </Show>
-        <Show when={panelMode() === 'branches'}>
-          <BranchPanel
-            branches={branches()}
-            currentId={branchesCurrentId() ?? welcome()?.branch.id ?? null}
-            loading={branchesLoading()}
-            readOnly={wire.observerState() === 'observer'}
-            onCheckout={checkoutBranch}
-            onRefresh={() => { refreshBranches(); refreshOpLog(); }}
-            onClose={closePanel}
-            operatorLog={features().has('operator-log') ? opLog() : null}
-            operatorLogPath={opLogPath()}
-            operatorLogLoading={opLogLoading()}
-            onRefreshLog={refreshOpLog}
-          />
-        </Show>
+          </Show>
+        </div>
         <aside class={`w-full md:w-96 xl:w-[30rem] md:border-l border-neutral-800 bg-neutral-950 shrink-0 flex-col md:flex ${mobilePane() === 'side' ? 'flex' : 'hidden'}`}>
           <SidebarTabs
             current={sidebarTab()}
@@ -1490,7 +1501,7 @@ export function App() {
                   onReset={(keys, persist) =>
                     wire.send({ type: 'settings-reset', scope: panelScope(), ...stampFor(panelScope(), settingsState()?.sessionId), ...(keys ? { keys } : {}), persist })}
                   onCancelTransition={() => wire.send({ type: 'settings-cancel-transition', scope: panelScope(), ...stampFor(panelScope(), settingsState()?.sessionId) })}
-                  onDryContext={(ctx) => batch(() => { setDryContext(ctx as DryContextData); showView('dry'); setMobilePane('main'); })}
+                  onDryContext={(ctx) => batch(() => { setDryContext(ctx as DryContextData); showView('dry'); showMainPane(); })}
                 />
               )}
             </Show>

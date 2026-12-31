@@ -14,6 +14,15 @@ import solid from '../web/node_modules/vite-plugin-solid/dist/esm/index.mjs';
 const web = new URL('../web/', import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, web), 'utf8').replaceAll('\r\n', '\n');
 
+/** The CSS that Tailwind makes of these classes. */
+const tailwind = async (classes: string[]): Promise<string> => {
+  const { build } = await compile(read('src/styles.css'), {
+    base: web.pathname,
+    loadStylesheet: async (_id, base) => ({ path: 'tailwindcss', base, content: read('node_modules/tailwindcss/index.css') }),
+  });
+  return build(classes);
+};
+
 /** Each line of a component that hides something until a hover shows it. */
 const hoverOnly = readdirSync(new URL('src/', web))
   .filter((file) => file.endsWith('.tsx'))
@@ -35,11 +44,7 @@ describe('controls that show on hover', () => {
   });
 
   test('the touch variant applies without hover or with a coarse pointer, and wins over what it undoes', async () => {
-    const { build } = await compile(read('src/styles.css'), {
-      base: web.pathname,
-      loadStylesheet: async (_id, base) => ({ path: 'tailwindcss', base, content: read('node_modules/tailwindcss/index.css') }),
-    });
-    const css = build(['opacity-0', 'touch:opacity-100', 'hidden', 'touch:block']);
+    const css = await tailwind(['opacity-0', 'touch:opacity-100', 'hidden', 'touch:block']);
     for (const [off, on] of [
       ['.opacity-0 {', /\.touch\\:opacity-100 \{\s*@media \(hover: none\), \(pointer: coarse\) \{\s*opacity: 100%;/],
       ['.hidden {', /\.touch\\:block \{\s*@media \(hover: none\), \(pointer: coarse\) \{\s*display: block;/],
@@ -186,4 +191,44 @@ test('the call ledger is one box that scrolls sideways, its header and rows on t
   expect(layout(row)).toEqual(layout(header!));
   // The flags may go to the line below the verdict.
   expect(usage).toMatch(/\{props\.row\.verdict\}<\/span>\s*<wbr \/>\s*<span [^>]*>\{flags\(\)\}/);
+});
+
+describe('a panel and the chat beside it', () => {
+  const app = read('src/App.tsx');
+  /** The classes of a panel's own box, by file. */
+  const panel = (file: string): string[] => read(`src/${file}`).match(/return \(\s*<div class="(border-l [^"]*)"/)?.[1]?.split(' ') ?? [];
+  const phone = ['fixed', 'inset-0', 'z-30', 'w-auto', 'border-l-0'].map((name) => `max-md:${name}`);
+  const over = ['absolute', 'inset-0', 'z-30', 'w-auto', 'border-l-0'];
+
+  test('share a container without the sidebar in it, which is no box on a phone', () => {
+    const row = app.match(/<div ref=\{chatAndPanel\} class="([^"]*)">([\s\S]*?)\n        <\/div>\n([^\n]*)/);
+    expect(row?.[1]?.split(' ')).toEqual(expect.arrayContaining(['@container', 'relative', 'flex', 'flex-1', 'min-w-0', 'max-md:contents']));
+    for (const inside of ['<main ', '<StreamPanel', '<UsagePanel', '<BranchPanel']) expect(row?.[2]).toContain(inside);
+    expect(row?.[2]).not.toContain('<aside');
+    expect(row?.[3]).toContain('<aside ');
+  });
+
+  test('the usage panel leaves the chat 24rem, and covers it where it would get less itself', async () => {
+    const classes = panel('Usage.tsx');
+    expect(classes).toEqual(expect.arrayContaining([...phone, 'max-w-[calc(100cqw-24rem)]', '@max-3xl:max-w-none', ...over.map((name) => `@max-3xl:${name}`)]));
+    expect(classes.filter((name) => /^max-w-/.test(name))).toHaveLength(1);
+    const css = await tailwind(classes);
+    const limit = css.indexOf('max-width: calc(100cqw - 24rem)');
+    expect(limit).toBeGreaterThan(-1);
+    // Twice 24rem, and after the limit it undoes.
+    expect(css.search(/@container \(width < 48rem\) \{\s*max-width: none;/)).toBeGreaterThan(limit);
+  });
+
+  test('the stream and branches panels cover the chat where they would leave it under 16rem', () => {
+    for (const file of ['Stream.tsx', 'Branches.tsx']) {
+      expect(panel(file), file).toEqual(expect.arrayContaining(['w-96', ...phone, ...over.map((name) => `@max-[40rem]:${name}`)]));
+    }
+  });
+
+  test('what answers in the main pane closes a panel that covers it', () => {
+    expect(app).toMatch(/const showMainPane = [^}]*\.position !== 'static'\)\) closePanel\(\);\s*\}/);
+    // A child's chat, an update and a dry run. The tab bar is for phones, where a panel covers it.
+    expect(app.match(/showMainPane\(\);/g)).toHaveLength(3);
+    expect(app.match(/setMobilePane\('main'\)/g)).toHaveLength(2);
+  });
 });
