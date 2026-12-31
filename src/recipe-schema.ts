@@ -679,11 +679,10 @@ const thinkingShape = {
    * replaces this block's config in the same way, and neither the control
    * nor 'updates' is added. */
   display: oneOf(['summarized', 'omitted']).optional(),
-  /** Anthropic streaming effort baseline, independent of enabled. Explicit agent
-   * settings override it until reset, from the point where they were set;
-   * compression calls are unaffected. Bedrock takes it too; other providers
-   * ignore this field;
-   * OpenAI uses responses.reasoningEffort. */
+  /** Streaming effort baseline on Anthropic and Bedrock, independent of enabled.
+   * Explicit agent settings override it until reset, from the point where they
+   * were set; compression calls are unaffected. Other providers ignore this
+   * field; OpenAI uses responses.reasoningEffort. */
   effort: oneOf(REASONING_EFFORTS).optional(),
 };
 const thinking: z.ZodType<Exact<typeof thinkingShape>> = z.looseObject(thinkingShape, takes('an object with "enabled" and optional "budgetTokens"'));

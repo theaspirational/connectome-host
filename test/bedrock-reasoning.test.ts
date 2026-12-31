@@ -26,8 +26,20 @@ function tempDir(): string {
   return dir;
 }
 
-/** A local bedrock-runtime that records each request body and refuses it. */
-function bedrock(onBody: (body: Record<string, unknown>) => void = () => {}) {
+/** An answered stream: one AWS event-stream frame, whose checksums membrane doesn't read. */
+function answeredStream(): Response {
+  const headers = Buffer.from('\x0b:event-type\x07\x00\x05chunk', 'latin1');
+  const payload = Buffer.from(JSON.stringify({ bytes: btoa('{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}') }));
+  const frame = Buffer.alloc(16 + headers.length + payload.length);
+  frame.writeUInt32BE(frame.length, 0);
+  frame.writeUInt32BE(headers.length, 4);
+  headers.copy(frame, 12);
+  payload.copy(frame, 12 + headers.length);
+  return new Response(frame);
+}
+
+/** A local bedrock-runtime that records each request body and, unless told to answer, refuses it. */
+function bedrock(onBody: (body: Record<string, unknown>) => void = () => {}, answer?: () => Response) {
   const bodies: Array<Record<string, unknown>> = [];
   const server = Bun.serve({
     hostname: '127.0.0.1', port: 0,
@@ -35,7 +47,7 @@ function bedrock(onBody: (body: Record<string, unknown>) => void = () => {}) {
       const body = await request.json() as Record<string, unknown>;
       bodies.push(body);
       onBody(body);
-      return Response.json({ message: 'local request fixture' }, { status: 400 });
+      return answer?.() ?? Response.json({ message: 'local request fixture' }, { status: 400 });
     },
   });
   cleanups.push(() => server.stop(true));
@@ -47,12 +59,13 @@ async function sent(
   kind: 'stream' | 'complete',
   patch: Record<string, unknown>,
   request: Partial<ProviderRequest> = {},
+  answer?: () => Response,
 ): Promise<{ body: Record<string, unknown>; summary: Record<string, unknown> }> {
   const settings = new SettingsModule();
   let state: unknown;
   await settings.start({ getState: () => state, setState: (next: unknown) => { state = next; } } as unknown as ModuleContext);
   settings.getAgentSettingsExtension().update('agent', patch);
-  const { bodies, baseURL } = bedrock();
+  const { bodies, baseURL } = bedrock(undefined, answer);
   const log = join(tempDir(), 'llm-calls.jsonl');
   const adapter = new LoggingBedrockAdapter(
     { baseURL, region: 'us-east-1', accessKeyId: 'test', secretAccessKey: 'test' },
@@ -60,10 +73,14 @@ async function sent(
     () => settings.getReasoning(),
   );
   const full: ProviderRequest = { model: OPUS_5_5, maxTokens: 1024, messages: [{ role: 'user', content: 'hi' }], ...request };
-  const call = kind === 'stream' ? adapter.stream(full, { onChunk() {} }) : adapter.complete(full);
-  await expect(call).rejects.toThrow('local request fixture');
+  const call = () => kind === 'stream' ? adapter.stream(full, { onChunk() {} }) : adapter.complete(full);
+  if (answer) await call();
+  else await expect(call()).rejects.toThrow('local request fixture');
   expect(bodies).toHaveLength(1);
-  const row = JSON.parse(readFileSync(log, 'utf8').trim()) as { requestSummary: Record<string, unknown> };
+  const row = JSON.parse(readFileSync(log, 'utf8').trim()) as { type: string; requestSummary: Record<string, unknown> };
+  expect(row.type).toBe(answer ? 'call' : 'error');
+  // Once more, so a line that belongs on stderr once shows if it repeats.
+  await call().catch(() => {});
   return { body: bodies[0]!, summary: row.requestSummary };
 }
 
@@ -104,6 +121,7 @@ describe("agent_settings' reasoning fields on Bedrock", () => {
     expect(body.output_config).toEqual({ format: { type: 'json_schema' }, effort: 'xhigh' });
     expect(body.thinking).toBeUndefined();
     expect(summary.effort).toBe('xhigh');
+    expect((await sent('stream', { reasoning_effort: 'xhigh' }, {}, answeredStream)).summary.effort).toBe('xhigh');
     expect((await sent('complete', { reasoning_effort: 'xhigh' })).body.output_config).toBeUndefined();
   });
 
@@ -111,6 +129,8 @@ describe("agent_settings' reasoning fields on Bedrock", () => {
     const { body } = await sent('stream', { reasoning_effort: 'low' }, { model: OPUS_4_5, extra: { anthropic_beta: ['another-beta'] } });
     expect(body.output_config).toEqual({ effort: 'low' });
     expect(body.anthropic_beta).toEqual(['another-beta', 'effort-2025-11-24']);
+    const again = await sent('stream', { reasoning_effort: 'low' }, { model: OPUS_4_5, extra: { anthropic_beta: ['effort-2025-11-24'] } });
+    expect(again.body.anthropic_beta).toEqual(['effort-2025-11-24']);
     expect((await sent('stream', { reasoning_effort: 'low' })).body.anthropic_beta).toBeUndefined();
   });
 
@@ -149,7 +169,7 @@ describe("agent_settings' reasoning fields on Bedrock", () => {
     }));
     const host = spawn(process.execPath, ['--no-env-file', INDEX_PATH, recipePath, '--headless'], {
       cwd: dir,
-      env: { ...process.env, AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test', AWS_REGION: 'us-east-1', BEDROCK_BASE_URL: baseURL, DATA_DIR: dir },
+      env: { ...process.env, MODEL: '', AWS_ACCESS_KEY_ID: 'test', AWS_SECRET_ACCESS_KEY: 'test', AWS_REGION: 'us-east-1', BEDROCK_BASE_URL: baseURL, DATA_DIR: dir },
       stdio: 'ignore',
     });
     const gone = new Promise<void>((done) => { host.once('exit', () => done()); });

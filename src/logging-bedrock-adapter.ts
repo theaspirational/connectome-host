@@ -124,7 +124,7 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
       extra: {
         ...extra,
         output_config: { ...extra.output_config, effort },
-        ...(/claude-opus-4-5/.test(model) ? { anthropic_beta: [...(extra.anthropic_beta ?? []), EFFORT_BETA] } : {}),
+        ...(/claude-opus-4-5/.test(model) ? { anthropic_beta: [...new Set([...(extra.anthropic_beta ?? []), EFFORT_BETA])] } : {}),
       },
     };
   }
