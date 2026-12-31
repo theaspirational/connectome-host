@@ -9,6 +9,7 @@ import {
   stopWebUiServer,
 } from '../src/modules/web-ui-module.js';
 import type { FleetEventCallback } from '../src/modules/fleet-module.js';
+import { loadRecipeDetailed } from '../src/recipe.js';
 
 let webUiModule: WebUiModule;
 
@@ -248,6 +249,17 @@ describe('the welcome', () => {
   describe('with a child whose recipe URL is slow or down', () => {
     const recipe = (name: string): Response => Response.json({ name, agent: { name: 'c', systemPrompt: 'never asked' } });
     const never = (): Promise<Response> => new Promise(() => {});
+    const asking: Array<Promise<unknown>> = [];
+
+    /** welcomeNow, but a welcome that is held up fails its test before the
+     *  runner's own limit would skip the test's cleanup. */
+    async function welcomeSoon(id: number): ReturnType<typeof welcomeNow> {
+      const welcome = welcomeNow(id);
+      asking.push(welcome);
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      const heldUp = new Promise<never>((_, fail) => { guard = setTimeout(() => fail(new Error('no welcome within 4 s')), 4_000); });
+      try { return await Promise.race([welcome, heldUp]); } finally { clearTimeout(guard); }
+    }
 
     function serve(answer: (path: string) => Response | Promise<Response>) {
       const asked: string[] = [];
@@ -255,7 +267,9 @@ describe('the welcome', () => {
         port: 0, hostname: '127.0.0.1', idleTimeout: 0,
         fetch: (req) => { const { pathname } = new URL(req.url); asked.push(pathname); return answer(pathname); },
       });
-      return { asked, url: (path: string) => `http://127.0.0.1:${server.port}${path}`, stop: () => server.stop(true) };
+      // The welcomes still waiting end with the server, before the next test binds anew.
+      const stop = async (): Promise<void> => { await server.stop(true); await Promise.allSettled(asking.splice(0)); };
+      return { asked, url: (path: string) => `http://127.0.0.1:${server.port}${path}`, stop };
     }
 
     function bindChildren(paths: Record<string, string>): Map<string, { status: string; recipePath: string }> {
@@ -282,30 +296,28 @@ describe('the welcome', () => {
       try {
         bindChildren({ late: host.url('/late'), twin: host.url('/late'), stalled: host.url('/stalled'), ok: host.url('/ok') });
         const started = Date.now();
-        const timed = async (id: number) => ({ recipes: recipesIn(await welcomeNow(id)), at: Date.now() - started });
+        const timed = async (id: number) => ({ recipes: recipesIn(await welcomeSoon(id)), at: Date.now() - started });
         const first = timed(20);
         await Bun.sleep(700);
         const second = timed(21);
-        const both = await Promise.race([Promise.all([first, second]), Bun.sleep(4_000).then(() => null)]);
-        expect(both).not.toBeNull();
-        for (const { recipes, at } of both!) {
+        for (const { recipes, at } of await Promise.all([first, second])) {
           expect(recipes).toEqual({ late: undefined, twin: undefined, stalled: undefined, ok: 'Ok' });
           expect(at).toBeGreaterThanOrEqual(1_900);
           expect(at).toBeLessThan(2_600);
         }
 
         const again = Date.now();
-        await welcomeNow(22);
+        await welcomeSoon(22);
         expect(Date.now() - again).toBeLessThan(900);
 
         answerLate(recipe('Late'));
         const end = Date.now() + 3_000;
-        let trees = await welcomeNow(23);
-        while (!recipesIn(trees).late && Date.now() < end) { await Bun.sleep(10); trees = await welcomeNow(23); }
+        let trees = await welcomeSoon(23);
+        while (!recipesIn(trees).late && Date.now() < end) { await Bun.sleep(10); trees = await welcomeSoon(23); }
         expect(recipesIn(trees)).toEqual({ late: 'Late', twin: 'Late', stalled: undefined, ok: 'Ok' });
         expect([...host.asked].sort()).toEqual(['/late', '/ok', '/stalled']);
       } finally {
-        host.stop();
+        await host.stop();
       }
     }, 15_000);
 
@@ -316,6 +328,13 @@ describe('the welcome', () => {
         limits.push(limit);
         return limit.signal;
       });
+      const realFetch = globalThis.fetch;
+      const answered: string[] = [];
+      const fetching = spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init?: RequestInit) => {
+        const response = await realFetch(url, init);
+        answered.push(new URL(url).pathname);
+        return response;
+      }) as typeof fetch);
       const cancelled: string[] = [];
       let up = false;
       const host = serve((path) => {
@@ -328,31 +347,49 @@ describe('the welcome', () => {
       });
       try {
         bindChildren({ silent: host.url('/silent'), partial: host.url('/partial') });
-        expect(recipesIn(await welcomeNow(24))).toEqual({ silent: undefined, partial: undefined });
+        expect(recipesIn(await welcomeSoon(24))).toEqual({ silent: undefined, partial: undefined });
         expect(timeout.mock.calls).toEqual([[30_000], [30_000]]);
+        // The partial answer has reached the host, which now reads its body.
+        expect(answered).toEqual(['/partial']);
         expect(cancelled).toEqual([]);
         for (const limit of limits) limit.abort(new DOMException('The operation timed out.', 'TimeoutError'));
         await until(() => cancelled.length > 0);
         up = true;
-        expect(recipesIn(await welcomeNow(25))).toEqual({ silent: '/silent', partial: '/partial' });
+        expect(recipesIn(await welcomeSoon(25))).toEqual({ silent: '/silent', partial: '/partial' });
         expect([...host.asked].sort()).toEqual(['/partial', '/partial', '/silent', '/silent']);
       } finally {
         timeout.mockRestore();
-        host.stop();
+        fetching.mockRestore();
+        await host.stop();
       }
     }, 15_000);
+
+    test('sets no time limit on a recipe loaded without a signal, as at startup or a launch, nor on its prompt', async () => {
+      const host = serve((path) => path === '/prompt' ? new Response('You wait.')
+        : Response.json({ name: 'Slow', agent: { name: 'c', systemPrompt: host.url('/prompt') } }));
+      const fetching = spyOn(globalThis, 'fetch');
+      try {
+        expect((await loadRecipeDetailed(host.url('/c'))).recipe.agent.systemPrompt).toBe('You wait.');
+        expect(fetching.mock.calls.map(([url, init]) => [url, init?.signal])).toEqual([
+          [host.url('/c'), undefined], [host.url('/prompt'), undefined],
+        ]);
+      } finally {
+        fetching.mockRestore();
+        await host.stop();
+      }
+    });
 
     test("doesn't carry the recipe a child had before it was relaunched from another during the wait", async () => {
       const host = serve((path) => path === '/stalled' ? never() : recipe(path));
       try {
         const records = bindChildren({ stalled: host.url('/stalled'), c: host.url('/old') });
-        const waiting = welcomeNow(26);
+        const waiting = welcomeSoon(26);
         await until(() => host.asked.includes('/old'));
         records.set('c', { status: 'ready', recipePath: host.url('/new') });
         expect(recipesIn(await waiting)).toEqual({ stalled: undefined, c: undefined });
-        expect(recipesIn(await welcomeNow(27))).toEqual({ stalled: undefined, c: '/new' });
+        expect(recipesIn(await welcomeSoon(27))).toEqual({ stalled: undefined, c: '/new' });
       } finally {
-        host.stop();
+        await host.stop();
       }
     }, 15_000);
 
@@ -362,14 +399,14 @@ describe('the welcome', () => {
       const host = serve((path) => path === '/late' ? late : never());
       try {
         bindChildren({ late: host.url('/late') });
-        expect(recipesIn(await welcomeNow(28))).toEqual({ late: undefined });
+        expect(recipesIn(await welcomeSoon(28))).toEqual({ late: undefined });
         bindChildren({ late: host.url('/late'), stalled: host.url('/stalled') });
-        const waiting = welcomeNow(29);
+        const waiting = welcomeSoon(29);
         await until(() => host.asked.includes('/stalled'));
         answerLate(recipe('Late'));
         expect(recipesIn(await waiting)).toEqual({ late: 'Late', stalled: undefined });
       } finally {
-        host.stop();
+        await host.stop();
       }
     }, 15_000);
 
@@ -380,12 +417,12 @@ describe('the welcome', () => {
       try {
         const file = join(dir, 'c.json');
         bindChildren({ file, url: host.url('/c') });
-        expect(recipesIn(await welcomeNow(30))).toEqual({ file: undefined, url: undefined });
+        expect(recipesIn(await welcomeSoon(30))).toEqual({ file: undefined, url: undefined });
         up = true;
         writeFileSync(file, JSON.stringify({ name: 'Corrected', agent: { name: 'c', systemPrompt: 'never asked' } }));
-        expect(recipesIn(await welcomeNow(31))).toEqual({ file: 'Corrected', url: 'Back' });
+        expect(recipesIn(await welcomeSoon(31))).toEqual({ file: 'Corrected', url: 'Back' });
       } finally {
-        host.stop();
+        await host.stop();
         rmSync(dir, { recursive: true, force: true });
       }
     });
