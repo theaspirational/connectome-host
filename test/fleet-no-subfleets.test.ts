@@ -147,6 +147,11 @@ describe('FleetModule — no-subfleets invariant', () => {
     expect(result.success).toBe(true);
   });
 
+  test('a recipe whose modules.fleet is a list, which no host accepts, is left to the child to refuse', async () => {
+    const result = await runLaunch({ name: 'FleetList', agent: { name: 'inner', systemPrompt: 'x' }, modules: { fleet: [] } });
+    expect(result.error ?? '').not.toContain('nested fleets are not supported');
+  });
+
   test('a recipe with a fleet module is rejected as one, not for the data directory, where another child runs', async () => {
     const plain = { name: 'Plain', agent: { name: 'inner', systemPrompt: 'x' }, modules: {} };
     expect((await runLaunch(plain)).success).toBe(true);
@@ -201,6 +206,11 @@ describe('FleetModule — no-subfleets invariant', () => {
         id: 'launch', name: 'launch', input: { name: 'entry-env', recipe, dataDir },
       }) as ToolResultLike;
       expect(launched.error).toContain(restartHost);
+      const elsewhere = await fleet.handleToolCall({
+        id: 'elsewhere', name: 'launch', input: { name: 'entry-env', recipe, dataDir: `${dataDir}-2` },
+      }) as ToolResultLike;
+      expect(elsewhere.error).toContain(`then call fleet--launch again, which starts it in ${dataDir}-2 without its ` +
+        `entry's env; a restart of this host launches it in ${dataDir} with that env`);
       expect(fleet.getChildren().size).toBe(0);
       expect(existsSync(dataDir)).toBe(false);
     } finally {

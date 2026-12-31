@@ -1269,7 +1269,8 @@ export class FleetModule implements Module {
     let nested = false;
     try {
       const { modules } = (await readRecipeDocument(recipePath)).raw as { modules?: { fleet?: unknown } };
-      nested = modules?.fleet === true || (typeof modules?.fleet === 'object' && modules.fleet !== null);
+      nested = modules?.fleet === true ||
+        (typeof modules?.fleet === 'object' && modules.fleet !== null && !Array.isArray(modules.fleet));
     } catch {
       // The child reads the recipe itself, and says why it can't.
     }
@@ -1335,12 +1336,17 @@ export class FleetModule implements Module {
         ? ` The earlier process of '${name}' (pid ${existing.pid}) may still be running: fleet--restart for '${name}' ` +
           `reattaches to it once it answers on its socket, and fleet--kill can stop it then.`
         : '';
+      const entry = this.autoStartChildren.find((c) =>
+        c.name === name && c.recipe === recipePath && c.autoStart !== false && c.env !== undefined);
+      const entryDir = entry && fleetChildDataDir(entry);
       const again = existing?.env !== undefined && existing.dataDir === dataDir && existing.recipePath === recipePath
         ? `call fleet--restart for '${name}', which keeps its env, as fleet--launch doesn't`
-        : (input.env ?? this.autoStartChildren.find((c) =>
-          c.name === name && c.recipe === recipePath && c.autoStart !== false)?.env) !== undefined
+        : input.env !== undefined || entryDir === dataDir
           ? `restart this host, which then launches '${name}' with its entry's env, as fleet--launch doesn't`
-          : 'call fleet--launch again';
+          : entryDir !== undefined
+            ? `call fleet--launch again, which starts it in ${dataDir} without its entry's env; a restart of this ` +
+              `host launches it in ${entryDir} with that env`
+            : 'call fleet--launch again';
       return {
         success: false,
         isError: true,
