@@ -325,6 +325,22 @@ describe("the ledger's restore reads whole lines within the call logs' budget", 
   });
 });
 
+test('a Claude Sonnet 5.5 call read back from a log is priced with its cache reads at 0.05x', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'call-ledger-reprice-'));
+  try {
+    writeFileSync(join(dir, 'llm-calls.test.jsonl'), JSON.stringify({
+      type: 'call', kind: 'stream', timestamp: at(0), durationMs: 1000,
+      requestSummary: { model: 'claude-sonnet-5-5', messages: 10, cacheBreakpoints: 1, cacheTtls: ['5m'], lineage: 'a' },
+      rawResponse: { stop_reason: 'end_turn', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 } },
+    }) + '\n');
+    const { rows, summary } = new CallLedger({ dataDir: dir }).snapshot();
+    expect(rows[0]!.cost?.cacheRead).toBeCloseTo(0.1, 9);
+    expect(summary.cost).toMatchObject({ pricedCalls: 1, unpricedCalls: 0 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('summarizeCacheControls inventories markers without retaining content', () => {
   const raw = {
     system: [{ type: 'text', text: 'secret', cache_control: { type: 'ephemeral', ttl: '1h' } }],

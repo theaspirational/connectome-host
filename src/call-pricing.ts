@@ -10,15 +10,14 @@
  * Fable 5.1 and Claude Mythos 5.1 read at 0.025x ($0.25/MTok), a quarter of
  * the 5 pair's rate, Claude Fable 5.2 and Claude Mythos 5.2 at 0.025x too
  * ($0.20/MTok), and Claude Opus 5.5 and 5.6 and Claude Sonnet 5.5 and 5.6
- * at 0.05x ($0.20 on Opus, $0.10 on Sonnet). This table gives all but Sonnet 5.5
- * their rates, and Sonnet 5.5 0.1x: see the Sonnet 5 entry.
+ * at 0.05x ($0.20 on Opus, $0.10 on Sonnet).
  *
  * Source: https://platform.claude.com/docs/en/about-claude/pricing
  */
 
 import type { CallCostBreakdown } from './web/protocol.js';
 
-export const ANTHROPIC_PRICING_VERSION = 'anthropic-public-2026-12-24-5-6';
+export const ANTHROPIC_PRICING_VERSION = 'anthropic-public-2026-12-31';
 
 const DEFAULT_CACHE_READ_MULTIPLIER = 0.1;
 
@@ -113,20 +112,12 @@ function anthropicBaseRate(model: string, promptTokens: number): BaseRate | unde
     'claude-opus-4-5',
   )) return rate(5, 25);
 
-  // Sonnet 5.6 before Sonnet 5, whose prefix also matches it: $2/$10, cache
-  // reads $0.10 (0.05x).
-  if (starts(model, 'claude-sonnet-5-6')) return rate(2, 10, 0.05);
+  // Sonnet 5.5 and 5.6 before Sonnet 5, whose prefix also matches them: $2/$10,
+  // cache reads $0.10 (0.05x).
+  if (starts(model, 'claude-sonnet-5-5', 'claude-sonnet-5-6')) return rate(2, 10, 0.05);
 
   // Sonnet 5 is $2/$10: "The $2/$10 per million input/output token pricing for
   // Claude Sonnet 5 ... is now the standard price." (pricing page)
-  //
-  // Sonnet 5.5 matches this prefix too, so it's priced at $2/$10 with 0.1x
-  // reads, where the pricing page gives its cache reads 0.05x ($0.10/MTok),
-  // and the ledger overstates them twofold. The same multiple is the
-  // kv-unified solver's cache-read price (anthropicCacheReadMultiplier, read
-  // by standardKvUnifiedConfig), so giving Sonnet 5.5 0.05x here also changes
-  // what the solver weighs for a Sonnet 5.5 agent, which can change the layout
-  // it picks and rewrite that agent's prompt cache.
   if (starts(model, 'claude-sonnet-5')) return rate(2, 10);
 
   if (starts(model,
@@ -215,10 +206,8 @@ export interface CallPrice {
  * where its provider, model, tier or usage has no list price: `openai-codex`
  * bills in credits, `openrouter` and `openai-compatible` carry a third
  * party's prices, and `bedrock` AWS's. Anthropic's is `priceAnthropicCall`'s,
- * its two cache writes summed, but a Claude Sonnet 5.5 call that reads from
- * the cache gets none, since that table's read rate for it isn't the page's.
- * OpenAI's 10% uplift for regional-processing and FedRAMP endpoints isn't
- * priced.
+ * its two cache writes summed. OpenAI's 10% uplift for regional-processing
+ * and FedRAMP endpoints isn't priced.
  */
 export function priceCall(call: PriceCallInput): CallPrice | undefined {
   if (call.provider === 'anthropic') return priceAnthropic(call);
@@ -228,9 +217,6 @@ export function priceCall(call: PriceCallInput): CallPrice | undefined {
 
 function priceAnthropic(call: PriceCallInput): CallPrice | undefined {
   if (call.cacheWrite30mTokens > 0 || call.cacheWrite12hTokens > 0) return undefined;
-  // The table reads Claude Sonnet 5.5's cache at 0.1x where the pricing page
-  // gives 0.05x (see its Sonnet 5 entry), so those reads have no list price here.
-  if (starts(call.model, 'claude-sonnet-5-5') && call.cacheReadTokens > 0) return undefined;
   const cost = priceAnthropicCall(call.model, '', call);
   if (!cost) return undefined;
   const context = anthropicBaseRate(call.model, anthropicPromptTokens(call))?.context;

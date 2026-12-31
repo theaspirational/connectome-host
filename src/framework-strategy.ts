@@ -21,10 +21,10 @@ import { PASSTHROUGH_KEYS, validateBuiltinStrategy } from './recipe-strategy.js'
  * provider bills them: Anthropic writes at 2x on the 1-hour cache and 1.25x
  * on the 5-minute one, and Bedrock has only the 5-minute cache. Reads, and
  * OpenAI's prices, come from the pricing table (anthropicCacheReadMultiplier,
- * openaiCacheMultipliers), where Sonnet 5.5 takes 0.1x, as its entry
- * explains. The budget band's top, the over-budget penalty, `adoptEpsilon`
- * and `thinkingLambda` are the model's set's (memory-defaults.ts): a model
- * that binds its thinking gets the block that folds seldom and far.
+ * openaiCacheMultipliers). The budget band's top, the over-budget penalty,
+ * `adoptEpsilon` and `thinkingLambda` are the model's set's
+ * (memory-defaults.ts): a model that binds its thinking gets the block that
+ * folds seldom and far.
  */
 export function standardKvUnifiedConfig(recipe: Recipe, model: string): RecipeKvUnifiedConfig {
   const provider = recipe.agent.provider;
