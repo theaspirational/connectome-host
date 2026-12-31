@@ -26,12 +26,14 @@ const serverDown = (server: string, channelId: string): Refusal => ({
   reason: 'server-down',
 });
 
-function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?: string[]; refusal?: (server: string, channelId: string) => Refusal } = {}) {
+function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?: string[]; refusal?: (server: string, channelId: string) => Refusal; serial?: boolean } = {}) {
   const posts: Post[] = [];
   const markers: string[] = [];
   const calls = { n: 0 };
   const broken = new Set(opts.brokenServers ?? []);
   const holds = new Map<string, Promise<void>>();
+  // With `serial`, each server answers one request before it reads the next, as discord-mcpl does.
+  const lastAnswer = new Map<string, Promise<void>>();
   const connected = new Set<string>();
   let listener: ((e: TraceEvent) => void) | null = null;
   const timers: Array<{ fn: () => void; ms: number; due: number; cancelled: boolean }> = [];
@@ -43,8 +45,13 @@ function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?:
         const id = String(channelId);
         const server = id.slice(0, id.indexOf(':'));
         const absentAtCall = broken.has(server);
+        const before = lastAnswer.get(server);
+        let answered = () => {};
+        if (opts.serial && !absentAtCall) lastAnswer.set(server, new Promise((r) => { answered = r; }));
+        if (opts.serial && !absentAtCall) await before;
         const hold = holds.get(channelId);
         if (hold) { holds.delete(channelId); await hold; }
+        answered();
         if (absentAtCall) {
           const refusal = (opts.refusal ?? serverDown)(server, id);
           if (refusal === 'throw') throw new Error(`Server not found: ${server}`);
@@ -95,7 +102,7 @@ function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?:
   return { module, framework, ctx, emit, incoming, alert, settle, fireTimers, setTime, hold, posts, markers, markerWrites, timers, broken, connected, calls };
 }
 
-async function started(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?: string[]; refusal?: (server: string, channelId: string) => Refusal } = {}) {
+async function started(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?: string[]; refusal?: (server: string, channelId: string) => Refusal; serial?: boolean } = {}) {
   const h = harness(cfg, opts);
   await h.module.start(h.ctx);
   h.module.setFramework(h.framework as never);
@@ -250,6 +257,7 @@ describe('reactive replies', () => {
       h.setTime(40 * 60_000);
       h.broken.add('zulip');
       for (let i = 0; i < 3; i++) await h.incoming('zulip:ops');
+      expect(h.calls.n).toBe(4);
       h.broken.clear();
       h.alert('quota-spent-clear', 'ok');
       await h.settle();
@@ -327,9 +335,9 @@ describe('reactive replies', () => {
   });
 
   /** The channel was told, then its repeat was refused and the outage ended
-   *  with the chat server down: its recovery line is owed. */
-  async function owedAfterFailedRepeat() {
-    const h = await started();
+   *  with the chat server down: its recovery line waits for the reconnect. */
+  async function owedAfterFailedRepeat(opts: Parameters<typeof harness>[1] = {}) {
+    const h = await started({}, opts);
     h.alert('quota-spent', 'spent', { until: 60_000 });
     await h.incoming('zulip:dev');
     h.setTime(40 * 60_000);
@@ -337,7 +345,6 @@ describe('reactive replies', () => {
     await h.incoming('zulip:dev');
     h.alert('quota-spent-clear', 'ok');
     await h.settle();
-    expect(Object.keys(h.module.owedState())).toEqual(['zulip:dev']);
     const back = () => { h.broken.clear(); h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 }); };
     return { ...h, back, first: replyNoticeText('clerk', { kind: 'quota-spent', until: 60_000 }) };
   }
@@ -370,25 +377,204 @@ describe('reactive replies', () => {
     expect(h.posts.map((p) => p.text).slice(1)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' }), replyClearText('clerk')]);
   });
 
-  test('a recovery line owed after a failed repeat, slow to go out, holds up no notice parked elsewhere', async () => {
-    const h = await owedAfterFailedRepeat();
-    h.broken.add('discord');
+  test('a recovery line owed after a failed repeat is sent after the notices parked behind the same server', async () => {
+    const h = await started({ statusChannels: ['zulip:s1', 'zulip:s2'] }, { serial: true });
+    const status = (text: string) => ['zulip:s1', 'zulip:s2'].map((ch) => [ch, text]);
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.alert('quota-spent-clear', 'ok');
+    h.alert('credential-unsaved', 'unsaved');
+    await h.settle();
+    const before = h.posts.length;
+    h.broken.clear();
+    const release = h.hold('zulip:dev');
+    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+    await h.settle();
+    h.alert('credential-unsaved-clear', 'ok');
+    await h.settle();
+    release();
+    await h.settle();
+    expect(h.posts.slice(before).map((p) => [p.channelId, p.text])).toEqual([
+      ...status(statusClearText('clerk', 'quota-spent')),
+      ...status(statusNoticeText('clerk', { kind: 'credential-unsaved' })),
+      ['zulip:dev', replyClearText('clerk')],
+      ...status(statusClearText('clerk', 'credential-unsaved')),
+    ]);
+  });
+
+  test('a recovery line after a failed repeat waits for a notice under way elsewhere, and for its clear', async () => {
+    const h = await started({}, { serial: true, refusal: () => ({ error: 'timed out' }) });
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.broken.clear();
+    const release = h.hold('zulip:ops');
+    const notice = h.incoming('zulip:ops');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(h.calls.n).toBe(3);
+    release();
+    await notice;
+    await h.settle();
+    expect(h.posts.map((p) => [p.channelId, p.text]).slice(1)).toEqual([
+      ['zulip:ops', replyNoticeText('clerk', { kind: 'quota-spent', until: 60_000 })],
+      ['zulip:ops', replyClearText('clerk')],
+      ['zulip:dev', replyClearText('clerk')],
+    ]);
+  });
+
+  test('recovery lines after failed repeats go out one at a time, the next one not while a new outage is on', async () => {
+    const h = await started();
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    for (const ch of ['zulip:a', 'zulip:b']) await h.incoming(ch);
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    for (const ch of ['zulip:a', 'zulip:b']) await h.incoming(ch);
+    h.broken.clear();
+    const release = h.hold('zulip:a');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(h.calls.n).toBe(5);
     h.alert('hard-down', 'failing');
-    await h.incoming('discord:g:c');
+    release();
+    await h.settle();
+    expect(h.posts.slice(2).map((p) => [p.channelId, p.text])).toEqual([['zulip:a', replyClearText('clerk')]]);
     h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    await h.settle();
+    expect(h.posts.slice(3).map((p) => [p.channelId, p.text])).toEqual([['zulip:b', replyClearText('clerk')]]);
+  });
+
+  test('a recovery line waiting for others after failed repeats is not sent once a later outage was told and cleared', async () => {
+    const h = await started();
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    for (const ch of ['zulip:a', 'zulip:b']) await h.incoming(ch);
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    for (const ch of ['zulip:a', 'zulip:b']) await h.incoming(ch);
+    h.broken.clear();
+    const release = h.hold('zulip:a');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    h.alert('hard-down', 'failing');
+    await h.incoming('zulip:b');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    await h.settle();
+    release();
+    await h.settle();
+    expect(h.posts.slice(2).map((p) => [p.channelId, p.text])).toEqual([
+      ['zulip:b', replyNoticeText('clerk', { kind: 'hard-down' })],
+      ['zulip:b', replyClearText('clerk')],
+      ['zulip:a', replyClearText('clerk')],
+    ]);
+  });
+
+  test('a recovery line owed after a failed repeat waits for a second reconnect that comes during the first', async () => {
+    const h = await started({ statusChannels: ['discord:g:s', 'zulip:s'] });
+    for (const s of ['discord', 'zulip']) h.broken.add(s);
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    h.broken.delete('zulip');
+    await h.incoming('zulip:dev');
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.alert('credential-unsaved', 'unsaved');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    const before = h.posts.length;
+    const back = (serverId: string) => { h.broken.delete(serverId); h.emit({ type: 'mcpl:server-reconnected', serverId, attempts: 1 }); };
+    const release = h.hold('zulip:s');
+    back('zulip');
+    await h.settle();
+    back('discord');
+    release();
+    await h.settle();
+    expect(h.posts.slice(before).map((p) => p.channelId)).toEqual(['zulip:s', 'discord:g:s', 'zulip:dev']);
+  });
+
+  test('a recovery line owed after a failed repeat goes out with the next framework', async () => {
+    const h = await owedAfterFailedRepeat();
+    h.broken.clear();
+    h.module.setFramework(h.framework as never);
+    await h.settle();
+    expect(h.posts.map((p) => p.text)).toEqual([h.first, replyClearText('clerk')]);
+  });
+
+  test('a recovery line that fails for a channel whose last repeat went out is not sent a second time', async () => {
+    const h = await started({}, { refusal: () => ({ error: 'timed out' }) });
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    await h.incoming('zulip:dev');
+    h.broken.add('zulip');
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    h.broken.clear();
+    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+    await h.settle();
+    expect(h.calls.n).toBe(2);
+  });
+
+  test('a recovery line that gave way to a new outage is still sent when that one ends, though its notice failed', async () => {
+    const h = await started();
+    h.alert('hard-down', 'failing');
+    await h.incoming('zulip:dev');
+    h.broken.add('zulip');
+    h.emit({ type: 'inference:completed', agentName: 'clerk' });
+    await h.settle();
+    h.broken.clear();
+    h.alert('quota-spent', 'spent', { until: 60_000 });
+    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+    await h.settle();
+    h.setTime(40 * 60_000);
+    h.broken.add('zulip');
+    await h.incoming('zulip:dev');
+    h.broken.clear();
+    h.alert('quota-spent-clear', 'ok');
+    await h.settle();
+    expect(h.posts.map((p) => p.text)).toEqual([replyNoticeText('clerk', { kind: 'hard-down' }), replyClearText('clerk')]);
+  });
+
+  for (const reason of ['not-permitted', undefined]) {
+    test(`a recovery line owed after a failed repeat and refused again with ${reason ?? 'no reason'} is ${reason ? 'kept' : 'not sent twice'}`, async () => {
+      let refusal: Refusal | undefined;
+      const h = await owedAfterFailedRepeat({ refusal: (server, ch) => refusal ?? serverDown(server, ch) });
+      refusal = { error: 'no', ...(reason ? { reason } : {}) };
+      const reconnected = () => h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+      reconnected();
+      await h.settle();
+      expect(h.calls.n).toBe(4);
+      h.broken.clear();
+      reconnected();
+      reconnected();
+      await h.settle();
+      expect(h.posts.slice(1).map((p) => p.text)).toEqual(reason ? [replyClearText('clerk')] : []);
+    });
+  }
+
+  test("a notice that makes a channel's recovery line needless leaves the order of later ones as it was", async () => {
+    const h = await owedAfterFailedRepeat();
+    h.broken.clear();
+    h.alert('auth-rejected', 'rejected');
+    for (const ch of ['zulip:b', 'zulip:dev']) await h.incoming(ch);
+    h.broken.add('zulip');
+    h.alert('auth-rejected-clear', 'ok');
+    await h.settle();
+    const before = h.posts.length;
     const release = h.hold('zulip:dev');
     h.back();
     await h.settle();
-    h.broken.add('discord');
-    h.alert('hard-down', 'failing');
-    await h.incoming('discord:g:c');
-    h.broken.clear();
-    h.emit({ type: 'mcpl:server-reconnected', serverId: 'discord', attempts: 1 });
-    await h.settle();
-    expect(h.posts.slice(1)).toEqual([{ channelId: 'discord:g:c', text: replyNoticeText('clerk', { kind: 'hard-down' }), agentName: 'clerk' }]);
+    h.alert('quota-spent', 'spent', { until: 90 * 60_000 });
     release();
     await h.settle();
-    expect(h.posts.at(-1)).toMatchObject({ channelId: 'zulip:dev', text: replyClearText('clerk') });
+    await h.incoming('zulip:b');
+    expect(h.posts.slice(before).map((p) => [p.channelId, p.text])).toEqual([
+      ['zulip:b', replyClearText('clerk')],
+      ['zulip:dev', replyClearText('clerk')],
+      ['zulip:b', replyNoticeText('clerk', { kind: 'quota-spent', until: 90 * 60_000 })],
+    ]);
   });
 
   test('a recovery line owed after a failed repeat is not sent on top of the one for a later notice', async () => {
@@ -434,23 +620,22 @@ describe('reactive replies', () => {
   // `credential-unsaved` keeps one episode open throughout.
   for (const end of ['cleared', 'gave way to a status kind while its repeat was landing'] as const) {
     test(`a channel told of an outage that ${end} hears nothing of the next one's end`, async () => {
-      const h = await started();
+      const h = await started({ kinds: { 'auth-rejected': 'status' } });
       h.alert('credential-unsaved', 'unsaved');
-      h.alert('auth-rejected', 'rejected', { until: 60_000 });
+      h.alert('quota-spent', 'spent', { until: 60_000 });
       await h.incoming('zulip:dev');
       if (end === 'cleared') {
-        h.alert('auth-rejected-clear', 'ok');
+        h.alert('quota-spent-clear', 'ok');
       } else {
         h.setTime(40 * 60_000);
         const release = h.hold('zulip:dev');
         const repeat = h.incoming('zulip:dev');
-        h.alert('auth-rejected-clear', 'superseded by quota-unreadable');
-        h.alert('quota-unreadable', 'unreadable');
+        h.alert('quota-spent-clear', 'superseded by auth-rejected');
+        h.alert('auth-rejected', 'rejected');
         release();
         await repeat;
       }
       await h.settle();
-      expect(h.posts.at(-1)!.text).toBe(replyClearText('clerk'));
       const before = h.posts.length;
       h.alert('hard-down', 'failing');
       h.emit({ type: 'inference:completed', agentName: 'clerk' });
