@@ -366,40 +366,43 @@ host's own: a fleet child reports only what is at work when it is asked, so work
 that ended there just before doesn't hold the update. An extension that hangs, or
 always reports work, holds an armed restart or update until the host is stopped
 the ordinary way, the agent cancels it, or, for an update, a person's own Restart
-takes its place. A fleet child tells its parent's armed restart or update of its
-own extensions' work, as of its other work in flight, each time it is asked; work
-that starts there after it answered the last ask isn't waited for. For a plain
-armed restart, each round of asking waits up to 10 s including reconnect, less for a
-child that failed slowly before, as described below. An early answer can be stale by
-the time the parent decides. An update uses its separate quiesce and reply timeouts. A parent's
-`--exit-when-idle` doesn't ask its children, and an armed update doesn't ask those
-of a fleet module that an extension made from another copy of this package, though
-it tells them of the stop as below; an armed self-restart asks those too, where that
-copy has `runningChildren` and `requestSwitch`.
+takes its place. A fleet child tells its parent's armed restart or update of its own
+extensions' work, as of its other work in flight, each time it is asked; work that
+starts there after it answered the last ask isn't waited for. For a plain armed
+restart, each round of asking waits up to 10 s including reconnect, less for a child
+that failed slowly before, as described below. An early answer can be stale by the
+time the parent decides. An update uses its separate quiesce and reply timeouts. A
+parent's `--exit-when-idle` doesn't ask its children, and an armed update doesn't
+ask those of a fleet module that an extension made from another copy of this
+package, though it tells them of the stop as below; an armed self-restart asks those
+too, where that copy has `runningChildren` and `requestSwitch`.
 
 **How an armed self-restart asks its children.** As soon as this host itself is
-quiet, it sends each running child a `look` (§2.1), which holds nothing there. While a child says that anything is going there (a turn, a wake on its way
-to one, a background script, a subagent run, an operator's work, an extension's
-work), the restart waits, with no time limit, and asks again no sooner than 5 s
-later. It goes ahead once no child was at work at two looks at least 500 ms apart,
-with this host quiet throughout. A child that starts or becomes ready before the
-parent commits to shutdown is checked again, twice as well. A child still starting at
-that decision may be stopped by signal without a work check or stop claim.
+quiet, it sends each running child a `look` (§2.1), which holds nothing there. While
+a child says that anything is going there (a turn, a wake on its way to one, a
+background script, a subagent run, an operator's work, an extension's work), the
+restart waits, with no time limit, and asks again no sooner than 5 s later. It goes
+ahead once no child was at work at two looks at least 500 ms apart, with this host
+quiet throughout. A child that starts or becomes ready before the parent commits to
+shutdown is checked again, twice as well. A child still starting at that decision
+may be stopped by signal without a work check or stop claim.
 
 A child that doesn't answer doesn't hold the restart: one that can't be reached, one
 that says nothing for 10 s, or one of a release that doesn't know the request. It is
-still asked at each look. After one that took 250 ms or more to fail, the next look
-waits 250 ms for that child, in case its answer was lost. If it is silent then too, no
-look waits for it again for as long as this restart is armed, unless the child is
-started again or becomes ready. If it does answer that it is busy before the restart
-goes, that holds the restart as any busy child's answer does. But once such a child
-answers again, one that takes longer than the 500 ms between the two looks can still
-be stopped at its work. `headless.log` names a child that doesn't answer once
-for each armed restart and launch, and again if it was still starting then.
+still asked at each look. After one that took 250 ms or more to fail, each look
+waits at most 250 ms for that child, until it answers in that time that it is busy.
+Once it is silent for that time too, no look waits for it again for as long as this
+restart is armed, unless the child is started again or becomes ready. If it does
+answer that it is busy before the restart goes, that holds the restart as any busy
+child's answer does. But the last look doesn't wait for such a child, so work there
+that it hasn't answered for by then can be cut off. `headless.log` names a child
+that doesn't answer once for each armed restart and launch, and again if it was
+still starting then.
 
 With running children this host typically needs about a second of quiet, longer for
-slow answers. With no running children the 500 ms check is all. As an update's try does, a look connects again
-to a child whose socket another client took, which closes that client's connection.
+slow answers. With no running children the 500 ms check is all. As an update's try
+does, a look connects again to a child whose socket another client took, which
+closes that client's connection.
 
 When an armed self-restart, an armed update or `--exit-when-idle` goes ahead,
 the parent's `shutdown` says that the stop is claimed (`stopClaimed`, §2.1), and

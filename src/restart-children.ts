@@ -7,9 +7,10 @@ const CONFIRM_MS = 500;
  *  a busy child isn't asked at every poll, or at each new stretch of quiet. */
 const BUSY_RETRY_MS = 5_000;
 const ANSWER_MS = 10_000;
-/** How long a look waits for a child that failed to answer one: a second try,
- *  in case that answer was lost. A child silent then too is still asked, but
- *  not waited for again: it mustn't take up each stretch of quiet. */
+/** How long a look waits for a child that failed to answer one, in case only
+ *  that answer was lost, until it says in time that it is busy. A child silent
+ *  then too is still asked, but not waited for again: it mustn't take up each
+ *  stretch of quiet. */
 const SECOND_TRY_MS = 250;
 
 /** The children at work at the last look, which ended at `at`. Every look

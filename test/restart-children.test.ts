@@ -183,14 +183,14 @@ function timed(answer: (name: string, at: number) => { answer: Answer | null; af
   return {
     asked, waited, children,
     /** Polls every 100 ms. `quietSince` gives the stretch of quiet at a time, or null while this host is at work. */
-    async goesAt(quietSince: (at: number) => number | null, until: number): Promise<number | null> {
+    async goesAt(quietSince: (at: number) => number | null, until: number, request = REQUEST): Promise<number | null> {
       for (; clock < until; clock += 50) {
         for (const look of due.splice(0)) {
           if (look.at <= clock) look.settle(); else due.push(look);
         }
         await Bun.sleep(0);
         const quiet = quietSince(clock);
-        if (clock % 100 === 0 && quiet !== null && children.letGo(REQUEST, quiet)) return clock;
+        if (clock % 100 === 0 && quiet !== null && children.letGo(request, quiet)) return clock;
       }
       return null;
     },
@@ -250,6 +250,26 @@ test('a silent child that reports work while another child\'s answer is awaited,
     expect(await run.goesAt((at) => (at < 11_600 ? 1 : at < 20_000 ? null : 2), 24_000)).toBeNull();
     expect(run.waited.at(-1)!.names).toEqual(['kid', 'slow']);
   }
+});
+
+test('a silent child whose busy answer comes once the last look is over, before the next poll, still holds the restart', async () => {
+  const run = timed((_name, at) => (at < 20_000 ? { answer: null } : { answer: at < 20_400 ? IDLE : MID_TURN, after: 50 }), ['kid']);
+  expect(await run.goesAt((at) => (at < 11_600 ? 1 : at < 20_000 ? null : 2), 24_000)).toBeNull();
+  expect(run.waited[0]!.at).toBe(20_550);
+});
+
+test('a child whose first answer was lost, and that reports work at the second try, gets its 10 s anew', async () => {
+  const run = timed((_name, at) => (at < 5_000 ? { answer: null } : { answer: MID_TURN, after: at < 12_000 ? 50 : 2_000 }), ['kid']);
+  expect(await run.goesAt(() => 1, 40_000)).toBeNull();
+});
+
+test('a restart armed again gives a silent child its 10 s anew, and doesn\'t wait out the 5 s after an answer to the one before', async () => {
+  const silent = timed((_name, at) => (at < 11_600 ? { answer: null } : { answer: MID_TURN, after: 2_000 }), ['kid']);
+  expect(await silent.goesAt(() => 1, 11_600)).toBeNull();
+  expect(await silent.goesAt(() => 2, 30_000, 'armed again')).toBeNull();
+  const busy = timed((_name, at) => ({ answer: at < 2_000 ? MID_TURN : IDLE }), ['kid']);
+  expect(await busy.goesAt(() => 1, 2_000)).toBeNull();
+  expect(await busy.goesAt(() => 2, 30_000, 'armed again')).toBeLessThan(3_000);
 });
 
 test('a silent child that is started again gets its 10 s anew, so an answer that takes 2 s holds the restart', async () => {
