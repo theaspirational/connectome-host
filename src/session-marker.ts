@@ -9,7 +9,7 @@ export const SESSION_MARKER = /^--- session \d{4}-\d{2}-\d{2}T[\d:.]+Z ---$/;
 export function rolloverNotice(bytes: number, name = 'headless.log'): string {
   return `${name} rolled over at ${bytes} bytes; the lines before this are in ${name}.1`;
 }
-export const ROLLOVER_NOTICE = /((?:headless|tui-error|readline-error)\.log) rolled over at \d+ bytes; the lines before this are in \1\.1$/;
+export const ROLLOVER_NOTICE = / rolled over at \d+ bytes; the lines before this are in .+\.1$/;
 
 /** A session that opens with one of these began after a reopen: the path was
  *  gone (deleted, or moved by something other than the host), or the start

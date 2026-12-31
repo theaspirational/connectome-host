@@ -23,9 +23,9 @@ interface Receipt {
 
 const KILL_AFTER_MS = 45_000;
 
-async function spawnChild(mode: string, control: string, logSize?: number): Promise<{ stdout: string; code: number | null; signal: string | null; stderr: string; log: string; rolled: number | null }> {
+async function spawnChild(mode: string, control: string, logSize?: number): Promise<{ stdout: string; code: number | null; signal: string | null; stderr: string; log: string; rolled: number | null; mode: number | null }> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-shutdown-')));
-  if (logSize !== undefined) { writeFileSync(join(dir, 'tui-error.log'), ''); truncateSync(join(dir, 'tui-error.log'), logSize); }
+  if (logSize !== undefined) { writeFileSync(join(dir, 'tui-error.log'), '', { mode: 0o600 }); truncateSync(join(dir, 'tui-error.log'), logSize); }
   const child = spawn(process.execPath, [join(import.meta.dir, 'mock-tui-shutdown-child.ts'), mode, control], {
     cwd: dir, env: { ...process.env, DATA_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -41,7 +41,8 @@ async function spawnChild(mode: string, control: string, logSize?: number): Prom
     const { code, signal } = await closed;
     const logPath = join(dir, 'tui-error.log');
     return { stdout, code, signal, stderr, log: existsSync(logPath) ? readFileSync(logPath, 'utf8') : '',
-      rolled: existsSync(`${logPath}.1`) ? statSync(`${logPath}.1`).size : null };
+      rolled: existsSync(`${logPath}.1`) ? statSync(`${logPath}.1`).size : null,
+      mode: existsSync(logPath) ? statSync(logPath).mode & 0o777 : null };
   } finally {
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
@@ -180,8 +181,9 @@ for (const [when, size, notice] of [
   ['while it runs', LOG_MAX_BYTES - 1, 'the lines before this are in tui-error.log.1'],
 ] as const) {
   test(`a tui-error.log at the cap is rolled over by the TUI ${when}, and the TUI's last lines are in the new file`, async () => {
-    const { code, log, rolled } = await spawnChild('healthy', 'title-throws', size);
+    const { code, log, rolled, mode } = await spawnChild('healthy', 'title-throws', size);
     expect(rolled).toBeGreaterThanOrEqual(size);
+    expect(mode).toBe(0o600);
     expect(log.length).toBeLessThan(64 * 1024);
     expect(log).toContain(`${notice}\n`);
     expect(stoppingLines(log)).toEqual(['stopping: resetting the title failed (injected title write failure); the stop goes on']);

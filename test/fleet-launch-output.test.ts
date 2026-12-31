@@ -306,9 +306,11 @@ describe('a failed launch quotes the child\'s own output', () => {
     const { launch, log } = setup();
     await launch({ stderr: 'FIRST_LAUNCH\n', crashBeforeSocket: true });
     truncateSync(log, LOG_MAX_BYTES);
+    chmodSync(log, 0o600);
     const result = await launch({ stderr: 'SECOND_LAUNCH\n', crashBeforeSocket: true });
     expect(result.error).toEndWith(`\nThe child's output during this launch, from ${log}:\n${quoted(['SECOND_LAUNCH'])}`);
     expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES);
+    expect(statSync(log).mode & 0o777).toBe(0o600);
     expect(readFileSync(log, 'utf8')).toMatch(new RegExp(
       `^\\n--- launch .* ---\\nstartup\\.log was over ${LOG_MAX_BYTES} bytes and was moved to startup\\.log\\.1\\nSECOND_LAUNCH\\n$`));
     await launch({ stderr: 'THIRD_LAUNCH\n', crashBeforeSocket: true });

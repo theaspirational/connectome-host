@@ -25,7 +25,7 @@ const describe = (error: unknown): string => error instanceof Error ? error.mess
 
 export function openReadlineTerminal(dataDir: string, prompt: ShownPrompt): ReadlineTerminal {
   const logPath = join(dataDir, READLINE_LOG);
-  const rollover = rollOverAtOpen(logPath, 0o600);
+  const rollover = rollOverAtOpen(logPath);
   const stdoutWrite = process.stdout.write;
   const stderrWrite = process.stderr.write;
   const saved = { error: console.error, warn: console.warn, log: console.log, info: console.info, debug: console.debug };

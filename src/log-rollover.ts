@@ -1,4 +1,6 @@
-import { close, closeSync, fstatSync, open, openSync, renameSync, statSync, write, writeSync } from 'node:fs';
+import {
+  close, closeSync, fchmodSync, fchownSync, fstatSync, open, openSync, realpathSync, renameSync, statSync, write, writeSync, type Stats,
+} from 'node:fs';
 import { basename } from 'node:path';
 import { Writable } from 'node:stream';
 import { openedAnewNotice, rolloverNotice, sessionMarker } from './session-marker.js';
@@ -26,25 +28,65 @@ export function rollOverIfLarge(logPath: string, size?: number): 'moved' | 'gone
   }
 }
 
+/** The file a log's lines go to: a link there is followed, so that its target
+ *  is what moves, beside itself, and the link goes on naming the log. */
+export function logTarget(logPath: string): string {
+  try { return realpathSync(logPath); } catch { return logPath; }
+}
+
+/** Open the file that takes over from `old`. One made here gets that one's mode
+ *  and group, so no one reads it who couldn't read the old one; one that is
+ *  already there keeps its own. */
+function openAfter(path: string, old: Stats): number {
+  let mode = old.mode & 0o777;
+  let fd: number;
+  try {
+    fd = openSync(path, 'ax', 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    return openSync(path, 'a', mode);
+  }
+  try {
+    const made = fstatSync(fd);
+    // Where the group can't be given, its bits would go to another group.
+    if (made.gid !== old.gid) try { fchownSync(fd, made.uid, old.gid); } catch { mode &= 0o707; }
+    fchmodSync(fd, mode);
+  } catch {}
+  return fd;
+}
+
+/** Move a log past the cap aside and open its next file, whose descriptor is
+ *  returned. When that can't be opened, the log gets its name back. */
+function replaceIfLarge(target: string, size?: number): number | 'gone' | 'below' | Error {
+  const rolled = rollOverIfLarge(target, size);
+  if (rolled !== 'moved') return rolled;
+  try {
+    return openAfter(target, statSync(`${target}.1`));
+  } catch (err) {
+    try { renameSync(`${target}.1`, target); } catch {}
+    return err instanceof Error ? err : new Error(String(err));
+  }
+}
+
 /** Roll a log over, if it is due, before it is opened. `said` is the line
  *  its new run opens with to say so, or '' when there is nothing to say;
  *  `live` is the rollover from then on, for a log this process holds open. */
-export function rollOverAtOpen(logPath: string, mode?: number): { said: string; live: LiveRollover } {
-  const name = basename(logPath);
-  const rolled = rollOverIfLarge(logPath);
+export function rollOverAtOpen(logPath: string): { said: string; live: LiveRollover } {
+  const target = logTarget(logPath);
+  const name = basename(target);
+  const rolled = replaceIfLarge(target);
   if (rolled instanceof Error) {
     // Just tried and said: the next try is a MiB on, not at the first line.
     let size = LOG_MAX_BYTES;
-    try { size = statSync(logPath).size; } catch {}
+    try { size = statSync(target).size; } catch {}
     return {
       said: `${name} is over ${LOG_MAX_BYTES} bytes and couldn't be moved to ${name}.1: ${rolled.message}\n`,
-      live: liveRollover(logPath, mode, size + RETRY_STEP),
+      live: liveRollover(logPath, size + RETRY_STEP),
     };
   }
-  return {
-    said: rolled === 'moved' ? `${name} was over ${LOG_MAX_BYTES} bytes and was moved to ${name}.1\n` : '',
-    live: liveRollover(logPath, mode),
-  };
+  if (typeof rolled !== 'number') return { said: '', live: liveRollover(logPath) };
+  closeSync(rolled);
+  return { said: `${name} was over ${LOG_MAX_BYTES} bytes and was moved to ${name}.1\n`, live: liveRollover(logPath) };
 }
 
 /** Whether `logPath` is the open file. A stat that fails for another reason
@@ -69,34 +111,30 @@ type LiveRollover = (fd: number) => number;
  * `<name>.1`. A path that is no longer the open file (deleted, or moved by
  * something else) is opened anew and nothing is renamed.
  */
-function liveRollover(logPath: string, mode = 0o666, tryAt = LOG_MAX_BYTES): LiveRollover {
-  const name = basename(logPath);
+function liveRollover(logPath: string, tryAt = LOG_MAX_BYTES): LiveRollover {
   const say = (fd: number, text: string): void => {
     // The caller's own write follows, and meets and reports the same failure.
     try { writeSync(fd, text); } catch {}
   };
   return (fd) => {
-    const size = fstatSync(fd).size;
+    const current = fstatSync(fd);
+    const { size } = current;
     if (size < tryAt) return fd;
-    const rolled = isOpenFile(logPath, fd) ? rollOverIfLarge(logPath, size) : 'gone';
-    let failure = rolled instanceof Error ? rolled : null;
-    let next = fd;
-    if (!failure) {
-      try {
-        next = openSync(logPath, 'a', mode);
-      } catch (err) {
-        failure = err instanceof Error ? err : new Error(String(err));
-        // The open file gets its name back, so the next try starts from here again.
-        if (rolled === 'moved') try { renameSync(`${logPath}.1`, logPath); } catch {}
-      }
+    const target = logTarget(logPath);
+    const name = basename(target);
+    let next = isOpenFile(target, fd) ? replaceIfLarge(target, size) : 'gone';
+    let notice = rolloverNotice(size, name);
+    if (typeof next === 'string') {
+      notice = openedAnewNotice(basename(logPath));
+      try { next = openAfter(logPath, current); } catch (err) { next = err as Error; }
     }
-    if (failure) {
+    if (typeof next !== 'number') {
       tryAt = size + RETRY_STEP;
-      say(fd, `${name} is past ${LOG_MAX_BYTES} bytes and couldn't be rolled over to ${name}.1 (${failure.message}); trying again in ${RETRY_STEP} bytes\n`);
+      say(fd, `${name} is past ${LOG_MAX_BYTES} bytes and couldn't be rolled over to ${name}.1 (${next.message}); trying again in ${RETRY_STEP} bytes\n`);
       return fd;
     }
     tryAt = LOG_MAX_BYTES;
-    say(next, `\n${sessionMarker(new Date())}\n${rolled === 'moved' ? rolloverNotice(size, name) : openedAnewNotice(name)}\n`);
+    say(next, `\n${sessionMarker(new Date())}\n${notice}\n`);
     try { closeSync(fd); } catch {}
     return next;
   };
@@ -111,6 +149,7 @@ export function createLogStream(logPath: string, rollOver: LiveRollover): Writab
       open(logPath, 'a', (err, opened) => { if (!err) fd = opened; done(err); });
     },
     write(chunk: Buffer, _encoding, done) {
+      if (chunk.length === 0) { done(); return; }
       try { fd = rollOver(fd); } catch (err) { done(err as Error); return; }
       const from = (at: number): void => {
         write(fd, chunk, at, chunk.length - at, null, (err, wrote) => {

@@ -2869,11 +2869,8 @@ type StartupLog = (
  */
 function openStartupLog(path: string, header: string): { fd: number | null; log: StartupLog } {
   // Only here, before the open: a running child writes through the descriptor
-  // it inherited, which would follow the file to its new name. A link's target
-  // is what moves, beside itself, so the link goes on naming the log.
-  let target = path;
-  try { target = realpathSync(path); } catch { }
-  const rolledOver = rollOverAtOpen(target).said;
+  // it inherited, which would follow the file to its new name.
+  const rolledOver = rollOverAtOpen(path).said;
   let fd: number;
   try {
     fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NONBLOCK, 0o666);

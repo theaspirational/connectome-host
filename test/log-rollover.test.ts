@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
-  appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync,
-  writeFileSync,
+  appendFileSync, chmodSync, chownSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync,
+  symlinkSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -25,6 +25,8 @@ function growTo(path: string, size: number): void {
   truncateSync(path, size);
 }
 
+const modeOf = (path: string): number => statSync(path).mode & 0o777;
+
 const written = (stream: Writable, text: string) => new Promise<void>((resolve, reject) => {
   stream.write(text, (err) => { if (err) reject(err); else resolve(); });
 });
@@ -44,7 +46,7 @@ describe('a log about to be opened', () => {
     writeFileSync(`${log}.1`, 'older');
     growTo(log, LOG_MAX_BYTES);
     expect(rollOverAtOpen(log).said).toBe(MOVED('x.log'));
-    expect(existsSync(log)).toBe(false);
+    expect(statSync(log).size).toBe(0);
     expect(statSync(`${log}.1`).size).toBe(LOG_MAX_BYTES);
   });
 
@@ -96,9 +98,11 @@ describe('a log held open', () => {
       let fd = openSync(log, 'a');
       try {
         growTo(log, LOG_MAX_BYTES);
+        chmodSync(log, 0o600);
         if (other === undefined) unlinkSync(log);
-        else { renameSync(log, `${log}.moved`); writeFileSync(log, other); }
+        else { renameSync(log, `${log}.moved`); writeFileSync(log, other); chmodSync(log, 0o640); }
         fd = rollOver(fd);
+        expect(modeOf(log)).toBe(other === undefined ? 0o600 : 0o640);
         const text = readFileSync(log, 'utf8');
         expect(text).toStartWith(`${other ?? ''}\n--- session `);
         expect(text).toEndWith(' ---\ntui-error.log was gone (deleted, or moved by something other than the host) and was opened anew\n');
@@ -130,6 +134,74 @@ test('the TUI\'s log stream appends, and past the cap goes on in a new file, wit
   expect(readFileSync(log, 'utf8')).toEndWith('in tui-error.log.1\nthree\nfour\n');
 });
 
+test('an empty write to the TUI\'s log stream is no failure, and the lines after it are kept', async () => {
+  const log = join(tempDir(), 'tui-error.log');
+  const stream = createLogStream(log, rollOverAtOpen(log).live);
+  await written(stream, 'one\n');
+  await written(stream, '');
+  await written(stream, 'two\n');
+  await ended(stream);
+  expect(readFileSync(log, 'utf8')).toBe('one\ntwo\n');
+});
+
+describe('the file that takes a log\'s place', () => {
+  /** Roll a log over at a start, then live, and give each new file to `check`. */
+  function rollTwice(log: string, check: () => void): void {
+    truncateSync(log, LOG_MAX_BYTES);
+    const { said, live } = rollOverAtOpen(log);
+    expect(said).not.toBe('');
+    let fd = openSync(log, 'a');
+    try {
+      check();
+      truncateSync(log, LOG_MAX_BYTES);
+      fd = live(fd);
+      expect(statSync(log).size).toBeLessThan(1024);
+      check();
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  test('has the old one\'s mode, narrower or wider than the umask gives', () => {
+    const umask = process.umask(0o022);
+    try {
+      for (const mode of [0o600, 0o640, 0o664]) {
+        const log = join(tempDir(), 'tui-error.log');
+        writeFileSync(log, '');
+        chmodSync(log, mode);
+        rollTwice(log, () => { expect(modeOf(log)).toBe(mode); });
+      }
+    } finally {
+      process.umask(umask);
+    }
+  });
+
+  // Needs a second group this user is in, to give the log to.
+  const group = process.getgroups?.().find((gid) => gid !== process.getgid?.());
+  test.skipIf(group === undefined)('has the old one\'s group', () => {
+    const log = join(tempDir(), 'tui-error.log');
+    writeFileSync(log, '');
+    chownSync(log, process.getuid!(), group!);
+    chmodSync(log, 0o640);
+    rollTwice(log, () => {
+      expect(statSync(log).gid).toBe(group!);
+      expect(modeOf(log)).toBe(0o640);
+    });
+  });
+
+  test('is the target\'s when the log is a link, which stays', () => {
+    const log = join(tempDir(), 'tui-error.log');
+    const target = join(tempDir(), 'linked.log');
+    writeFileSync(target, '');
+    symlinkSync(target, log);
+    rollTwice(log, () => {
+      expect(lstatSync(log).isSymbolicLink()).toBe(true);
+      expect(statSync(`${target}.1`).size).toBe(LOG_MAX_BYTES);
+      expect(existsSync(`${log}.1`)).toBe(false);
+    });
+  });
+});
+
 test('the TUI\'s log stream reports a log it can\'t open as an error event, not a throw', async () => {
   const log = join(tempDir(), 'tui-error.log');
   mkdirSync(log);
@@ -141,6 +213,7 @@ test('the TUI\'s log stream reports a log it can\'t open as an error event, not 
 test('readline-error.log rolls over at a start and live, and stays its owner\'s alone', () => {
   const dir = tempDir();
   const log = join(dir, 'readline-error.log');
+  writeFileSync(log, '', { mode: 0o600 });
   growTo(log, LOG_MAX_BYTES);
   const terminal = openReadlineTerminal(dir, { showing: () => false, redraw: () => {} });
   let atStart = '', live = '';
@@ -157,14 +230,17 @@ test('readline-error.log rolls over at a start and live, and stays its owner\'s 
   expect(atStart).toEndWith(MOVED('readline-error.log'));
   expect(live).toMatch(ROLLED('readline-error.log'));
   expect(live).toEndWith('[gate] after\n');
-  expect(statSync(log).mode & 0o777).toBe(0o600);
+  expect(modeOf(log)).toBe(0o600);
   expect(readFileSync(`${log}.1`).subarray(0, 1024).toString()).toContain('[mcpl] before\n');
 });
 
-for (const [mode, name] of [['tui', 'tui-error.log'], ['readline', 'readline-error.log']] as const) {
-  test(`/bug reads ${name}.1 too after ${name} rolled over live, back to the run's marker`, () => {
+for (const [mode, name, linked] of [
+  ['tui', 'tui-error.log', false], ['readline', 'readline-error.log', false], ['tui', 'tui-error.log', true],
+] as const) {
+  test(`/bug reads ${name}.1 too after ${name}${linked ? ', a link,' : ''} rolled over live, back to the run's marker`, () => {
     const dir = tempDir();
     const log = join(dir, name);
+    if (linked) symlinkSync(join(tempDir(), 'linked.log'), log);
     const rollOver = rollOverAtOpen(log).live;
     writeFileSync(log, '\n--- session 2026-10-11T22:00:00.000Z ---\n[mcpl] older run\n');
     growTo(log, LOG_MAX_BYTES);

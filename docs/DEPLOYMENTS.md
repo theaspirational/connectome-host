@@ -264,8 +264,10 @@ under the working directory):
   first two do so at a start and while the host runs. `startup.log` does so only
   when the parent launches the child, since a running child keeps the file it
   was given: until its next launch, a child's `startup.log` can pass 64 MiB.
-  Leave these out of `logrotate` too: the host notices a file moved from under it
-  only once that file reaches 64 MiB.
+  The new file has the old one's mode and group, and where the log is a link, its
+  target is what moves. Leave these out of `logrotate` too: the TUI and readline
+  mode notice a file moved from under them only once it reaches 64 MiB, and a
+  running child never does.
 - **Inference failures** (agent-framework). When a turn's inference fails after
   its retries, the framework does three things. It prints
   `[inference-failed] agent=… consecutive=N type=… status=… code=…: <reason>`
