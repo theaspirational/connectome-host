@@ -24,11 +24,30 @@ have one implementation in Membrane. Authentication retries happen there only
 for HTTP 401, once per request, before any streamed output. A 403 is surfaced
 without forcing a token refresh.
 
+## Prompt cache across restarts
+
+The ChatGPT backend keys its prompt cache on the `session_id` header. Membrane
+builds it, and the same `prompt_cache_key`, from a base and a digest of that
+base, the request's instructions and its first input item. The host chooses the
+base once, at start: a digest of the data directory's absolute path and the
+recipe's `agent.name` (`agent` when it gives none; an import sidecar's name
+isn't used). A session switch doesn't change it.
+
+- A request with the same instructions and first input item has the same id
+  after a restart or a switch. Whether the backend still holds its cache is up
+  to the backend.
+- Requests that share both, in one session or two, share one id and so one
+  cache route; tools and later items aren't considered. This was already so
+  within one process.
+- Another path to the data directory, a symlink included, or another agent name
+  gives another base. Two hosts with the same path and name, such as containers
+  that both use `/data`, have the same base.
+
 ## Companion dependency
 
 The shared transport ships in `@animalabs/membrane` 0.5.85
 ([Membrane #74](https://github.com/antra-tess/membrane/pull/74), released
-2026-09-14). This host now depends on `^0.5.86`; agent-framework and
+2026-09-14). `package.json` names the release this host needs; agent-framework and
 context-manager resolve the same copy through their own caret ranges, so no
 override is needed and both lockfiles carry the registry package. During review
 the branch temporarily pinned the PR-branch commit as a git dependency; that

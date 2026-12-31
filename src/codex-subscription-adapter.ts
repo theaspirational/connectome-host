@@ -5,9 +5,10 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface, type Interface as ReadLineInterface } from 'node:readline';
 import { MembraneError, OpenAIResponsesAPIAdapter, type CredentialResolver } from '@animalabs/membrane';
 import type { CredentialSource } from './credential-state.js';
@@ -477,6 +478,13 @@ export interface CodexSubscriptionAdapterConfig extends CodexAppServerAuthConfig
   authProvider?: CodexAuthProvider;
   baseURL?: string;
   fastMode?: boolean;
+  /** Base of the prompt-cache id. Membrane's default is random per adapter. */
+  sessionId?: string;
+}
+
+/** The host's base for its prompt-cache ids: the same at every start of one agent on one data directory. */
+export function codexSessionId(dataDir: string, agentName: string): string {
+  return createHash('sha256').update(JSON.stringify([resolve(dataDir), agentName])).digest('hex').slice(0, 32);
 }
 
 export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
@@ -497,6 +505,7 @@ export class CodexSubscriptionAdapter extends OpenAIResponsesAPIAdapter {
       credentials,
       baseURL: config.baseURL ?? process.env.CODEX_BASE_URL,
       fastMode: config.fastMode,
+      sessionId: config.sessionId,
       onFastModeFallback: (tier) => console.warn(
         `[openai-codex] Fast mode requested, but the service returned tier "${tier}". ` +
         'The current account or backend did not apply Fast mode.',
