@@ -8,7 +8,9 @@ import { Membrane, MockAdapter, NativeFormatter } from '@animalabs/membrane';
 import { deprecatedSurfaceNotices, validateRecipe } from '../src/recipe.js';
 import { McplAdminModule } from '../src/modules/mcpl-admin-module.js';
 import { ObserversModule } from '../src/modules/observers-module.js';
+import { SettingsModule, SHARED_BY_ALL } from '../src/modules/settings-module.js';
 import { SubagentModule } from '../src/modules/subagent-module.js';
+import { SubscriptionGcModule } from '../src/modules/subscription-gc-module.js';
 import { buildMcplSnapshot } from '../src/web/panel-data.js';
 
 const schema = { type: 'object', properties: {} };
@@ -89,6 +91,39 @@ describe('where the host\'s tools are under agent-framework\'s host toolsets', (
     expect(names).toEqual(expect.arrayContaining(['toolsets--open', 'mcpl-admin--mcpl_list', 'observers--get', 'agent_settings']));
     expect(names).not.toContain('toolsets--act');
     expect(names).not.toContain('probe--util');
+  });
+});
+
+describe('the settings that every agent in the host shares (issue #80)', () => {
+  test('an agent that reaches agent_settings through the settings toolset is told so by each call, and by toolsets--look at the tool', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'host-toolsets-shared-'));
+    const fw = await AgentFramework.create({
+      storePath: join(tmp, 'store'),
+      membrane: new Membrane(new MockAdapter({ defaultResponse: 'ok' }), { formatter: new NativeFormatter() }),
+      agents: ['resident', 'guest'].map((name) => ({ name, model: 'mock', systemPrompt: name, maxTokens: 256 })),
+      modules: [new SettingsModule(), new SubscriptionGcModule()],
+    });
+    const call = async (agent: string, tool: string, input: Record<string, unknown>) => {
+      const { result } = await fw.puppetToolCall(agent, tool, input);
+      expect(result.isError ? result.error : undefined).toBeUndefined();
+      return result.data;
+    };
+    const act = (agent: string, args: Record<string, unknown>) => call(agent, 'toolsets--act', { tool: 'agent_settings', args });
+    const scopes = { reasoning_scope: SHARED_BY_ALL, channel_idle_scope: expect.stringContaining(SHARED_BY_ALL) };
+    try {
+      await call('guest', 'toolsets--open', { toolset: 'settings' });
+      await call('resident', 'toolsets--open', { toolset: 'settings' });
+      const set = { reasoning_effort: 'high', channel_idle_limits: { C1: 'off' } };
+      expect(await act('guest', { action: 'update', ...set })).toMatchObject({ ...set, ...scopes });
+      expect(await act('resident', { action: 'get' })).toMatchObject({ ...set, ...scopes });
+      expect(await act('resident', { action: 'reset', settings: ['reasoning_effort'] })).toMatchObject({ reasoning_effort: 'default', ...scopes });
+      expect(await act('guest', { action: 'get' })).toMatchObject({ reasoning_effort: 'default' });
+      const looked = JSON.stringify(await call('guest', 'toolsets--look', { tool: 'agent_settings' }));
+      expect(looked.split(SHARED_BY_ALL)).toHaveLength(6);
+    } finally {
+      await fw.stop().catch(() => {});
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, test, expect, spyOn } from 'bun:test';
+import { SHARED_BY_ALL } from '../src/modules/settings-module.js';
 import { SubscriptionGcModule } from '../src/modules/subscription-gc-module.js';
 import type { AgentFramework, ModuleContext, ProcessEvent, ProcessState } from '@animalabs/agent-framework';
 
@@ -94,6 +95,28 @@ describe('SubscriptionGcModule', () => {
     await m.stop();
   });
 
+  test("another agent's inference start clears the counts too, and the field, the answers and the close notice say so", async () => {
+    const m = new SubscriptionGcModule({ defaultLimitChars: 10 });
+    const { ctx, traceListeners } = mockCtx();
+    await m.start(ctx);
+    const ext = m.getAgentSettingsExtension();
+    await m.onProcess(ambient('c1', 'abcd'), PS);
+    traceListeners[0]({ type: 'inference:started', agentName: 'a-subagent' });
+    await m.onProcess(ambient('c1', 'abcd'), PS);
+    expect(ext.get('lena').channel_idle_counters).toEqual({ 'discord:g1:c1': 4 });
+    const r = await m.onProcess(ambient('c1', 'abcdefgh'), PS);
+    const since = 'since any agent in this host last started an inference';
+    for (const text of [
+      (ext.properties.channel_idle_limits as { description: string }).description,
+      ext.get('lena').channel_idle_scope,
+      JSON.stringify(r.addMessages),
+    ]) {
+      expect(text).toContain(since);
+      expect(text).not.toMatch(/your (last )?activation/);
+    }
+    await m.stop();
+  });
+
   test('"off" override disables auto-close; counters persist across restart', async () => {
     const m = new SubscriptionGcModule({ defaultLimitChars: 5 });
     const { ctx, toolCalls, getState } = mockCtx();
@@ -147,15 +170,18 @@ describe('agent_settings extension (channel_idle_limits)', () => {
     expect(ext.get('agent').channel_idle_limits).toEqual({ C1: 'off' });
   });
 
-  test('the limits are one set for every agent, and the field says so', async () => {
+  test('the limits are one set for every agent, and the field and every answer say so', async () => {
     const mod = new SubscriptionGcModule();
     await mod.start(mockCtx().ctx);
     const ext = mod.getAgentSettingsExtension();
     ext.update('a', { channel_idle_limits: { C1: 'off' } });
     expect(ext.get('b').channel_idle_limits).toEqual({ C1: 'off' });
-    ext.reset('b');
+    const reset = ext.reset('b');
     expect(ext.get('a').channel_idle_limits).toEqual({});
-    expect((ext.properties.channel_idle_limits as { description: string }).description).toContain('every agent in this host');
+    expect((ext.properties.channel_idle_limits as { description: string }).description).toContain(SHARED_BY_ALL);
+    for (const answer of [ext.get('a'), ext.update('a', { channel_idle_limits: {} }), reset]) {
+      expect(answer.channel_idle_scope).toStartWith(SHARED_BY_ALL);
+    }
     await mod.stop();
   });
 
@@ -176,6 +202,7 @@ describe('agent_settings extension (channel_idle_limits)', () => {
       channel_idle_counters: { 'discord:g1:c1': 3 },
       channel_idle_pinned: ['C9'],
       channel_idle_server: 'discord',
+      channel_idle_scope: `${SHARED_BY_ALL} The counters count since any agent in this host last started an inference.`,
     });
     await mod.stop();
   });

@@ -1,5 +1,5 @@
 import { describe, test, expect, spyOn } from 'bun:test';
-import { SettingsModule, type ReasoningEffort } from '../src/modules/settings-module.js';
+import { SettingsModule, SHARED_BY_ALL, type ReasoningEffort } from '../src/modules/settings-module.js';
 import { ModuleRegistry, type ModuleContext } from '@animalabs/agent-framework';
 import { JsStore } from '@animalabs/chronicle';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -325,15 +325,16 @@ describe('recipe effort baseline and explicit override across restarts', () => {
   });
 });
 
-test('the reasoning settings are one value for every agent, and each field says so', async () => {
+test('the reasoning settings are one value for every agent, and each field and get say so', async () => {
   const { ext } = await started();
   ext.update('a', { reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high' });
   expect(ext.get('b')).toEqual({
     reasoning_enabled: true, reasoning_budget_tokens: 4096, reasoning_display: 'omitted', reasoning_effort: 'high',
+    reasoning_scope: SHARED_BY_ALL,
   });
   ext.reset('b');
   expect(ext.get('a').reasoning_enabled).toBe(false);
   for (const key of ext.keys) {
-    expect([key, (ext.properties[key] as { description: string }).description]).toEqual([key, expect.stringContaining('every agent in this host')]);
+    expect([key, (ext.properties[key] as { description: string }).description]).toEqual([key, expect.stringContaining(SHARED_BY_ALL)]);
   }
 });

@@ -27,9 +27,11 @@ const OWN_TOOL_DESCRIPTION =
   'comes from, what it takes, how to change it in your settings file, and what your file changes at the host\'s next ' +
   'start. It changes nothing.';
 
-/** Ends each reasoning field's description: the settings aren't kept by agent (#80). */
-const SHARED =
-  ' One value for every agent in this host, subagents included: a change or reset by any of them applies to all.';
+/** Said of settings that aren't kept by agent (#80). A field's description is
+ *  seen only with the whole schema, which the built-in toolset doesn't list, so
+ *  the values an agent_settings call answers with say it too. */
+export const SHARED_BY_ALL =
+  'Shared by every agent in this host, subagents included: what one changes or resets changes for all.';
 
 export interface ReasoningSettings {
   enabled: boolean;
@@ -166,11 +168,11 @@ export class SettingsModule implements Module {
         reasoning_enabled: {
           type: 'boolean',
           description:
-            'Extended thinking (reasoning) on subsequent inference calls.' + SHARED,
+            'Extended thinking (reasoning) on subsequent inference calls. ' + SHARED_BY_ALL,
         },
         reasoning_budget_tokens: {
           type: 'number',
-          description: 'Token budget for thinking blocks (min 1024).' + SHARED,
+          description: 'Token budget for thinking blocks (min 1024). Stored, but not sent to the model. ' + SHARED_BY_ALL,
         },
         reasoning_display: {
           type: 'string',
@@ -182,21 +184,22 @@ export class SettingsModule implements Module {
             'sent back to you, you get your full reasoning, not the summary: this changes only what ' +
             'is recorded as readable text. On a model the host knows returns the notes you write ' +
             "between tool calls as thinking blocks, 'omitted' is sent as 'updates' through " +
-            "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text." + SHARED,
+            "Anthropic's API: your reasoning stays unrecorded, and those notes are kept as text. " +
+            'Used only while reasoning_enabled is on. ' + SHARED_BY_ALL,
         },
         reasoning_effort: {
           type: 'string',
           enum: [...REASONING_EFFORTS],
           description:
-            "How much effort goes into turns (thinking depth and overall token spend): " +
+            "How much effort each agent's turns get (thinking depth and overall token spend): " +
             "'low', 'medium', 'high', 'xhigh', 'max', or 'default' (the model's own default). " +
             'Takes effect on your next inference call and persists across restarts; reset restores the recipe effort. Changing it ' +
             'makes the next call re-read your whole context uncached (one-time cost). Levels your ' +
-            'model does not support are not sent. Memory compression is unaffected.' + SHARED,
+            'model does not support are not sent. Memory compression is unaffected. ' + SHARED_BY_ALL,
         },
       },
       keys: ['reasoning_enabled', 'reasoning_budget_tokens', 'reasoning_display', 'reasoning_effort'],
-      get: () => reasoningSettingsView(this.current().reasoning),
+      get: () => ({ ...reasoningSettingsView(this.current().reasoning), reasoning_scope: SHARED_BY_ALL }),
       update: (_agentName, patch) => {
         const { reasoning, effortOverride } = this.current();
         const next = { ...reasoning };

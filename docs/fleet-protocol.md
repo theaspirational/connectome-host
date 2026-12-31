@@ -660,7 +660,7 @@ the agent may launch any recipe. The object form:
     "autoRestart": false,             // default false
     "noteDirectMessages": false       // default false; true = note for the parent's agent what a person writes to this child (§4.8)
   }],
-  "allowedRecipes": ["recipes/*", "https://trusted.example.com/*"],
+  "allowedRecipes": ["recipes/scout.json", "https://trusted.example.com/scribe.json"],
   "childCommands": ["/newtopic"],     // default no limit; limits fleet--command to commands that read, and these (below)
   "defaultSubscription": ["*"],       // default ['*']
   "socketWaitTimeoutMs": 15000, "readyTimeoutMs": 10000,
@@ -680,16 +680,22 @@ lexical: a path through a symlink is another directory's path.
 
 **Trust.** Give the fleet tools only to an agent you'd trust with everything its
 children can do. `fleet--launch`, `fleet--send`, `fleet--command` and
-`fleet--relay` give it their authority, whatever its own `agent.allowedTools`
-and `agent.denyTools` say: a child runs under its own recipe's tools, in the
-parent's environment, and does what the parent's agent asks of it. A recipe also
-names commands to run, its MCP servers. To narrow
-that:
+`fleet--relay` give it their authority: its own `agent.allowedTools` and
+`agent.denyTools` don't follow a request into a child. A launch starts a host
+that inherits the parent's environment and runs the server commands its recipe
+names. A send or a relay can talk a child's agent into using its own tools. A
+command runs an operator's command there, `/puppet` included unless
+`childCommands` limits it. To narrow that:
 
 - `allowedRecipes` limits which recipes `fleet--launch` starts (below). It checks
   the path, not what the file holds, so keep the allowed files where the agent
-  can't write. Prefer whole paths: a trailing `*` compares only the start of the
-  path as given, so `recipes/*` also allows `recipes/../other.json`.
+  can't write. Prefer whole paths: a trailing `*` matches the start of the path,
+  as given or resolved, not a directory, so `recipes/*` also allows
+  `recipes/../other.json`. It doesn't limit the `dataDir` that the agent gives,
+  and a child runs the servers that a `mcpl-servers.agent.child.json` there
+  names. So an agent that can write files on this machine may still run commands
+  of its own through an allowed recipe: deny it `fleet--launch`, and declare the
+  children in `children`.
 - `childCommands` limits `fleet--command` (below).
 - `agent.denyTools` in the parent's recipe refuses its agent, subagents included,
   the fleet tools it names; in a child's recipe, it limits that child.

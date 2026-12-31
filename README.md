@@ -699,7 +699,7 @@ provider and [docs/subscription-transport.md](docs/subscription-transport.md).
 
 ### Anthropic effort
 
-For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. It and the other `reasoning_*` settings there are one set for every agent in the host, subagents included: a change by one agent applies to all of them. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
+For Anthropic streaming turns, `agent.thinking.effort` sets the recipe's baseline effort. It does so whether or not `agent.thinking.enabled` is on. `enabled` is still required, and can be `false`. An effort set explicitly with `agent_settings` overrides the recipe's effort until reset, from the point where it was set. Every agent in the host, subagents included, shares this effort and the other `reasoning_*` settings: what one changes or resets changes for all. `agent_settings` is in the agent's built-in `settings` toolset, or in its tool list if its `allowedTools` doesn't permit both `toolsets--open` and `toolsets--act`. A model that doesn't take the effort level gets none, and the model's default applies. Then stderr says so once for each model and level, in a `[reasoning-effort] <model> does not accept effort=<level> — not sent` line. Compression calls are unaffected. Other providers ignore the field: OpenAI recipes use `agent.responses.reasoningEffort`, below.
 
 ### OpenAI reasoning
 
@@ -1289,19 +1289,30 @@ Agents that start in the same folder still share:
 
 - **The Web UI's port,** 7340. A second host on the same one doesn't start: give
   each recipe its own `modules.webui.port`.
-- **The workspace's default `./input` and `./output`.** Name `mounts` in each
-  recipe. `/export` writes to `./output` all the same.
+- **The workspace's default `./input` and `./output`.** Set
+  `modules.workspace.mounts` in each recipe.
+- **The lessons export.** `/export`, `/quit` and a session switch write an
+  agent's lessons to `lessons-export.json` and `.md` in `./output`, wherever its
+  mounts are, over the last agent's.
 - **Files that a variable can move:** `sleep-privileged.json`
-  (`SLEEP_PRIVILEGED_FILE`), and `mcpl-servers.agent.json`, the servers an agent
-  deploys for itself (`MCPL_AGENT_OVERLAY_FILE`).
+  (`SLEEP_PRIVILEGED_FILE`), and `mcpl-servers.agent.json`
+  (`MCPL_AGENT_OVERLAY_FILE`), the servers an agent deployed or unloaded for
+  itself. Every host reads that one at start, with `modules.mcplAdmin` or not.
 - **The rest:** `.env`, `mcpl-servers.json`, `logs/failures.log`, and fleet
   children's default `./data/<name>`.
 
-To keep all of that apart, start each agent from a folder of its own.
+To keep these files apart, start each agent from a folder of its own. Two things
+still need care there:
+
+- **Web UIs** on one machine need a port each.
+- **A Claude login** with a refresh token (`ANTHROPIC_OAUTH_CREDENTIALS_FILE`):
+  one host's refresh can end the other's. Give each agent a login of its own.
 
 For one agent that launches and supervises the others, use a fleet
-([`docs/fleet-protocol.md`](docs/fleet-protocol.md)): its recipe gives each
-child's `dataDir`.
+([`docs/fleet-protocol.md`](docs/fleet-protocol.md)). Each child gets a data
+directory of its own, `./data/<name>` unless its entry sets `dataDir`, and an
+agent overlay in it. Children run in the parent's folder, so they share the rest
+of the list above.
 
 ## Web UI
 

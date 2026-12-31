@@ -9,6 +9,7 @@ import type {
   ToolCall,
   ToolResult,
 } from '@animalabs/agent-framework';
+import { SHARED_BY_ALL } from './settings-module.js';
 import { shown } from './shown.js';
 import { settingsRoute, unknownToolResult } from './unknown-tool.js';
 
@@ -32,6 +33,9 @@ interface GcState {
   pins: Record<string, true>;
   counters: Record<string, number>;
 }
+
+/** What clears the counters: every `inference:started`, whichever agent's. */
+const COUNTED_SINCE = 'any agent in this host last started an inference';
 
 const FLUSH_DEBOUNCE_MS = 2000;
 
@@ -211,14 +215,13 @@ export class SubscriptionGcModule implements Module {
             'a positive number of characters, "off" (never auto-close this ' +
             'channel), or "default"/null (clear the override). Channels not ' +
             `listed use the global default (${this.defaultLimitChars} chars of ` +
-            'ambient traffic between your activations before auto-close). ' +
+            `ambient traffic since ${COUNTED_SINCE}, before auto-close). ` +
             'Patches merge per entry; unmentioned channels are untouched. ' +
             'get also reports the read-only channel_idle_default, ' +
-            'channel_idle_counters (ambient chars since your last activation), ' +
+            `channel_idle_counters (ambient chars since ${COUNTED_SINCE}), ` +
             'and channel_idle_pinned (channels held open by a channel mode; ' +
             'not affected by update or reset — change the channel mode instead). ' +
-            'The limits and counters are one set for every agent in this host, subagents included: a change or reset by any of ' +
-            "them applies to all, and any agent's activation restarts the counters.",
+            SHARED_BY_ALL,
         },
       },
       keys: ['channel_idle_limits'],
@@ -290,6 +293,7 @@ export class SubscriptionGcModule implements Module {
       channel_idle_counters: { ...this.state.counters },
       channel_idle_pinned: Object.keys(this.state.pins),
       channel_idle_server: this.serverId,
+      channel_idle_scope: `${SHARED_BY_ALL} The counters count since ${COUNTED_SINCE}.`,
       ...(this.framework !== null && this.framework.listMcplServers().length > 0 && this.isInactive()
         ? {
             channel_idle_warning:
@@ -349,7 +353,7 @@ export class SubscriptionGcModule implements Module {
           'subscription-gc-close',
           this.ctx?.getAgents()[0]?.name ?? 'unknown',
           `subscription-gc auto-closed channel ${channelId} on server ${this.serverId} (over ${limit} ambient chars ` +
-          `since last activation${hasConfiguredLease ? ', configured per-channel budget' : ', default budget'}). ` +
+          `since ${COUNTED_SINCE}${hasConfiguredLease ? ', configured per-channel budget' : ', default budget'}). ` +
           `Restore: channel_open ${channelId}, or agent_settings channel_idle_limits.`,
           {
             channelId,
@@ -369,7 +373,7 @@ export class SubscriptionGcModule implements Module {
                   type: 'text',
                   text:
                     `[subscription-gc] Auto-closed channel ${channelId} on server ${this.serverId}: it emitted ` +
-                    `over ${limit} characters of ambient traffic since your last activation without ` +
+                    `over ${limit} characters of ambient traffic since ${COUNTED_SINCE}, without ` +
                     `engagement. Direct addresses there still reach you. Reopen with channel_open, ` +
                     `or raise/disable its limit via agent_settings (field channel_idle_limits); reach it with ` +
                     `${settingsRoute('agent_settings')}.`,

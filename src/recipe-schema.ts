@@ -1933,8 +1933,9 @@ const fleetShape = {
    *   - Literal exact match: `"recipes/miner.json"`
    *   - Single `"*"`: allow everything
    *   - Trailing `"*"` only (prefix match): `"recipes/*"` matches any path
-   *     under `recipes/`.  A mid-string `*` is rejected at validation time
-   *     — it would look like a glob but behave only as a literal.
+   *     that starts with `recipes/`, `recipes/../other.json` included.  A
+   *     mid-string `*` is rejected at validation time — it would look like a
+   *     glob but behave only as a literal.
    */
   allowedRecipes: listOf(textWhere('a recipe path, with a "*" only at its end (prefix match) or alone (allow all)',
     (p) => p === '*' || !p.includes('*') || p.indexOf('*') === p.length - 1), 'a list of strings').optional(),
@@ -2363,17 +2364,16 @@ const modulesShape = {
     takes('false or an object ({ url, token, ... })')).optional(),
   /**
    * Auto-unsubscribe noisy ambient channels. On by default. Per subscribed
-   * channel, the host counts ambient characters since the agent's last
-   * activation. A mention, a DM and an event tagged `chat:addressed` aren't
-   * ambient. When a channel crosses its limit before the next
-   * activation, it's auto-unsubscribed (delivery stops, and the surface starts
-   * tracking what's then missed). A channel the agent opened itself stays open
-   * unless a limit is configured for it, and a tuned-out channel is left alone.
-   * Counters reset on every activation — the agent sees all subscribed channels
-   * in context, compressed if large — and persist across restarts. The agent
-   * can override the per-channel limit at runtime via `agent_settings` (field
-   * `channel_idle_limits`). Limits and counters are one set for every agent in
-   * the host, and any agent's activation resets the counters.
+   * channel, the host counts ambient characters since any agent in it, a
+   * subagent included, last started an inference. A mention, a DM and an event
+   * tagged `chat:addressed` aren't ambient. When a channel crosses its limit
+   * before the next such start, it's auto-unsubscribed (delivery stops, and the
+   * surface starts tracking what's then missed). A channel the agent opened
+   * itself stays open unless a limit is configured for it, and a tuned-out
+   * channel is left alone.
+   * Each such start clears every channel's counter. Counters persist across
+   * restarts. An agent can override the per-channel limit at runtime via
+   * `agent_settings` (field `channel_idle_limits`), for every agent in the host.
    *
    * `false` disables entirely. `defaultLimitChars` sets the global default
    * (20000 if omitted). `serverId` names the one MCPL server that the module
