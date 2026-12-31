@@ -88,7 +88,7 @@ import { TtsRelayModule } from './modules/tts-relay-module.js';
 import { InstructionsModule } from './modules/instructions-module.js';
 import { applyAgentOverlay, operatorServers, composeMcplChildEnv, overlayWarnings, accessHomeRefusal, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { toolClassConfig } from './tool-lifecycle-config.js';
-import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, batchMcplLogNote } from './batch-mode.js';
+import { batchModeStartNotice, batchTeardownNotice, batchWebUiNotice, batchEchoLine, BATCH_MCPL_LOG_NOTE } from './batch-mode.js';
 import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.js';
 import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from './readline-terminal.js';
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
@@ -98,7 +98,7 @@ import { SessionManager, noStoreRefusal } from './session-manager.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
-import { hearStopSignals, endBySignal, type StopSignal, type StopSignals } from './stop-signals.js';
+import { hearStopSignals, type StopSignals } from './stop-signals.js';
 import { StartRefusal, currentForStart, releaseHere, type ReleaseHere } from './update/host.js';
 import { installCommandAt } from './update/install-command-name.js';
 import { childrenFilePath, trialPlaces } from './update/contract.js';
@@ -763,7 +763,7 @@ async function appendMcplLogLine(dir: string, serverId: string, timestamp: numbe
   }
 }
 
-/** The writes under way, for an exit that would drop them. */
+/** The writes under way, which a signal's end of the process would drop. */
 const mcplLogWrites = new Set<Promise<void>>();
 
 function setupMcplStderrLog(app: AppContext, storePath: string): void {
@@ -791,12 +791,14 @@ async function rotateIfNeeded(path: string, incomingBytes: number): Promise<void
   }
 }
 
-async function runPiped(app: AppContext, signals: StopSignals) {
+/** In readline mode, returns the signals heard, for the caller to finish. */
+async function runPiped(app: AppContext): Promise<StopSignals | undefined> {
   const { createInterface } = await import('node:readline');
   const { handleCommand } = await import('./commands.js');
 
   let say = (line: string): void => { console.error(line); };
   let endIfFinished = (): void => {};
+  let endInput = (): void => {};
   let atPrompt = false;
   let onAlert: ((event: Record<string, unknown>) => void) | null = null;
   const setup = app.recipe.modules?.setup === true;
@@ -825,7 +827,10 @@ async function runPiped(app: AppContext, signals: StopSignals) {
     if (!trimmed) return false;
     if (trimmed.startsWith('/')) {
       const result = handleCommand(trimmed, app, { lineByLine: true });
-      if (result.quit) return true;
+      if (result.quit) {
+        endInput();
+        return true;
+      }
       for (const l of result.lines) console.log(l.text);
       if (result.asyncWork) {
         try {
@@ -859,38 +864,34 @@ async function runPiped(app: AppContext, signals: StopSignals) {
 
   if (batch) {
     console.log(batchModeStartNotice());
-    const runLines = async (): Promise<void> => {
-      const lines: string[] = [];
-      const rl = createInterface({ input: process.stdin });
-      void signals.first.then(() => { rl.close(); });
-      for await (const line of rl) lines.push(line);
-      if (signals.heard()) return;
-      console.log(`Processing ${lines.length} commands...`);
-      for (const line of lines) {
-        console.log(`> ${batchEchoLine(line)}`);
-        if (await processLine(line) || signals.heard()) break;
-      }
-    };
-    await Promise.race([runLines(), signals.first]);
-    const cutBy = signals.heard();
+    const lines: string[] = [];
+    const rl = createInterface({ input: process.stdin });
+    for await (const line of rl) lines.push(line);
+    console.log(`Processing ${lines.length} commands...`);
+    for (const line of lines) {
+      console.log(`> ${batchEchoLine(line)}`);
+      if (await processLine(line)) break;
+    }
     app.stopping = true;
-    if (cutBy === null) console.log('Done.');
+    console.log('Done.');
     const serverIds = app.framework.listMcplServers().map((s) => s.id);
-    console.log(batchTeardownNotice(serverIds, cutBy));
-    // During a session switch the active session is already the next one. A directory made for its store would keep
-    // the next start from opening it.
-    const dir = mcplStderrLogDir(app.sessionManager.getStorePath(app.frameworkSessionId));
-    const now = Date.now();
-    await mkdir(dir, { recursive: true }).catch(() => {});
-    await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, batchMcplLogNote(cutBy))));
+    console.log(batchTeardownNotice(serverIds));
+    const session = app.sessionManager.getActiveSession();
+    if (session) {
+      const dir = mcplStderrLogDir(app.sessionManager.getStorePath(session.id));
+      const now = Date.now();
+      await mkdir(dir, { recursive: true }).catch(() => {});
+      await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, BATCH_MCPL_LOG_NOTE)));
+    }
     // The watcher is told while the framework stops: the report costs the stop no time.
     const told = stopBeacon();
     try { await stopFramework(app.framework); } finally { await told; }
     const webUiUrl = getWebUiModule(app.framework)?.listeningUrl();
-    if (webUiUrl && signals.heard() === null) console.log(batchWebUiNotice(webUiUrl));
+    if (webUiUrl) console.log(batchWebUiNotice(webUiUrl));
     return;
   }
 
+  const signals = hearStopSignals();
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
   shownPrompt.showing = () => atPrompt;
   shownPrompt.redraw = () => { rl.prompt(true); };
@@ -926,9 +927,11 @@ async function runPiped(app: AppContext, signals: StopSignals) {
     if (terminal.logging()) terminal.say(`Error log: ${terminal.logPath}`);
     let closed = false;
     rl.on('close', () => { closed = true; atPrompt = false; terminalAsker = null; turns.release(); });
-    // readline passes on its input's error, which hearStopSignals takes as the terminal's end.
-    rl.on('error', () => {});
+    // readline passes on its input's error, which hearStopSignals has already taken as a lost terminal's SIGHUP.
+    rl.on('error', (error) => { if (signals.heard() === null) throw error; });
     void signals.first.then(() => { rl.close(); });
+    // Closed at once, so that a line pasted after /quit isn't run.
+    endInput = () => { rl.close(); };
     if (setup) {
       terminalAsker = {
         ask: (name, purpose) => askHidden(rl, process.stdout, `${name} (${purpose}), typed hidden (Enter alone stores nothing)`),
@@ -942,8 +945,9 @@ async function runPiped(app: AppContext, signals: StopSignals) {
       atPrompt = true;
     };
     rl.on('line', async (line: string) => {
+      if (closed) return;
       atPrompt = false;
-      if (await processLine(line)) { rl.close(); return; }
+      await processLine(line);
       promptOrEnd();
     });
     if (setup) void opening('start').then(promptOrEnd);
@@ -952,12 +956,21 @@ async function runPiped(app: AppContext, signals: StopSignals) {
     app.stopping = true;
     console.log('\nShutting down...');
     const told = stopBeacon();
-    try { await stopFramework(app.framework); } finally {
+    try {
+      await stopFramework(app.framework);
+    } catch (error) {
+      if (signals.heard() === null) throw error;
+      terminal.say(`[host] stopping failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
       await told;
       await stopWebUiServer().catch((error: unknown) => {
-        terminal.say(`[webui] readline mode has ended, and closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
+        terminal.say(`[webui] closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+    // A switch under way stops the framework it has made.
+    if (app.switching) await app.switchSettled;
+    await Promise.all(mcplLogWrites);
+    return signals;
   } finally {
     onAlert = null;
     terminal.end();
@@ -1501,31 +1514,14 @@ async function main() {
       .notifyOpsAlert?.(kind, agentName, message, data);
   }
 
-  let endedBy: StopSignal | null = null;
-  let stopFailed = false;
+  let signals: StopSignals | undefined;
   try {
     if (headless) {
       const { runHeadless, endHeadlessLog } = await import('./headless.js');
       beforeFatalExit = endHeadlessLog;
       await runHeadless(app, process.argv.slice(2));
     } else if (noTui) {
-      const signals = hearStopSignals(batch);
-      let switchUnderWay: AppContext['switchSettled'];
-      void signals.first.then(() => { if (app.switching) switchUnderWay = app.switchSettled; });
-      try {
-        await runPiped(app, signals);
-      } catch (error) {
-        if (signals.heard() === null) throw error;
-        stopFailed = true;
-        console.error('Fatal error:', error);
-      }
-      endedBy = signals.heard();
-      if (endedBy !== null) {
-        // A switch under way stops the framework it has made.
-        if ((await switchUnderWay)?.madeStopFailed) stopFailed = true;
-        await Promise.all(mcplLogWrites);
-      }
-      signals.end();
+      signals = await runPiped(app);
     } else {
       const { runTui } = await import('./tui.js');
       try {
@@ -1540,13 +1536,7 @@ async function main() {
     credentials?.dispose();
     codexAdapter?.dispose();
   }
-  // A signal has to end the process, whatever is still open: a batch's stdin, or an extension's timer. A batch then
-  // ends by it, as a run cut short, even where its stop failed: a shell's loop would go on after an exit code. For the
-  // person at a prompt it's a /quit.
-  if (endedBy !== null) {
-    if (batch) endBySignal(endedBy);
-    process.exit(stopFailed ? 1 : 0);
-  }
+  signals?.finish();
 }
 
 main().catch(async (err) => {

@@ -30,6 +30,8 @@ export interface PipedOutput {
 
 export interface PipedTurns {
   onTrace(event: { type: string; [key: string]: unknown }): void;
+  /** One wait at a time: a later one takes the place of a wait still under
+   *  way, which then never settles. */
   waitForTurn(capMs?: number | null): Promise<void>;
   /** The host follows another framework, whose turns owe nothing to the
    *  failures counted so far, and a line waiting on the old one's turn is

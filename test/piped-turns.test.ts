@@ -94,6 +94,17 @@ describe('the wait for a line\'s turn', () => {
     expect(out).toEqual(['out:\n', 'out:\n']);
   });
 
+  test('a release ends the latest wait, and the wait whose place it took reports no cap', async () => {
+    const { turns, out } = setUp();
+    const first = turns.waitForTurn(10);
+    const second = turns.waitForTurn(10);
+    turns.release();
+    expect(await settled(second)).toBe(true);
+    expect(await settled(first)).toBe(false);
+    await Bun.sleep(30);
+    expect(out).toEqual([]);
+  });
+
   test('the cap ends it when nothing settles the turn, and says so', async () => {
     const { out, turns, emit } = setUp();
     const wait = turns.waitForTurn(300);

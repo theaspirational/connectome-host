@@ -2,35 +2,20 @@ import { readFileSync } from 'node:fs';
 
 const NUMBERS = { SIGTERM: 15, SIGINT: 2, SIGHUP: 1 } as const;
 
-/** How long a failed write to a pipe waits for the signal that may have ended the pipe's reader too. */
-const SIGNAL_GRACE_MS = 250;
+type StopSignal = keyof typeof NUMBERS;
 
-export type StopSignal = keyof typeof NUMBERS;
+/** Enough by default for a fleet child that has to be killed, 19 s, after a notice still going out, 6 s. */
+const STOP_LIMIT_MS = 30_000;
 
-/** Runs the process's exit handlers and ends it by `signal`, given back its default action, as though it had never been
- *  heard: a shell's loop goes on after a command that exits 130, and stops after one that SIGINT ended. Where the
- *  signal is ignored or still heard, the exit code is the one a shell reports for it. */
-export function endBySignal(signal: StopSignal): never {
-  process.once('exit', () => { process.kill(process.pid, signal); });
-  process.exit(128 + NUMBERS[signal]);
-}
-
-/** Whether the host was started with `signal` ignored, as `nohup` does with SIGHUP, and a script's shell with SIGINT for
- *  a job it runs in the background. Hearing the signal would undo that. Null where the host can't tell: only Linux
- *  says. */
-function startedIgnoring(signal: StopSignal): boolean | null {
+/** The stop signals the host can listen for. One it ignores, as `nohup` has it do with SIGHUP, isn't among them, since
+ *  a listener would undo that. Only Linux tells which those are; elsewhere every signal keeps its default effect. */
+function hearable(): StopSignal[] {
   try {
-    const mask = /^SigIgn:\s*([0-9a-f]+)$/m.exec(readFileSync('/proc/self/status', 'utf8'))?.[1];
-    return mask === undefined ? null : ((BigInt(`0x${mask}`) >> BigInt(NUMBERS[signal] - 1)) & 1n) === 1n;
+    const ignored = BigInt(`0x${/^SigIgn:\s*([0-9a-f]+)$/m.exec(readFileSync('/proc/self/status', 'utf8'))![1]}`);
+    return (Object.keys(NUMBERS) as StopSignal[]).filter((signal) => ((ignored >> BigInt(NUMBERS[signal] - 1)) & 1n) === 0n);
   } catch {
-    return null;
+    return [];
   }
-}
-
-/** Whether a host that may be meant to outlive its terminal, a batch or headless one, hears SIGHUP: only where it can
- *  tell that `nohup` didn't start it. */
-export function hearsHangup(): boolean {
-  return startedIgnoring('SIGHUP') === false;
 }
 
 export interface StopSignals {
@@ -38,28 +23,46 @@ export interface StopSignals {
   heard(): StopSignal | null;
   /** Resolves at the first signal. */
   first: Promise<void>;
-  /** Gives the signals back their default action, which ends the process. */
-  end(): void;
+  /** Stops listening, and ends the process by the signal heard, if any. */
+  finish(): void;
 }
 
-/** Hears SIGTERM, SIGINT and SIGHUP instead of letting them end the process. */
-export function hearStopSignals(batch: boolean): StopSignals {
+/** Hears stop signals instead of letting them end the process, until `finish`, which has to come within the limit once
+ *  one is heard. */
+export function hearStopSignals(): StopSignals {
+  const signals = hearable();
+  const streams = [process.stdin, process.stdout, process.stderr];
+  const terminals = signals.includes('SIGHUP') ? streams.filter((stream) => stream.isTTY) : [];
   let heard: StopSignal | null = null;
   let resolve!: () => void;
   const first = new Promise<void>((done) => { resolve = done; });
-  const hear = (signal: StopSignal): void => { heard ??= signal; resolve(); };
-  const signals = (Object.keys(NUMBERS) as StopSignal[])
-    .filter((signal) => batch && signal === 'SIGHUP' ? hearsHangup() : startedIgnoring(signal) !== true);
+
+  const hear = (signal: StopSignal): void => {
+    if (heard !== null) return;
+    heard = signal;
+    // The signal may have ended what the output goes to as well. Unheard, a failed write would cut the stop short.
+    for (const stream of streams) stream.on('error', () => {});
+    setTimeout(() => {
+      console.error(`[host] the stop hadn't finished ${STOP_LIMIT_MS / 1000} s after ${signal}, so the host ends without it`);
+      finish();
+    }, STOP_LIMIT_MS);
+    resolve();
+  };
+  // Once the terminal is gone, reading or writing it fails, perhaps before the SIGHUP is heard.
+  const lost = (): void => { hear('SIGHUP'); };
+
+  const finish = (): void => {
+    for (const signal of signals) process.off(signal, hear);
+    for (const terminal of terminals) terminal.off('error', lost);
+    if (heard === null) return;
+    const signal = heard;
+    // Last of the exit handlers, which kill the fleet children that are left. The code is for a signal that something
+    // else in the process still listens for.
+    process.once('exit', () => { process.kill(process.pid, signal); });
+    process.exit(128 + NUMBERS[signal]);
+  };
+
   for (const signal of signals) process.on(signal, hear);
-  // Once the terminal is gone, reading or writing it fails, perhaps before the SIGHUP is heard. Unheard, that error
-  // would end the process, so this one is heard for good.
-  for (const stream of [process.stdin, process.stdout, process.stderr]) {
-    if (stream.isTTY) stream.on('error', () => { hear('SIGHUP'); });
-  }
-  // Ctrl+C also ends what the output is piped to, and the failed write can come before the signal is heard. It mustn't
-  // cut the stop short. With no signal, it ends the process as an unheard error does.
-  for (const stream of [process.stdout, process.stderr]) {
-    if (!stream.isTTY) stream.on('error', (error) => { setTimeout(() => { if (heard === null) throw error; }, SIGNAL_GRACE_MS); });
-  }
-  return { heard: () => heard, first, end: () => { for (const signal of signals) process.off(signal, hear); } };
+  for (const terminal of terminals) terminal.on('error', lost);
+  return { heard: () => heard, first, finish };
 }

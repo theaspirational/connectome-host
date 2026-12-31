@@ -10,7 +10,7 @@ import {
   batchTeardownNotice,
   batchWebUiNotice,
   batchEchoLine,
-  batchMcplLogNote,
+  BATCH_MCPL_LOG_NOTE,
 } from '../src/batch-mode.js';
 import { PIPED_TURN_CAP_MS } from '../src/piped-turns.js';
 
@@ -203,33 +203,10 @@ describe('batch mode end to end', () => {
     const log = findFile(join(dir, 'data'), join('mcpl-stderr', 'fake.log'));
     expect(log).not.toBeNull();
     const text = readFileSync(log!, 'utf-8');
-    const note = text.indexOf(batchMcplLogNote());
+    const note = text.indexOf(BATCH_MCPL_LOG_NOTE);
     const closed = text.indexOf('[host] connection closed');
     expect(note).toBeGreaterThanOrEqual(0);
     expect(closed).toBeGreaterThan(note);
-  }, 60_000);
-
-  test("a signalled run logs what cut it short, then each server's close", async () => {
-    const { dir, recipePath } = setup(false);
-    const child = spawn(process.execPath, [INDEX_PATH, recipePath], {
-      cwd: dir, env: { ...process.env, DATA_DIR: join(dir, 'data') }, stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    child.stdout!.on('data', (c: Buffer) => { stdout += c.toString('utf-8'); });
-    child.stderr!.on('data', () => { });
-    const ended = new Promise<string | null>((r) => child.on('close', (_code, signal) => r(signal)));
-    try {
-      await waitFor(() => stdout.includes(batchModeStartNotice()), 30_000, 'the start notice');
-      child.kill('SIGTERM');
-      await waitFor(() => child.exitCode !== null || child.signalCode !== null, 30_000, 'the end');
-    } finally {
-      child.kill('SIGKILL');
-    }
-    expect(await ended).toBe('SIGTERM');
-    const text = readFileSync(findFile(join(dir, 'data'), join('mcpl-stderr', 'fake.log'))!, 'utf-8');
-    const note = text.indexOf(batchMcplLogNote('SIGTERM'));
-    expect(note).toBeGreaterThanOrEqual(0);
-    expect(text.indexOf('[host] connection closed')).toBeGreaterThan(note);
   }, 60_000);
 
   test("a /auth token line is echoed without its credential", async () => {
@@ -288,7 +265,7 @@ describe('batch mode end to end', () => {
     }
   }, 60_000);
 
-  test('a session switch the webui asked for, still stopping the old framework when the input ends, starts no framework, the webui is told the switch didn\'t finish, and the host starts again', async () => {
+  test('a session switch the webui asked for, still stopping the old framework when the input ends, starts no framework, and the webui is told the switch didn\'t finish', async () => {
     const { dir, recipePath } = setup(true, true);
     const child = spawn(process.execPath, [INDEX_PATH, recipePath], {
       cwd: dir, env: { ...process.env, DATA_DIR: join(dir, 'data') }, stdio: ['pipe', 'pipe', 'pipe'],
@@ -322,14 +299,6 @@ describe('batch mode end to end', () => {
     } finally {
       child.kill('SIGKILL');
       await exited;
-    }
-    const again = startBatch(dir, recipePath, '');
-    try {
-      await waitFor(() => again.out().includes('webui stays up') || again.child.exitCode !== null, 30_000, 'the next start');
-      expect(again.out()).toContain('webui stays up');
-    } finally {
-      again.child.kill('SIGKILL');
-      await again.exited;
     }
   }, 60_000);
 });
