@@ -89,6 +89,26 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     return this.inner.requiresNativeResponsesInput;
   }
 
+  get replaysAnthropicServerBlocks(): ProviderAdapter['replaysAnthropicServerBlocks'] {
+    return this.inner.replaysAnthropicServerBlocks;
+  }
+
+  get sendsSystemChanges(): ProviderAdapter['sendsSystemChanges'] {
+    return this.inner.sendsSystemChanges;
+  }
+
+  get sendsCacheMarkersOn(): ProviderAdapter['sendsCacheMarkersOn'] {
+    return this.inner.sendsCacheMarkersOn;
+  }
+
+  get reportsContentAlterations(): ProviderAdapter['reportsContentAlterations'] {
+    return this.inner.reportsContentAlterations;
+  }
+
+  get cacheReceiptBasis(): ProviderAdapter['cacheReceiptBasis'] {
+    return this.inner.cacheReceiptBasis;
+  }
+
   get toolResultImageMediaTypes(): ReadonlySet<string> | undefined {
     return (this.inner as ProviderAdapter & {
       readonly toolResultImageMediaTypes?: ReadonlySet<string>;

@@ -883,7 +883,8 @@ unknown-key warning, like those at the other levels.
   requests float a cache marker onto the newest message of each tool round,
   where membrane's default leaves it off. Placement is best-effort, and at
   the default 1h TTL on `anthropic` it pays off on turns with several tool
-  rounds and costs extra on short ones (`docs/DEPLOYMENTS.md`, the folding
+  rounds and costs extra on short ones. On `openrouter` a marker goes only on
+  a text block, so not on a tool result (`docs/DEPLOYMENTS.md`, the folding
   solver).
   Subagents float by default; `false` turns the float off for the resident
   and subagents alike, and leaving it out keeps membrane's default

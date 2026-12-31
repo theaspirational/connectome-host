@@ -910,8 +910,9 @@ const agentShape = {
    * kv-unified ones (membrane's `cm-owned` markers), so `true` matters only
    * for a kv-unified resident. Subagents never run kv-unified, so for them
    * only `false` changes anything: it turns their default float off. Floats
-   * land only on `anthropic` and `bedrock` with the native formatter and
-   * prompt caching on; placement is best-effort (docs/DEPLOYMENTS.md).
+   * land only on `anthropic`, `bedrock` and, on text blocks alone,
+   * `openrouter`, with the native formatter and prompt caching on; placement
+   * is best-effort (docs/DEPLOYMENTS.md).
    */
   floatingCacheMarker: trueOrFalse().optional(),
   /**
