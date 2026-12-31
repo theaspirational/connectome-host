@@ -809,21 +809,6 @@ standard `tool_calls` format, so the endpoint must support function calling
 for tool-using recipes. Provider-side prompt caching and cache accounting
 depend on what the endpoint reports.
 
-Some gateways need a header of their own on every request, such as OpenCode
-Go's `x-opencode-session`. `agent.extraHeaders` adds them:
-
-```json
-"extraHeaders": {
-  "x-opencode-session": "my-agent",
-  "x-tenant-key": "${TENANT_KEY}"
-}
-```
-
-Write a secret as `${VAR}`, so that it stays in `.env` and out of the recipe.
-The host sets `Authorization` (from `OPENAI_COMPATIBLE_API_KEY`) and
-`Content-Type` itself: a recipe that names either here is refused, and so is
-one that sets `extraHeaders` with any other provider.
-
 ### Other providers
 
 | `agent.provider` | Credentials | Notes |
@@ -836,6 +821,28 @@ one that sets `extraHeaders` with any other provider.
 Every provider's calls are logged to `$DATA_DIR/llm-calls.<iso>.jsonl`.
 `agent.formatter: "anthropic-xml"` with `agent.prefillUserMessage` reproduces
 classic prefill-style prompting for agents migrated from prefill-era bots.
+
+### Extra request headers
+
+Some gateways need a header of their own on every model request, such as
+OpenCode Go's `x-opencode-session`. `agent.extraHeaders` adds them, with
+provider `anthropic`, `openai-responses` or `openai-compatible`:
+
+```json
+"extraHeaders": {
+  "x-opencode-session": "my-agent",
+  "x-tenant-key": "${TENANT_KEY}"
+}
+```
+
+Write a secret as `${VAR}`, so that it stays in `.env` and out of the recipe.
+A recipe that sets `extraHeaders` with another provider is refused. So is one
+that names a header the host sets itself: `Authorization` or `Content-Type`,
+and with `anthropic` also `x-api-key` or `anthropic-beta` (list betas in
+`agent.anthropicBetas`). The headers go on model calls only, not on the host's
+other requests to a gateway, such as the Context tab's token count. With
+`ANTHROPIC_LOG=debug` in the environment, the Anthropic SDK prints them,
+values included.
 
 ### Mock provider
 

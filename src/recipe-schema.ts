@@ -153,7 +153,8 @@ const words: z.core.$ZodErrorMap = (issue) => {
 
 /**
  * Where the values that a load checks came from, so that its message prints
- * no value that came from the environment.
+ * no value that came from the environment. Of agent.extraHeaders, where a
+ * secret may stand written out, it prints only the kind, whatever the origin.
  * - `literal`: each value is the caller's own, and a message prints a string,
  *   a number, true, false or null as it is, and a list or an object by its kind.
  * - `authored`: `document` is the recipe as its author wrote it, before
@@ -184,6 +185,7 @@ function printed(value: unknown, path: readonly PropertyKey[], origin: RecipeOri
   if (value === undefined) return 'nothing';
   if (Array.isArray(value)) return value.length === 0 ? 'an empty list' : 'a list';
   if (value !== null && typeof value === 'object') return 'an object';
+  if (value !== null && path[0] === 'agent' && path[1] === 'extraHeaders') return KIND_WORDS[typeof value] ?? 'a value';
   if (typeof value !== 'string') return shown(value);
   if (origin.kind === 'resolved') return 'a string';
   if (origin.kind === 'authored') {
@@ -776,15 +778,22 @@ function httpUrl(text: string): boolean {
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+/** The providers whose membrane adapter takes headers from the host's configuration. */
+const EXTRA_HEADERS_PROVIDERS: readonly string[] = ['anthropic', 'openai-responses', 'openai-compatible'];
 const HOST_HEADERS: ReadonlyMap<string, string> = new Map([
-  ['authorization', 'the host builds it from OPENAI_COMPATIBLE_API_KEY, so put the key there'],
+  ['authorization', "the host builds it from the provider's credential, which belongs in the environment"],
   ['content-type', 'every request is JSON, and the host says so itself'],
+]);
+const ANTHROPIC_HOST_HEADERS: ReadonlyMap<string, string> = new Map([
+  ...HOST_HEADERS,
+  ['x-api-key', 'the host sends ANTHROPIC_API_KEY in it, so put the key there'],
+  ['anthropic-beta', 'the host builds it, so list betas in agent.anthropicBetas'],
 ]);
 
 /** What is wrong with one of agent.extraHeaders. It never quotes the value, which may be a secret. */
-function headerFault(name: string, value: string): string | undefined {
+function headerFault(provider: string, name: string, value: string): string | undefined {
   if (!HEADER_NAME.test(name)) return "isn't a valid HTTP header name";
-  const own = HOST_HEADERS.get(name.toLowerCase());
+  const own = (provider === 'anthropic' ? ANTHROPIC_HOST_HEADERS : HOST_HEADERS).get(name.toLowerCase());
   if (own !== undefined) return `can't be set there: ${own}`;
   return HEADER_VALUE.test(value) ? undefined : 'has a value that HTTP headers can\'t carry, such as one with a line break';
 }
@@ -823,10 +832,9 @@ const agentShape = {
   baseUrl: textWhere('an absolute http(s) URL', httpUrl).optional(),
   /**
    * Extra HTTP headers, name to value, on every model request, e.g. a routing
-   * or tenancy header that a gateway requires. Only with
-   * `provider: 'openai-compatible'`, rejected with any other provider. The
-   * host sets Authorization and Content-Type itself, so they are refused. A
-   * value may be a secret: write it as `${VAR}`, and don't print it.
+   * or tenancy header that a gateway requires. Rejected with a provider
+   * outside EXTRA_HEADERS_PROVIDERS, and so are the headers in HOST_HEADERS
+   * and ANTHROPIC_HOST_HEADERS. A value may be a secret: write it as `${VAR}`, and don't print it.
    */
   extraHeaders: mapOf(text(), 'an object of header names and values').optional(),
   /** Message formatter. 'native' (default) = structured user/assistant turns.
@@ -1104,13 +1112,14 @@ const agent: z.ZodType<AgentShape> = z.looseObject(agentShape, takes('an object'
           'other providers take their endpoint from ANTHROPIC_BASE_URL / OPENAI_BASE_URL / BEDROCK_BASE_URL / CODEX_BASE_URL / OPENROUTER_BASE_URL.'
         : undefined),
     rule<AgentShape>(['provider', 'extraHeaders'], (a) =>
-      a.provider !== 'openai-compatible' && a.extraHeaders !== undefined
-        ? ({ show }) => `Recipe agent.extraHeaders only applies to agent.provider 'openai-compatible' (got provider ${
-          a.provider === undefined ? '"anthropic"' : show('provider', a.provider)}).`
+      a.extraHeaders !== undefined && !EXTRA_HEADERS_PROVIDERS.includes(a.provider ?? 'anthropic')
+        ? ({ show }) => `Recipe agent.extraHeaders only applies to agent.provider ${listed(EXTRA_HEADERS_PROVIDERS)}, got ${show('provider', a.provider)}.`
         : undefined),
-    rule<AgentShape>(['extraHeaders'], (a) =>
-      Object.entries(a.extraHeaders ?? {}).flatMap(([name, value]) => {
-        const fault = headerFault(name, value);
+    rule<AgentShape>(['provider', 'extraHeaders'], (a) =>
+      Object.entries(a.extraHeaders ?? {}).flatMap(([name, value], i, all) => {
+        const fault = all.slice(0, i).some(([earlier]) => earlier.toLowerCase() === name.toLowerCase())
+          ? 'names the same header as an earlier key, since case doesn\'t count'
+          : headerFault(a.provider ?? 'anthropic', name, value);
         return fault === undefined ? [] : [() => `Recipe agent.extraHeaders: ${JSON.stringify(name)} ${fault}.`];
       })),
   );

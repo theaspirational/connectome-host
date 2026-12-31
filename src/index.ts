@@ -1237,11 +1237,13 @@ async function main() {
 
   const gateTelemetryDynamicHeaders = gateTelemetryHeaders(process.env, pendingDebtChunks, activeTurnTrigger);
 
+  const anthropicBetas = [...(anthropicCredentials ? ['oauth-2025-04-20'] : []), ...(recipe.agent.anthropicBetas ?? [])];
   const adapter = provider === 'openai-responses'
     ? new LoggingProviderAdapter(
         new OpenAIResponsesAPIAdapter({
           apiKey: config.openaiApiKey!,
           baseURL: process.env.OPENAI_BASE_URL || undefined,
+          extraHeaders: recipe.agent.extraHeaders,
         }),
         llmLogPath,
       )
@@ -1252,19 +1254,11 @@ async function main() {
       ?? (codexAdapter ? new LoggingProviderAdapter(codexAdapter, llmLogPath) : undefined)
       ?? new LoggingAnthropicAdapter(
         {
-          ...(anthropicCredentials
-            ? {
-                authToken: anthropicCredentials.tokenResolver(),
-                defaultHeaders: {
-                  'anthropic-beta': ['oauth-2025-04-20', ...(recipe.agent.anthropicBetas ?? [])].join(','),
-                },
-              }
-            : {
-                apiKey: config.apiKey!,
-                ...(recipe.agent.anthropicBetas?.length
-                  ? { defaultHeaders: { 'anthropic-beta': recipe.agent.anthropicBetas.join(',') } }
-                  : {}),
-              }),
+          ...(anthropicCredentials ? { authToken: anthropicCredentials.tokenResolver() } : { apiKey: config.apiKey! }),
+          defaultHeaders: {
+            ...recipe.agent.extraHeaders,
+            ...(anthropicBetas.length > 0 ? { 'anthropic-beta': anthropicBetas.join(',') } : {}),
+          },
           baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
           // Only with GATE_TELEMETRY=1 and ANTHROPIC_BASE_URL set, so the stamp
           // goes only to a gateway the operator has named, never to the

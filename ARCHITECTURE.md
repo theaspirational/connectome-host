@@ -161,13 +161,15 @@ decorator, so every call lands in `llm-calls.<iso>.jsonl`.
 | `openai-codex` | `CodexSubscriptionAdapter` | ChatGPT subscription via the Codex CLI's login (`CODEX_BINARY`, `CODEX_HOME`, `CODEX_BASE_URL`). `/fast` toggle; quota meter. |
 | `openai-responses` | membrane `OpenAIResponsesAPIAdapter` | `OPENAI_API_KEY`, `OPENAI_BASE_URL`. |
 | `openrouter` | membrane `OpenRouterAdapter` | `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL` for a gateway. |
-| `openai-compatible` | membrane `OpenAICompatibleAdapter` | `agent.baseUrl` (required), `OPENAI_COMPATIBLE_API_KEY` (optional; deliberately no fallback to `OPENAI_API_KEY`), `agent.extraHeaders` (optional). |
+| `openai-compatible` | membrane `OpenAICompatibleAdapter` | `agent.baseUrl` (required), `OPENAI_COMPATIBLE_API_KEY` (optional; deliberately no fallback to `OPENAI_API_KEY`). |
 | `mock` | membrane `MockAdapter` | none — echoes or returns a scripted reply; for zero-cost smoke runs. |
 
 The model is `MODEL`, else `agent.model`, else `claude-opus-4-6`
 (`gpt-5.4` for `openai-codex`). `agent.formatter: "anthropic-xml"` with
 `agent.prefillUserMessage` reproduces classic prefill-era prompting for
-migrated bots.
+migrated bots. `agent.extraHeaders` adds HTTP headers to model calls on
+`anthropic`, `openai-responses` and `openai-compatible`, whose adapters take
+them, and is refused on the rest.
 
 **Cost and quota.** `src/call-ledger.ts` keeps a content-free window of recent
 calls with a cache verdict per call (hit, first write, expired rewrite,
