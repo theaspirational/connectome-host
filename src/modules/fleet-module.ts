@@ -23,7 +23,7 @@ import { join, resolve, isAbsolute } from 'node:path';
 import { uptime } from 'node:os';
 import { type IncomingCommand, type WireEvent, type PanelResponseEvent, type UpdateResponseEvent, matchesSubscription } from './fleet-types.js';
 import type { SwitchRequest } from '../update/quiesce.js';
-import { loadRecipeDetailed } from '../recipe.js';
+import { declaresFleet, loadRecipeDetailed } from '../recipe.js';
 import { REDUCER_REQUIRED_EVENTS } from '../state/agent-tree-reducer.js';
 import { parseCommand } from '../command-name.js';
 import { AGENT_OVERLAY_FILE_ENV, AGENT_OVERLAY_FILE_NAME } from '../mcpl-config.js';
@@ -1264,12 +1264,12 @@ export class FleetModule implements Module {
       ? input.recipe
       : resolve(process.cwd(), input.recipe);
 
+    const dataDir = fleetChildDataDir(input);
+    const env = fleetChildEnv(process.env, input.env, this.config.timeZone, dataDir);
+
     try {
-      const childRecipe = (await loadRecipeDetailed(recipePath, { fetchSystemPrompt: false })).recipe;
-      const fleetField = childRecipe.modules?.fleet;
-      const declaresFleet = fleetField === true ||
-        (typeof fleetField === 'object' && fleetField !== null);
-      if (declaresFleet) {
+      const { recipe: childRecipe } = await loadRecipeDetailed(recipePath, { fetchSystemPrompt: false, env });
+      if (declaresFleet(childRecipe)) {
         return {
           success: false,
           isError: true,
@@ -1280,9 +1280,10 @@ export class FleetModule implements Module {
         };
       }
     } catch {
+      // The child loads the recipe itself: it says why it can't, and refuses
+      // a fleet module this host couldn't see. The error isn't passed on,
+      // since it can quote a value of the child's environment.
     }
-
-    const dataDir = fleetChildDataDir(input);
 
     const socketPath = join(dataDir, 'ipc.sock');
     const subscription = input.subscription ?? this.config.defaultSubscription;
@@ -1473,7 +1474,6 @@ export class FleetModule implements Module {
       `\n--- launch ${new Date().toISOString()} recipe=${recipePath} pid=parent:${process.pid} ---\n`);
 
     const gated = this.childrenFile !== null;
-    const env = fleetChildEnv(process.env, input.env, this.config.timeZone, dataDir);
     if (gated) env[FLEET_BEGIN_ENV] = 'line';
     let proc: ChildProcess | undefined;
     try {

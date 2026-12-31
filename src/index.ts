@@ -112,6 +112,7 @@ import {
   adaptiveThinkingRefusal,
   type Recipe,
   DEFAULT_RECIPE,
+  declaresFleet,
   envText,
   loadRecipeDetailed,
   saveRecipe,
@@ -204,7 +205,7 @@ interface AppContext {
   switchSession(id: string): Promise<boolean>;
 }
 
-async function resolveRecipe(): Promise<OperatorRecipe> {
+async function resolveRecipe(fleetChild: boolean): Promise<OperatorRecipe> {
   const { source, noRecipe } = parseRecipeArg(process.argv);
 
   if (noRecipe) {
@@ -224,6 +225,14 @@ async function resolveRecipe(): Promise<OperatorRecipe> {
     } catch (err) {
       console.error(`Failed to load recipe from ${source}:`, err instanceof Error ? err.message : err);
       process.exit(1);
+    }
+    // Its parent refuses such a recipe where it can load it. A fleet always
+    // gives its child a recipe, so no saved one needs this. Nothing of the
+    // recipe is quoted, since a value can come from the environment.
+    if (fleetChild && declaresFleet(loaded.recipe)) {
+      throw new StartRefusal("This host is a fleet child, and its recipe declares a 'fleet' module of its own, which a " +
+        "fleet child can't run, since nested fleets are not supported. Remove 'fleet' from that recipe's modules, then " +
+        'launch the child again.');
     }
     try {
       saveRecipe(config.dataDir, loaded.persistable);
@@ -978,6 +987,10 @@ async function main() {
   }
   startedWith = readHostVersions();
   const child = process.env[FLEET_CHILD_ENV] === '1' || process.env[FLEET_BEGIN_ENV] !== undefined;
+  // It says how this process was started, not one it starts: a host started
+  // from this one may run a fleet. (Bun.spawn without an `env` still passes it
+  // on, since Bun gives it the environment the process began with.)
+  delete process.env[FLEET_CHILD_ENV];
   await waitToBeListed();
   installHere = releaseHere();
   if (installHere !== null) armTrialLog(installHere);
@@ -1012,7 +1025,7 @@ async function main() {
   // after: what the last start kept, then what this start's read replaces,
   // and the fit is decided once on those, below, so a kept file can't refuse
   // a start that a read would have passed (and the read names what it did).
-  const operator = await resolveRecipe();
+  const operator = await resolveRecipe(child);
   const own = startOwnSettings(operator, config.dataDir);
   for (const line of own.log) console.log(line);
   const recipe = own.check.recipe;

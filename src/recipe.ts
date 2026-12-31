@@ -103,6 +103,12 @@ export function namesEnvReference(text: string): boolean {
   return new RegExp(ENV_REFERENCE).test(text);
 }
 
+/** Whether a recipe turns the fleet module on, which a fleet child's may not. */
+export function declaresFleet(recipe: Recipe): boolean {
+  const fleet = recipe.modules?.fleet;
+  return fleet === true || (typeof fleet === 'object' && fleet !== null);
+}
+
 export interface LoadedRecipe {
   recipe: Recipe;
   persistable: Record<string, unknown>;
@@ -112,7 +118,7 @@ export async function loadRecipe(source: string): Promise<Recipe> {
   return (await loadRecipeDetailed(source)).recipe;
 }
 
-export async function loadRecipeDetailed(source: string, options: { fetchSystemPrompt?: boolean } = {}): Promise<LoadedRecipe> {
+export async function loadRecipeDetailed(source: string, options: { fetchSystemPrompt?: boolean; env?: Record<string, string | undefined> } = {}): Promise<LoadedRecipe> {
   return loadRecipeDocument(await readRecipeDocument(source), source, options);
 }
 
