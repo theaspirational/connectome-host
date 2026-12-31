@@ -119,7 +119,7 @@ interface Session {
 }
 
 function startReadline(options: {
-  crash?: boolean; background?: boolean; env?: Record<string, string>; prepare?: (dir: string) => void; holdFirstStop?: boolean; webui?: boolean;
+  crash?: boolean; background?: boolean; env?: Record<string, string>; prepare?: (dir: string) => void; holdFirstStop?: boolean; webui?: boolean; wake?: object;
 } = {}): Session {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'readline-stderr-')));
   options.prepare?.(dir);
@@ -132,7 +132,7 @@ function startReadline(options: {
       name: 'agent', provider: 'mock', systemPrompt: 'You are a mock agent for offline host testing.',
       mock: { echoMode: false, defaultResponse: 'Hello there, person.', streamChunkSize: 4, streamChunkDelayMs: 40 },
     },
-    modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false,
+    modules: { subagents: false, lessons: false, retrieval: false, wake: options.wake ?? false, workspace: false,
       ...(options.webui ? { webui: { host: '127.0.0.1', port: 0 } } : {}) },
     extensions: { probe: { kind: 'module', path: extension, config: {
       crash: options.crash === true, background: options.background === true, ...(options.holdFirstStop ? { marks: dir } : {}),
@@ -288,7 +288,7 @@ for (const { how, prepare, on } of UNWRITABLE) {
   }, 120_000);
 }
 
-test('in readline mode, input that ends while a session switch is under way starts no framework once the host has begun to stop, and says the switch didn\'t finish', async () => {
+test('in readline mode, input that ends while a session switch is under way starts no framework once the host has begun to stop, and says the switch didn\'t finish and a message typed during it wasn\'t sent', async () => {
   const session = startReadline({ holdFirstStop: true });
   let ended = false;
   void session.exited.then(() => { ended = true; });
@@ -296,6 +296,8 @@ test('in readline mode, input that ends while a session switch is under way star
     await prompted(session);
     session.type('/session new later\r');
     await until(() => existsSync(join(session.dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework', session.screen);
+    session.type('typed during\r');
+    await until(() => session.lines().some((line) => line.includes('typed during')), 10_000, 'the typed line', session.screen);
     session.type('\x04');
     await until(() => session.lines().some((line) => line.includes('Shutting down...')), 30_000, 'the shutdown', session.screen);
     writeFileSync(join(session.dir, 'stop-go'), '');
@@ -303,31 +305,43 @@ test('in readline mode, input that ends while a session switch is under way star
     expect(existsSync(join(session.dir, 'started-2'))).toBe(false);
     expect(await session.exited).toBe(0);
     expect(session.lines().some((line) => line.includes('the switch didn\'t finish; the next start opens session later ['))).toBe(true);
+    expect(session.lines()).toContain('The host is stopping, so this message wasn\'t sent.');
   } finally {
     await session.close();
   }
 }, 120_000);
 
+/** A page on the session's webui, once it has its first welcome. */
+async function openPage(session: Session): Promise<{ switchTo(name: string): void; messages: string[]; welcomes(): number[]; close(): void }> {
+  const listening = () => /\[webui\] listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(session.screen())?.[1];
+  await until(() => listening() !== undefined, 30_000, 'the webui', session.screen);
+  const ws = new WebSocket(`${listening()!.replace(/^http/, 'ws')}/ws`);
+  const messages: string[] = [];
+  ws.onmessage = (event) => { messages.push(String(event.data)); };
+  const welcomes = () => messages.flatMap((text, at) => (JSON.parse(text).type === 'welcome' ? [at] : []));
+  await until(() => welcomes().length > 0, 30_000, 'the webui\'s welcome', session.screen);
+  return {
+    switchTo: (name) => { ws.send(JSON.stringify({ type: 'command', command: `/session new ${name}`, corrId: 'w1' })); },
+    messages, welcomes, close: () => { ws.close(); },
+  };
+}
+
+const SWITCHED_ELSEWHERE = 'Session switched (by another client):';
+
 test('in readline mode, a session switch the webui asked for is shown, and a message typed during it and one typed after it are answered in the new session', async () => {
   const session = startReadline({ holdFirstStop: true, webui: true });
-  let ws: WebSocket | undefined;
+  let page: Awaited<ReturnType<typeof openPage>> | undefined;
   try {
     await prompted(session);
-    const listening = () => /\[webui\] listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(session.screen())?.[1];
-    await until(() => listening() !== undefined, 30_000, 'the webui', session.screen);
-    ws = new WebSocket(`${listening()!.replace(/^http/, 'ws')}/ws`);
-    const messages: string[] = [];
-    ws.onmessage = (event) => { messages.push(String(event.data)); };
-    const welcomes = () => messages.flatMap((text, at) => (JSON.parse(text).type === 'welcome' ? [at] : []));
-    await until(() => welcomes().length > 0, 30_000, 'the webui\'s welcome', session.screen);
-    ws.send(JSON.stringify({ type: 'command', command: '/session new later', corrId: 'w1' }));
+    page = await openPage(session);
+    page.switchTo('later');
     await until(() => existsSync(join(session.dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework', session.screen);
     session.type('typed during\r');
     await until(() => session.lines().some((line) => line.includes('typed during')), 10_000, 'the typed line', session.screen);
     writeFileSync(join(session.dir, 'stop-go'), '');
     const answers = () => {
       const lines = session.lines();
-      const notice = lines.findIndex((line) => line.includes('Session switched (by another client): later'));
+      const notice = lines.findIndex((line) => line.includes(`${SWITCHED_ELSEWHERE} later`));
       return notice === -1 || lines.at(-1) !== '> ' ? 0 : lines.slice(notice).filter((line) => line.endsWith('person.')).length;
     };
     await until(() => answers() === 1, 30_000, 'the answer to the message typed during the switch', session.screen);
@@ -335,11 +349,35 @@ test('in readline mode, a session switch the webui asked for is shown, and a mes
     await until(() => answers() === 2, 30_000, 'the answer to the message typed after it', session.screen);
     // The page's second welcome is the new session's, and both messages come after it.
     for (const typed of ['typed during', 'typed after']) {
-      expect(messages.findIndex((text) => text.includes(typed))).toBeGreaterThan(welcomes()[1]!);
+      expect(page.messages.findIndex((text) => text.includes(typed))).toBeGreaterThan(page.welcomes()[1]!);
     }
-    ws.close();
+    // A switch typed here isn't another client's.
+    session.type('/session new own\r');
+    await until(() => session.lines().includes('Session switched.') && session.lines().at(-1) === '> ', 30_000, 'its own switch', session.screen);
+    expect(session.lines().filter((line) => line.includes(SWITCHED_ELSEWHERE))).toHaveLength(1);
   } finally {
-    ws?.close();
+    page?.close();
+    await session.close();
+  }
+}, 120_000);
+
+test('in readline mode, a session switch the webui asked for brings the prompt back from a message no turn answers', async () => {
+  const session = startReadline({
+    holdFirstStop: true, webui: true,
+    wake: { policies: [{ name: 'gated', match: { filter: { type: 'text', pattern: 'gated' } }, behavior: 'skip' }] },
+  });
+  let page: Awaited<ReturnType<typeof openPage>> | undefined;
+  try {
+    await prompted(session);
+    page = await openPage(session);
+    session.type('gated\r');
+    await until(() => page!.messages.some((text) => text.includes('message-appended') && text.includes('gated')), 30_000, 'the message to be stored', session.screen);
+    expect(session.lines().at(-1)).not.toBe('> ');
+    writeFileSync(join(session.dir, 'stop-go'), '');
+    page.switchTo('later');
+    await until(() => session.lines().some((line) => line.includes(`${SWITCHED_ELSEWHERE} later`)) && session.lines().at(-1) === '> ', 30_000, 'the notice and the prompt', session.screen);
+  } finally {
+    page?.close();
     await session.close();
   }
 }, 120_000);
