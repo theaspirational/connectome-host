@@ -40,7 +40,7 @@ import {
   symlinkSync, truncateSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { renamePath } from '../rename-path.js';
+import { renamePath } from './rename-path.js';
 import { syncPath } from '../sync-path.js';
 import { shellWord } from './install-command-name.js';
 

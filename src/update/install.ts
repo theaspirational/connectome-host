@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import {
   ContractError, copyLabelPath, installPaths, lastCopy, readCurrent, readJournal, readMark, releaseDir,
 } from './contract.js';
-import { renamePath } from '../rename-path.js';
+import { renamePath } from './rename-path.js';
 import { exists, syncPath } from './data-swap.js';
 import type { ReleaseHere } from './host.js';
 import { HOST_ENTRY, LAUNCHER, RELEASE_HOST } from './launcher.js';

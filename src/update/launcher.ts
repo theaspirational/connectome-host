@@ -13,7 +13,7 @@ import {
   type ChildrenFile, type CopyLabel, type GoBackList, type InstallRecord, type JournalLine, type LockRecord, type Mark,
   type PlaceKind,
 } from './contract.js';
-import { renamePath } from '../rename-path.js';
+import { renamePath } from './rename-path.js';
 import {
   PRIVATE_DIR_MODE, copyTree, drive, exists, keepFile, makeDirs, putFileBack, removeTree, replaceFile, sameContent,
   spaceTaken, syncEntries, syncPath, type FileKeep,

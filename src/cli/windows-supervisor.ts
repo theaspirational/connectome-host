@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from 'node:fs';
 import { connect, createServer, type Server } from 'node:net';
 import { delimiter, dirname, join } from 'node:path';
-import { renamePath } from '../rename-path.js';
+import { renamePath } from '../update/rename-path.js';
 import { RESTART_EXIT_CODE, SUPERVISED_ENV } from '../update/contract.js';
 import { readWindowsUnit } from './windows-unit.js';
 import { openSocket, type HostClient, type NoHost } from './host-socket.js';
