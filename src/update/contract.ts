@@ -478,7 +478,8 @@ export class ContractError extends Error {
 
 function pathSegment(value: unknown): value is string {
   return typeof value === 'string' && value !== '' && value !== '.' && value !== '..' &&
-    !value.includes('/') && !value.includes('\0') && !(process.platform === 'win32' && /[\\:]/.test(value)) && Buffer.byteLength(value) <= NAME_MAX;
+    !value.includes('/') && !value.includes('\0') &&
+    !(process.platform === 'win32' && /[\\:]/.test(value)) && Buffer.byteLength(value) <= NAME_MAX;
 }
 
 function segment(value: string, what: string): string {
