@@ -1304,8 +1304,9 @@ Agents that start in the same folder still share:
 - **The rest:** `.env`, `mcpl-servers.json`, `logs/failures.log`, and fleet
   children's default `./data/<name>`.
 
-To keep these files apart, start each agent from a folder of its own. Ports and
-logins still need care there:
+To keep these files apart, start each agent from a folder of its own, as
+`bun /path/to/connectome-host/src/index.ts <recipe>`. Ports and logins still
+need care there:
 
 - **Web UIs** on one machine need a port each.
 - **A Claude login** with a refresh token (`ANTHROPIC_OAUTH_CREDENTIALS_FILE`):

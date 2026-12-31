@@ -681,8 +681,8 @@ const thinkingShape = {
    * Fable and Mythos. */
   display: oneOf(['summarized', 'omitted']).optional(),
   /** Anthropic streaming effort baseline, independent of enabled. Explicit agent
-   * settings override it until reset, from the point where they were set;
-   * compression calls are unaffected. Other providers ignore this field;
+   * settings override it until reset, from the point where they were set, for
+   * every agent in the host; compression calls are unaffected. Other providers ignore this field;
    * OpenAI uses responses.reasoningEffort. */
   effort: oneOf(REASONING_EFFORTS).optional(),
 };
@@ -2365,7 +2365,7 @@ const modulesShape = {
   /**
    * Auto-unsubscribe noisy ambient channels. On by default. Per subscribed
    * channel, the host counts ambient characters since any agent in it, a
-   * subagent included, last started an inference. A mention, a DM and an event
+   * subagent included, last started a turn. A mention, a DM and an event
    * tagged `chat:addressed` aren't ambient. When a channel crosses its limit
    * before the next such start, it's auto-unsubscribed (delivery stops, and the
    * surface starts tracking what's then missed). A channel the agent opened

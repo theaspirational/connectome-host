@@ -5,8 +5,8 @@
   "host"` and, where subscription GC is on, `"channel_idle_scope": "host"`. The
   settings were already shared (#80).
 - The description of the channel idle counters, and the notice of an auto-closed
-  channel, say that any agent in the host clears the counters when it starts an
-  inference, as it does. They said "your last activation" (#80).
+  channel, say that any agent in the host clears the counters when it starts a
+  turn, as it does. They said "your last activation" (#80).
 - `agent_settings` says that the host stores `reasoning_budget_tokens` but
   doesn't use it, and that `reasoning_display` is used only while
   `reasoning_enabled` is on. Both were already so.

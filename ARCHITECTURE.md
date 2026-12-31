@@ -242,7 +242,7 @@ Built in `createFramework()`. Tools are exposed as `<module>--<tool>`.
 | `SettingsModule` | — | always | Adds reasoning controls to `agent_settings`, shared by every agent in the host; with `ownSettings`, the utility `settings--own` and the start's note about the resident's file. |
 | EventGate (framework) | `wake` | **on** | Per-session `config/gate.json`; `sleep`/`wake`, `wake_add_rule`/`wake_remove_rule`, `gate_status`, `event_tags`. See [`docs/ATTENTION-AND-GATING.md`](docs/ATTENTION-AND-GATING.md). |
 | `WorkspaceModule` (framework) | `workspace` | **on** | Mounted filesystem backed by Chronicle (`workspace--read/write/edit/ls/glob/grep/…`). Defaults: `input` (read-only `./input`), `products` (read-write `./output`). |
-| `SubscriptionGcModule` | `subscriptionGc` | **on** | Auto-closes channels whose ambient traffic since any agent in the host last started an inference exceeds a limit (20k chars). Every agent in the host shares its limits in `agent_settings`. |
+| `SubscriptionGcModule` | `subscriptionGc` | **on** | Auto-closes channels whose ambient traffic since any agent in the host last started a turn exceeds a limit (20k chars). Every agent in the host shares its limits in `agent_settings`. |
 | `ChannelModeModule` | `channelMode` | **on** with the gate | `channel-mode--set_channel_mode`: mentions-only ↔ debounced ambient. |
 | `HistoryModule` (framework) | `history` | off | `history--stats/extract/search/overview` over the agent's own uncompressed record. `history: { semantic: { url, … } }` adds `history--semantic_search` over a remote embed index, namespaced `<prefix>/<session id>` (`src/history-semantic.ts`). |
 | `InstructionsModule` | `instructions` | off | A shared living instructions file injected into every agent every turn. |

@@ -36,8 +36,9 @@ interface GcState {
   counters: Record<string, number>;
 }
 
-/** What clears every counter: each `inference:started`, whichever agent's. */
-const COUNTED_SINCE = 'any agent in this host last started an inference';
+/** What clears every counter: each `inference:started`, whichever agent's. A
+ *  streamed turn has one, at its start, however many model calls it makes. */
+const COUNTED_SINCE = 'any agent in this host last started a turn';
 
 const FLUSH_DEBOUNCE_MS = 2000;
 

@@ -170,7 +170,7 @@ describe('toolResultInlineMaxChars', () => {
     expect(JSON.parse(get)).toMatchObject({ ...defaults, ...rest });
     expect(JSON.parse(update)).toMatchObject({ ...reasoning, ...rest });
     expect(JSON.parse(resetOne)).toMatchObject({ ...reasoning, reasoning_effort: 'default', ...rest });
-    // The longest: 997 characters with agent-framework 0.38.0.
+    // The longest: 997 characters with this recipe and agent-framework 0.38.0.
     expect(JSON.parse(resetAll)).toMatchObject({ ...defaults, ...rest });
     // A refused update can have changed a shared setting, and its answer has no scope fields.
     expect(refused).toContain('Changed before the refusal: reasoning_display');

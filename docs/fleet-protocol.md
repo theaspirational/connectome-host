@@ -694,8 +694,10 @@ command runs an operator's command there, `/puppet` included unless
   `recipes/../other.json`. It doesn't limit the `dataDir` that the agent gives,
   and a child runs the servers that a `mcpl-servers.agent.child.json` there
   names. So an agent that can write files on this machine may still run commands
-  of its own through an allowed recipe: deny it `fleet--launch`, and declare the
-  children in `children`.
+  of its own through an allowed recipe. Against that, deny it `fleet--launch`,
+  declare the children in `children`, and keep their recipes and data directories
+  where it can't write: `fleet--restart` and every other start of a child read
+  both again.
 - `childCommands` limits `fleet--command` (below).
 - `agent.denyTools` in the parent's recipe refuses its agent, subagents included,
   the fleet tools it names; in a child's recipe, it limits that child.
