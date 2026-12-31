@@ -269,6 +269,7 @@ export class FleetModule implements Module {
   private connections = 0;
   private eventSubscribers = new Map<string, Set<FleetEventSubscription>>();
   private exitHandler: (() => void) | null = null;
+  private stopClaimed: () => boolean = () => false;
 
   constructor(config: FleetModuleConfig = {}) {
     this.monotonic = config.monotonic ?? (() => performance.now());
@@ -379,6 +380,12 @@ export class FleetModule implements Module {
    *  so the record of a child's spawn is synced at once. */
   setStoreSync(sync: () => void): void {
     this.storeSync = sync;
+  }
+
+  /** Asked as this host stops: whether the stop is one that sets its extensions'
+   *  `api.stopClaimed`, which its children's extensions then learn too. */
+  setStopClaimed(stopClaimed: () => boolean): void {
+    this.stopClaimed = stopClaimed;
   }
 
   private persistState(sync = false, list = false): string | null {
@@ -2721,7 +2728,8 @@ export class FleetModule implements Module {
 
     const leaderThere = proc === null && child.socket !== null;
     if (child.socket) {
-      try { this.sendToChild(child, { type: 'shutdown', graceful: true }); } catch { }
+      const stopClaimed = this.stopping && this.stopClaimed();
+      try { this.sendToChild(child, { type: 'shutdown', graceful: true, ...(stopClaimed ? { stopClaimed } : {}) }); } catch { }
     }
 
     const waitExit = (ms: number): Promise<boolean> =>

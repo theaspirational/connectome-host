@@ -294,6 +294,7 @@ async function createFramework(
   credentials: CredentialMonitor | null,
   subscriptionUnmetered: boolean,
   extensionRegistry: ExtensionRegistry,
+  extensionWork: ExtensionWork,
   onCleanupStopFailed?: () => void,
 ): Promise<AgentFramework> {
   const model = resolveModel(recipe);
@@ -679,6 +680,9 @@ agents: [agentConfig],
     if (fleetModule) {
       fleetModule.setStoreSync(() => framework.getStore().sync());
     }
+    // The recipe's fleet, or one that an extension registered.
+    const fleet = framework.getModule('fleet');
+    if (fleet instanceof FleetModule) fleet.setStopClaimed(() => extensionWork.stopClaimed);
 
     if (webUiModule) {
       (framework as unknown as Record<symbol, WebUiModule>)[webUiModuleSymbol] = webUiModule;
@@ -1377,7 +1381,7 @@ async function main() {
     stateFile: join(config.dataDir, 'thinking-binding.json'),
     route: `${provider} ${process.env.ANTHROPIC_BASE_URL ?? ''}`.trim(),
   });
-  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions);
+  const framework = await createFramework(membrane, storePath, recipe, agentName, settingsModule, callLedger, quotaMeter, credentials, !!codexGate, extensions, extensionWork);
 
   const app: AppContext = {
     framework,
@@ -1408,7 +1412,7 @@ async function main() {
           sessionManager.setActiveSession(id);
           const reloaded = await loadExtensions(recipe, extensionWork);
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
-            credentials, !!codexGate, reloaded, onCleanupStopFailed);
+            credentials, !!codexGate, reloaded, extensionWork, onCleanupStopFailed);
         },
         install: async (next) => {
           this.framework = next;

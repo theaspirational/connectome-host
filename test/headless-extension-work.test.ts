@@ -13,7 +13,7 @@ const EXTENSION = fileURLToPath(new URL('./fixtures/reporting-extension.ts', imp
 
 function start(
   reports: 'counter' | 'rejects' | 'nothing',
-  { modules, registers, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'notices'; prepare?: (dir: string) => void } = {},
+  { modules, registers, fleet, prepare }: { modules?: Record<string, unknown>; registers?: 'fleet' | 'notices'; fleet?: object; prepare?: (dir: string) => void } = {},
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'extension-work-')));
   prepare?.(dir);
@@ -22,7 +22,7 @@ function start(
     name: 'Extension work test',
     agent: { name: 'agent', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
     modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false, ...modules },
-    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers } } },
+    extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir, reports, registers, fleet } } },
   }));
   const host = Bun.spawn([process.execPath, INDEX, recipe, '--headless'], {
     cwd: dir, env: { ...process.env, DATA_DIR: dir, CONNECTOME_IDLE_STOP: '1' }, stdout: 'ignore', stderr: 'pipe',
@@ -68,6 +68,8 @@ function start(
     remove: (name: string) => rmSync(join(dir, name)),
     read: (name: string) => readFileSync(join(dir, name), 'utf8'),
     command: (command: string) => lineFrom('ipc.sock', { type: 'command', command, corrId: 'c1' }, (line) => line.type === 'command-done'),
+    kidRow: async () => String((await lineFrom('ipc.sock', { type: 'command', command: '/fleet list', corrId: 'k1' },
+      (line) => line.corrId === 'k1' && (line.type === 'command-done' || String(line.text).includes('kid ')))).text),
     finish: async () => {
       if (host.exitCode === null) host.kill('SIGKILL');
       await host.exited;
@@ -129,6 +131,51 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
     await run.finish();
   }
 }, 40_000);
+
+for (const { how, claimed, code, stop, byExtension } of [
+  { how: 'its parent\'s armed restart', claimed: true, code: 75, stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
+  { how: 'the armed restart of a parent whose extension registered the fleet', claimed: true, code: 75, byExtension: true,
+    stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
+  { how: 'its parent\'s ordinary stop', claimed: false, code: 0, stop: (run: ReturnType<typeof start>) => run.host.kill('SIGTERM') },
+  { how: 'a kill of it alone', claimed: false, code: null, stop: (run: ReturnType<typeof start>) => run.command('/fleet kill kid') },
+]) {
+  test(`a real fleet child stopped by ${how}: its extensions see stopClaimed ${claimed}${claimed ? ' and start nothing new' : ''}`, async () => {
+    const kid = (dir: string): string => join(dir, 'kid');
+    const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
+    const run = start('counter', {
+      ...(byExtension ? { registers: 'fleet' as const, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
+      prepare: (dir) => {
+        mkdirSync(kid(dir));
+        writeFileSync(join(dir, 'kid.json'), JSON.stringify({
+          name: 'Extension work child',
+          agent: { name: 'kid', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
+          modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+          extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir: kid(dir), reports: 'counter' } } },
+        }));
+      },
+    });
+    try {
+      await run.until('kid/load-1');
+      const ready = performance.now() + 10_000;
+      while (!/kid +ready/.test(await run.kidRow())) {
+        if (performance.now() > ready) throw new Error('the child never read ready');
+        await Bun.sleep(50);
+      }
+      if (!claimed) run.write('kid/release-late-1');
+      await stop(run);
+      await run.until('kid/stop-1');
+      if (code !== null) expect(await run.host.exited).toBe(code);
+      else expect(run.host.exitCode).toBeNull();
+      expect(run.read('kid/stop-1')).toBe(String(claimed));
+      expect([run.has('kid/late-1-turned-away'), run.has('kid/late-1-started')]).toEqual([claimed, !claimed]);
+    } finally {
+      // SIGKILL skips the parent's exit handler, which stops its child; a child that has stopped has no pid file.
+      const pid = run.has('kid/headless.pid') ? Number(run.read('kid/headless.pid')) : 0;
+      if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch { }
+      await run.finish();
+    }
+  }, 40_000);
+}
 
 test('work a session switch left running keeps the host busy, though the new load of its extension reports none', async () => {
   const run = start('counter');

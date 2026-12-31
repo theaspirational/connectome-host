@@ -25,8 +25,10 @@ export type IncomingCommand =
    *  records the move, rollback, undo, redo or nudge it makes as the fleet's,
    *  and without it as the headless socket's. */
   | { type: 'command'; command: string; corrId?: string; typed?: string; from?: 'fleet' }
-  /** Shut down; `graceful: false` changes only the reason `lifecycle:exiting` gives. */
-  | { type: 'shutdown'; graceful?: boolean }
+  /** Shut down; `graceful: false` changes only the reason `lifecycle:exiting` gives.
+   *  `stopClaimed: true` is a parent's own stop that set its extensions'
+   *  `api.stopClaimed`: the child sets it for its extensions too. */
+  | { type: 'shutdown'; graceful?: boolean; stopClaimed?: boolean }
   /** Request a state snapshot. The child responds with a single 'snapshot'
    *  event carrying the full agent tree, exempt from subscription filtering.
    *  Used as a recovery verb (TUI cold start, reconnect, after restart) —

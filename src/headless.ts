@@ -789,6 +789,7 @@ export async function runHeadless(
         return;
       }
       case 'shutdown': {
+        if (cmd.stopClaimed === true) extensionWork.stopClaimed = true;
         await gracefulShutdown(cmd.graceful === false ? 'shutdown:immediate' : 'shutdown:graceful');
         return;
       }
