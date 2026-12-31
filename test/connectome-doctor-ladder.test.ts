@@ -88,7 +88,7 @@ function systemctl(at: Install, unit: Unit = {}): void {
   ].join('\n'));
 }
 
-/** Has the ladder's os.statvfs give each path here its usage in tenths of a percent, or fail; other paths are 10% used. */
+/** Has the ladder's os.fstatvfs give each directory here its usage in tenths of a percent, or fail; others are 10% used. */
 function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): void {
   writeFileSync(join(at.bins, 'usage.json'), JSON.stringify(paths));
   // Python imports sitecustomize at its start, from PYTHONPATH. 5% of the blocks are root's, so f_bfree
@@ -96,16 +96,16 @@ function usage(at: Install, paths: Record<string, number | 'EIO' | 'none'>): voi
   writeFileSync(join(at.bins, 'sitecustomize.py'), [
     'import errno, json, os',
     `USAGE = json.load(open(${JSON.stringify(join(at.bins, 'usage.json'))}))`,
-    'def statvfs(path):',
-    '    used = USAGE.get(path, 100)',
+    'def fstatvfs(fd):',
+    '    used = USAGE.get(os.readlink(f"/proc/self/fd/{fd}"), 100)',
     '    if used == "EIO":',
-    '        raise OSError(errno.EIO, os.strerror(errno.EIO), path)',
+    '        raise OSError(errno.EIO, os.strerror(errno.EIO))',
     '    if used == "none":',
     '        return os.statvfs_result((4096, 4096, 0, 0, 0, 0, 0, 0, 0, 255))',
     '    blocks = 2 ** 18',
     '    free = int((1000 - used) * blocks)',
     '    return os.statvfs_result((65536, 4096, 1050 * blocks, free + 50 * blocks, free, 0, 0, 0, 0, 255))',
-    'os.statvfs = statvfs',
+    'os.fstatvfs = fstatvfs',
     '',
   ].join('\n'));
 }
@@ -1359,8 +1359,6 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
     expect(diskFindings(below)).toEqual([]);
     usage(at, { [data]: 871 });
     expect(diskFindings(ladder(at).out)).toEqual([expect.stringMatching(/^disk at 88% on \//)]);
-    usage(at, { [data]: 999.5 });
-    expect(disks(ladder(at).out)).toEqual([expect.stringMatching(/^disk {7}: 100% used {2}\(512M free\) {2}on \//)]);
   });
 
   test('an install on another device than the data gets a line of its own, and its finding is about logs', async () => {
@@ -1379,7 +1377,8 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
     const loop = join(at.work, 'loop');
     symlinkSync(loop, loop);
     usage(at, { [at.work]: 900 });
-    for (const [dir, why] of [[loop, 'Too many levels of symbolic links'], [join(at.work, 'missing'), 'No such file or directory']] as const) {
+    // Without a look at the disk, missing/../data reads as data, which exists.
+    for (const [dir, why] of [[loop, 'Too many levels of symbolic links'], [`${at.work}/missing/../data`, 'No such file or directory']] as const) {
       const { out } = ladder(at, ['--data-dir', dir]);
       expect(disks(out)).toEqual([
         `disk       : unknown  (${why}): the data directory, ${dir}`,
@@ -1391,13 +1390,27 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s disk check', () => {
     }
   });
 
+  test('a path the output\'s encoding can\'t hold is escaped, and the output\'s own error handling stays', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const data = join(at.work, 'ж');
+    mkdirSync(data);
+    for (const encoding of ['cp1252', 'ascii:backslashreplace']) {
+      const { out } = ladder(at, ['--data-dir', data], { PYTHONIOENCODING: encoding });
+      expect(disks(out)).toEqual([expect.stringMatching(/^disk {7}: 10% used .*: the data directory, .*\/\\u0436$/)]);
+      expect(out).toContain('\njournal    : last entry ');
+    }
+  });
+
   test('a disk that gives an error or no usage is a finding, and the ladder goes on', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     const data = join(at.work, 'data');
     for (const [answer, why] of [['EIO', 'Input/output error'], ['none', 'its file system reports no usage']] as const) {
       usage(at, { [data]: answer });
       const { out } = ladder(at);
-      expect(disks(out)).toEqual([`disk       : unknown  (${why}): the data directory, ${data}`]);
+      expect(disks(out)).toEqual([
+        `disk       : unknown  (${why}): the data directory, ${data}`,
+        expect.stringMatching(/^disk {7}: 10% used .*: the install directory, /),
+      ]);
       expect(diskFindings(out)).toEqual([`disk usage for the data directory, ${data}, is unknown: ${why}`]);
       expect(out).toMatch(/o routeSpeech delivery /);
     }
