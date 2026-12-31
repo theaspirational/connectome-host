@@ -191,7 +191,7 @@ function MessageRow(props: {
           <Show when={props.canSuppress}>
             <button
               type="button"
-              class={`px-1.5 py-0.5 rounded border text-[10px] font-mono leading-tight shadow touch:min-w-20 ${props.selected ? 'bg-rose-900/70 border-rose-700 text-rose-100' : 'bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-rose-700 hover:text-rose-200'}`}
+              class={`px-1.5 py-0.5 rounded border text-[10px] font-mono leading-tight shadow touch:min-w-[calc(11ch+1rem)] ${props.selected ? 'bg-rose-900/70 border-rose-700 text-rose-100' : 'bg-neutral-900/95 border-neutral-700 text-neutral-400 hover:border-rose-700 hover:text-rose-200'}`}
               title={props.selecting ? (props.selected ? 'deselect' : 'select for suppression') : 'suppress: select this message (and more), then confirm in the bar below'}
               onClick={props.onSelect}
             >{props.selected ? '✓ selected' : props.selecting ? '⊘ select' : '⊘ suppress'}</button>
@@ -285,7 +285,7 @@ function MessageView(props: {
       // It names no tool: a later call can reuse an id.
       <Show when={!allPaired()} fallback={
         <Show when={props.actionable}>
-          <div class="hidden touch:block text-xs text-neutral-500 truncate">{label()}</div>
+          <div class="hidden touch:block min-w-[min(100%,10rem)] text-xs text-neutral-500 truncate">{label()}</div>
         </Show>
       }>
         <div class="msg-enter">

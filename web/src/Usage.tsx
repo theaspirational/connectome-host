@@ -211,6 +211,7 @@ function CallLedgerRowView(props: { row: CallLedgerRow; listPrice?: boolean }) {
       </span>
       <span class="min-w-0">
         <span class={`font-semibold ${verdictColor(props.row.verdict)}`}>{props.row.verdict}</span>
+        <wbr />
         <span class="ml-1 text-[9px] text-neutral-600">{flags()}</span>
         <span class="block text-[9px] leading-snug text-neutral-500 break-words">{props.row.cause}</span>
       </span>

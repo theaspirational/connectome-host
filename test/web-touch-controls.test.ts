@@ -139,7 +139,7 @@ describe('a tool result shown under its call', () => {
     }
     // Its label is shorter then.
     for (const [row, label] of [[idle, '⊘ suppress'], [selecting, '⊘ select'], [selected, '✓ selected']] as const) {
-      expect(button(row, label)).toContain('touch:min-w-20');
+      expect(button(row, label)).toContain('touch:min-w-[calc(11ch+1rem)]');
     }
   });
 
