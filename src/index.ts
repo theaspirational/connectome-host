@@ -105,7 +105,7 @@ import { hostUpdate, hostVersionOf } from './update/update.js';
 import { armTrialLog } from './update/trial-log.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import { HOST_PACKAGE_JSON } from './bun-floor-check.js';
-import { switchLeftForStop, switchSessionSteps } from './session-switch.js';
+import { installedSessionName, switchLeftForStop, switchSessionSteps } from './session-switch.js';
 import { resolveAgentName } from './agent-name.js';
 import { generateSessionName, namingSummary } from './synesthete.js';
 import {
@@ -814,6 +814,7 @@ async function runPiped(app: AppContext) {
   traces.follow(app.framework);
   let afterSwitch = async (): Promise<void> => {};
   let switchingHere = false;
+  let justSwitched = false;
 
   async function processLine(line: string): Promise<boolean> {
     const trimmed = line.trim();
@@ -839,19 +840,15 @@ async function runPiped(app: AppContext) {
         const sessionId = result.switchToSessionId;
         turns.switched();
         switchingHere = true;
-        const switched = await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework)
-          .finally(() => { switchingHere = false; });
+        const switched = await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework);
+        switchingHere = false;
         console.log(switched ? 'Session switched.' : switchLeftForStop(app.sessionManager.getActiveSession()));
         if (switched) await afterSwitch();
       }
     } else {
-      if (!batch && app.switching) {
-        // The framework a switch is stopping takes no input.
-        while (app.switching) await app.switchSettled;
-        if (app.stopping) {
-          say('The host is stopping, so this message wasn\'t sent.');
-          return false;
-        }
+      if (!batch && (app.switching || justSwitched)) {
+        say('The session is being switched, so this message wasn\'t sent. Type it again after the switch.');
+        return false;
       }
       app.framework.pushEvent({
         type: 'external-message', source: 'cli',
@@ -921,13 +918,15 @@ async function runPiped(app: AppContext) {
       alerts.clear();
       if (setup) await opening('switch');
     };
-    // Another client's switch (the Web UI's). A batch run doesn't follow one.
     app.onFrameworkReplaced = () => {
+      // Lines entered before the switch showed can still be waiting to be read.
+      justSwitched = true;
+      setTimeout(() => { justSwitched = false; }, 0);
       if (switchingHere) return;
       turns.switched();
       traces.follow(app.framework);
       alerts.clear();
-      say(`Session switched (by another client): ${app.sessionManager.getActiveSession()?.name ?? 'unknown'}`);
+      say(`Session switched (by another client): ${installedSessionName(app)}`);
     };
     let restarting = false;
     hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });

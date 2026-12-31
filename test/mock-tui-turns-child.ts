@@ -25,13 +25,11 @@ let ready!: () => void;
 const initialized = new Promise<void>(resolve => { ready = resolve; });
 const aborts: string[] = [];
 
-/** How often the TUI had the subagent module read its records again, as its start does. */
-let restores = 0;
 const subagents = {
   name: 'subagent',
   activeSubagents: new Map(),
   parentMap: new Map(),
-  restoreFromStore() { restores++; },
+  restoreFromStore() {},
   peek: async () => [],
   onPeekStream: () => () => {},
   isSubagentAgent: (agentName: string) => agentName === 'spawn-1',
@@ -79,7 +77,7 @@ const recordOf = (rows: typeof history) => ({
     messages: rows.slice(offset, offset + limit), startIndex: offset, totalCount: rows.length,
   }),
 });
-const contextManager = () => (scenario.startsWith('undone')
+const contextManager = (framework: string) => (scenario.startsWith('undone')
   ? {
       ...recordOf(history),
       windowStatusOf: (id: string) => (undoneRows.has(id) ? 'undone' : 'in'),
@@ -91,14 +89,12 @@ const contextManager = () => (scenario.startsWith('undone')
         listBranches: () => [{ id: 'b-main', name: 'main', head: 2 }, { id: 'b-side', name: 'side', head: 2 }],
         currentBranch: () => ({ id: `b-${storeBranch}`, name: storeBranch, head: 2 }),
       }
-    : recordOf([]));
+    : recordOf(scenario.startsWith('switch-elsewhere') && framework === 'second' ? [{ id: 'o1', participant: 'agent', content: [{ type: 'text', text: 'stored in other' }] }] : []));
 
 /** The root agent's name; in `imported-name` the recipe gives none and the host took it from an import. */
 const rootName = scenario === 'imported-name' ? 'Hal' : 'agent';
 const modulesOf = (name: string): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-notice', 'switch-elsewhere-summary'].includes(scenario) || scenario.startsWith('switch-elsewhere-quit') ? [name === 'first' ? fleet : secondFleet]
-  : ['own-switch-once', 'subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
-/** How often each framework's module list was read, by name: twice each time the TUI takes one up. */
-const modulesRead: Record<string, number> = {};
+  : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
 
 function fakeFramework(name: string) {
   const listeners = new Set<Listener>();
@@ -111,13 +107,13 @@ function fakeFramework(name: string) {
     send(type: string, extra: Trace = {}) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
-    getAllModules: () => { modulesRead[name] = (modulesRead[name] ?? 0) + 1; return modulesOf(name); },
+    getAllModules: () => modulesOf(name),
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
-      : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
+      : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: () => contextManager(name) }]
       : [{ name: 'agent' }]),
-    getModule: (moduleName: string) => ((scenario.startsWith('async-branch') || scenario.startsWith('switch-elsewhere') || scenario === 'own-switch-once') && moduleName === 'workspace' ? workspace : undefined),
+    getModule: (moduleName: string) => ((scenario.startsWith('async-branch') || scenario.startsWith('switch-elsewhere') || scenario === 'own-switch') && moduleName === 'workspace' ? workspace : undefined),
     getAgent: (agentName: string) => agentName === rootName
-      ? { name: rootName, state: { status: 'idle' }, getContextManager: contextManager }
+      ? { name: rootName, state: { status: 'idle' }, getContextManager: () => contextManager(name) }
       : undefined,
     onTrace(listener: Listener) {
       listeners.add(listener);
@@ -168,8 +164,7 @@ async function heldPuppet(text: string): Promise<() => void> {
 }
 /** What is typed or pasted to the quit question before another client's switch cancels it. */
 const QUIT_DRAFTS: Record<string, string> = {
-  'switch-elsewhere-quit': 'yes', 'switch-elsewhere-quit-words': 'no thanks',
-  'switch-elsewhere-quit-paste': 'yes\n', 'switch-elsewhere-quit-command': '/help',
+  'switch-elsewhere-quit': 'yes', 'switch-elsewhere-quit-paste': 'yes\n', 'switch-elsewhere-quit-command': '/help', 'switch-elsewhere-quit-spaces': '    ',
 };
 /** The messages each framework took. */
 const pushed: string[] = [];
@@ -186,13 +181,13 @@ const second = fakeFramework('second');
 const sessions = [{ id: 's1', name: 'first' }, { id: 's2', name: 'other' }];
 let active = sessions[0];
 let endSwitch!: (outcome: 'switched' | 'failed') => void;
-/** Another client's switch, by the host's own steps: it installs `second`, once `stopped` resolves. */
+/** Another client's switch, by the host's own steps: it installs `second`, once `stopped` resolves. The session index still gives the old session as the active one. */
 function switchElsewhere(stopped: Promise<void> = Promise.resolve()): Promise<boolean> {
   return switchSessionSteps(app, {
     stopOld: () => stopped,
     make: async () => second,
     install: async (next) => {
-      active = sessions[1];
+      app.frameworkSessionId = 's2';
       app.framework = next;
       app.onFrameworkReplaced?.();
     },
@@ -213,6 +208,7 @@ const app = {
     getStorePath: (id: string) => join(import.meta.dir, 'absent-session-stores', id),
   },
   framework: first as ReturnType<typeof fakeFramework>,
+  frameworkSessionId: 's1',
   switching: undefined as boolean | undefined,
   switchSettled: undefined as Promise<{ madeStopFailed: boolean }> | undefined,
   onFrameworkReplaced: undefined as (() => void) | undefined,
@@ -221,6 +217,7 @@ const app = {
       endSwitch = (outcome) => {
         if (outcome === 'failed') { reject(new Error('the new session would not open')); return; }
         active = sessions.find(s => s.id === sessionId)!;
+        app.frameworkSessionId = sessionId;
         app.framework = second;
         resolve();
       };
@@ -265,7 +262,7 @@ async function until(done: () => boolean | Promise<boolean>, what: string): Prom
 }
 
 async function step(name: string): Promise<void> {
-  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], restores, modulesRead: { ...modulesRead }, colours: colours() })}\n`);
+  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], input: (renderer.root.findDescendantById('input') as unknown as { plainText: string } | undefined)?.plainText, colours: colours() })}\n`);
 }
 
 /** The words whose colour a step reports, each where it is first drawn. */
@@ -466,11 +463,17 @@ async function play(): Promise<void> {
     held.send('inference:started');
     held.send('inference:failed', { error: 'from the framework the host holds' });
     await step('after the switch');
-  } else if (scenario === 'own-switch-once') {
-    app.switchSession = async () => { await switchElsewhere(); };
+  } else if (scenario === 'own-switch') {
+    let stopped!: () => void;
+    let switched!: Promise<unknown>;
+    app.switchSession = async () => { active = sessions[1]; await (switched = switchElsewhere(new Promise((resolve) => { stopped = resolve; }))); };
     await command('/session switch other');
+    await mockInput.typeText('hello there');
+    stopped();
+    await switched;
+    await pressed(() => mockInput.pressEnter(), 'Enter');
     await until(async () => (await frame()).includes('Session: other'), 'the switch to end');
-    await step('switched');
+    await step('sent');
   } else if (scenario === 'imported-name') {
     first.send('inference:started', { agentName: 'Hal' });
     first.send('inference:tokens', { agentName: 'Hal', content: 'the import answers', blockType: 'text' });
@@ -530,10 +533,15 @@ async function play(): Promise<void> {
       await step('during the switch');
       stopped();
       await switched;
+      // Pressed before the switch showed, and read after it.
+      await pressed(() => mockInput.pressEnter(), 'Enter');
+      await step('as the switch ended');
     } else {
       await switchElsewhere();
     }
     await until(async () => (await frame()).includes('Session: other'), 'the switch to show');
+    // Past the turn of the event loop in which Enter is taken as pressed before the switch showed.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     await step('switched');
     if (scenario in QUIT_DRAFTS) {
       await pressed(() => mockInput.pressEnter(), 'Enter');

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 /** src/tui.ts's colour for a line an undo or a shed took out. */
 const DIM_GRAY = '#555555';
 
-type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; restores: number; modulesRead: Record<string, number>; colours: Record<string, string> };
+type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; input: string; colours: Record<string, string> };
 
 async function play(scenario: string): Promise<Map<string, Step>> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-turns-')));
@@ -32,8 +32,8 @@ async function play(scenario: string): Promise<Map<string, Step>> {
     expect(stdout).toContain('TUI_DONE');
     const steps = new Map<string, Step>();
     for (const [, json] of stdout.matchAll(/TUI_STEP (\{[^\n]*\})/g)) {
-      const { step, frame, aborts, mountRefreshes, pushed, restores, modulesRead, colours } = JSON.parse(json);
-      steps.set(step, { frame, aborts, mountRefreshes, pushed, restores, modulesRead, colours });
+      const { step, frame, aborts, mountRefreshes, pushed, input, colours } = JSON.parse(json);
+      steps.set(step, { frame, aborts, mountRefreshes, pushed, input, colours });
     }
     return steps;
   } finally {
@@ -175,21 +175,21 @@ describe("the TUI's status line, through runTui", () => {
 });
 
 describe('a session switch another client makes, through runTui', () => {
-  /** The draft to the cancelled quit question, by scenario: how the input shows it, and what the second Enter sends. */
-  const DRAFTS: Record<string, { shown: string; sends: string[] }> = {
-    'switch-elsewhere-quit': { shown: 'yes', sends: ['second: yes'] },
-    'switch-elsewhere-quit-words': { shown: 'no thanks', sends: ['second: no thanks'] },
-    'switch-elsewhere-quit-paste': { shown: '[paste #1: "yes…" 4ch, 2L]', sends: ['second: yes\n'] },
-    'switch-elsewhere-quit-command': { shown: '/help', sends: [] },
+  /** The draft to the cancelled quit question, by scenario: what the input keeps, and what the second Enter sends. */
+  const DRAFTS: Record<string, { kept: string; sends: string[] }> = {
+    'switch-elsewhere-quit': { kept: 'yes', sends: ['second: yes'] },
+    'switch-elsewhere-quit-paste': { kept: '[paste #1: "yes…" 4ch, 2L]', sends: ['second: yes\n'] },
+    'switch-elsewhere-quit-command': { kept: '/help', sends: [] },
+    'switch-elsewhere-quit-spaces': { kept: '    ', sends: [] },
   };
   for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-notice', ...Object.keys(DRAFTS), 'switch-elsewhere-quit-again', 'switch-elsewhere-held']) {
     test(`${scenario}: the TUI shows the new session, and the answer to a message sent there`, async () => {
       const steps = await play(scenario);
       const switched = steps.get('switched')!;
       expect(switched.frame).toContain('Session: other');
+      expect(switched.frame).toContain('stored in other');
       expect(switched.frame).toContain('[✓ idle]');
       expect(switched.frame).not.toContain('old session words');
-      expect(switched.modulesRead.second).toBe(2);
       // The new session is only read: its `_config` mount isn't written over what is on disk.
       expect(switched.mountRefreshes).toEqual([]);
       const draft = DRAFTS[scenario];
@@ -197,7 +197,7 @@ describe('a session switch another client makes, through runTui', () => {
         const cancelled = steps.get('answered the cancelled question')!;
         expect(cancelled.frame).toContain('quit cancelled: another client switched the session');
         expect(cancelled.frame).toContain('press Enter again to send this');
-        expect(cancelled.frame.trimEnd().split('\n').at(-1)!.trim()).toBe(draft.shown);
+        expect(cancelled.input).toBe(draft.kept);
         expect(cancelled.frame).not.toContain('/session new');
         expect(cancelled.pushed).toEqual([]);
         expect(steps.get('sent')!.pushed).toEqual([...draft.sends, 'second: hello there']);
@@ -207,6 +207,7 @@ describe('a session switch another client makes, through runTui', () => {
         expect(steps.get('sent')!.pushed).toEqual(['second: hello there']);
       } else if (scenario === 'switch-elsewhere-held') {
         expect(steps.get('during the switch')!.pushed).toEqual([]);
+        expect(steps.get('as the switch ended')!.pushed).toEqual([]);
         expect(steps.get('sent')!.pushed).toEqual(['second: typed during the switch', 'second: hello there']);
       } else if (scenario === 'switch-elsewhere-peek') {
         const peeking = steps.get('peeking, 0 listening to the old fleet')!;
@@ -229,11 +230,10 @@ describe('a session switch another client makes, through runTui', () => {
     }, 40000);
   }
 
-  test("the TUI's own switch, which the host announces too, is taken up once", async () => {
-    const switched = (await play('own-switch-once')).get('switched')!;
-    expect(switched.modulesRead.second).toBe(2);
-    expect(switched.mountRefreshes).toEqual([]);
-    expect(switched.restores).toBe(0);
+  test("the TUI's own switch, which the host announces too, takes a message as soon as it shows, and leaves the `_config` mount alone", async () => {
+    const sent = (await play('own-switch')).get('sent')!;
+    expect(sent.pushed).toEqual(['second: hello there']);
+    expect(sent.mountRefreshes).toEqual([]);
   }, 40000);
 
   test("a fleet summary asked for in the old session isn't shown in the new one, and doesn't let a second be asked for", async () => {

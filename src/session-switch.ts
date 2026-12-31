@@ -113,6 +113,13 @@ export function refusedForAnotherSession(
   return `${what} refused: it was chosen in ${label(chosenIn)}, and ${label(open)} is open now. Nothing changed; choose again in ${label(open)}.`;
 }
 
+/** The name of the session the installed framework runs, or its id when the session index gives none. */
+export function installedSessionName({ frameworkSessionId: id, sessionManager }: {
+  frameworkSessionId: string; sessionManager: { findSession(nameOrId: string): NamedSession | null | undefined };
+}): string {
+  try { return sessionManager.findSession(id)?.name ?? id; } catch { return id; }
+}
+
 const running = new WeakMap<object, Map<symbol, string | null>>();
 
 /** Counts `work`, an operator's command or action, as running on `app` until it settles. A headless host's quiet

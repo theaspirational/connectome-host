@@ -31,7 +31,7 @@ import { type FleetModule } from './modules/fleet-module.js';
 import type { WireEvent } from './modules/fleet-types.js';
 import { parseFleetRoute } from './modules/fleet-types.js';
 import { handleCommand, resetBranchState } from './commands.js';
-import { refusedWhileSwitching, trackOperatorWork } from './session-switch.js';
+import { installedSessionName, refusedWhileSwitching, trackOperatorWork } from './session-switch.js';
 import { formatQuotaReadout } from './quota-meter.js';
 import { consoleMethods, routeConsoleToLog } from './tui-console-log.js';
 import { recipeModel } from './recipe.js';
@@ -280,6 +280,7 @@ interface AppContext {
   framework: AgentFramework;
   membrane: Membrane;
   sessionManager: import('./session-manager.js').SessionManager;
+  frameworkSessionId: string;
   recipe: import('./recipe.js').Recipe;
   /** The name the host resolved: the recipe's, or an import's when the recipe gives none. */
   agentName?: string;
@@ -557,10 +558,8 @@ export async function runTui(app: AppContext): Promise<void> {
 
   const summaryCache = new Map<string, string>();
   const summarySnapshotLen = new Map<string, number>();
-  const summaryPending = new Set<string>();
+  let summaryPending = new Set<string>();
   const summaryBackoffUntil = new Map<string, number>();
-  /** Counts the sessions taken up: a summary asked for in an earlier one is dropped. */
-  let summarySession = 0;
 
   const SUMMARY_DELTA = 2000;
   const SUMMARY_WINDOW = 10_000;
@@ -583,7 +582,7 @@ export async function runTui(app: AppContext): Promise<void> {
     if (totalLen - lastLen < SUMMARY_DELTA && summaryCache.has(agentName)) return;
 
     summaryPending.add(agentName);
-    const askedIn = summarySession;
+    const pending = summaryPending;
     try {
       const window = transcript.slice(-SUMMARY_WINDOW);
       const request: NormalizedRequest = {
@@ -595,7 +594,7 @@ export async function runTui(app: AppContext): Promise<void> {
         config: { model: 'claude-haiku-4-5-20251001', maxTokens: 40, temperature: 0.3 },
       };
       const response = await membrane.complete(request);
-      if (askedIn !== summarySession) return;
+      if (pending !== summaryPending) return; // The session was switched meanwhile.
       const text = response.content
         .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
         .map(b => b.text).join('').trim();
@@ -604,9 +603,9 @@ export async function runTui(app: AppContext): Promise<void> {
       summaryBackoffUntil.delete(agentName);
       if (state.viewMode === 'fleet') updateFleetView();
     } catch {
-      if (askedIn === summarySession) summaryBackoffUntil.set(agentName, Date.now() + SUMMARY_FAILURE_BACKOFF_MS);
+      if (pending === summaryPending) summaryBackoffUntil.set(agentName, Date.now() + SUMMARY_FAILURE_BACKOFF_MS);
     } finally {
-      if (askedIn === summarySession) summaryPending.delete(agentName);
+      pending.delete(agentName);
     }
   }
 
@@ -1214,9 +1213,8 @@ export async function runTui(app: AppContext): Promise<void> {
    *  framework's log. A rollback that failed and left the store on the new
    *  branch has it written by neither, and its answer says so. `draw:
    *  false` takes up the branch and draws nothing, leaving the scrollback's
-   *  lines as they are (a /clear while a redraw waits). `restore: false`
-   *  leaves the subagent module's records alone: its start has read them. */
-  function refreshFromStore(opts: { mount?: boolean; draw?: boolean; restore?: boolean } = {}) {
+   *  lines as they are (a /clear while a redraw waits). */
+  function refreshFromStore(opts: { mount?: boolean; draw?: boolean } = {}) {
     const draw = opts.draw !== false;
     redrawAfterTurn = undefined;
     // Reset streaming state BEFORE destroying renderables so nothing can
@@ -1244,7 +1242,7 @@ export async function runTui(app: AppContext): Promise<void> {
     loadSessionHistory(draw);
 
     if (subMod) {
-      if (opts.restore !== false) subMod.restoreFromStore();
+      subMod.restoreFromStore();
       state.subagents = [...subMod.activeSubagents.values()];
 
       agentParent.clear();
@@ -2581,10 +2579,9 @@ export async function runTui(app: AppContext): Promise<void> {
     agentContextTokens.clear();
     streamUsage.clear();
     agentParent.clear();
-    summarySession++;
     summaryCache.clear();
     summarySnapshotLen.clear();
-    summaryPending.clear();
+    summaryPending = new Set();
     summaryBackoffUntil.clear();
     subagentPhase.clear();
     subagentFailureShown.clear();
@@ -2832,10 +2829,8 @@ export async function runTui(app: AppContext): Promise<void> {
     }
   });
 
-  /** Another client's switch cancelled the quit question, and Enter wasn't
-   *  pressed since: what the input holds may be the answer to the question. */
+  /** Another client's switch cancelled the quit question, and the input may still hold its answer. */
   let quitCancelledBySwitch = false;
-
   let resolveExit: (() => void) | null = null;
   let rejectExit: ((error: unknown) => void) | null = null;
 
@@ -2875,13 +2870,10 @@ export async function runTui(app: AppContext): Promise<void> {
     resetObservabilityState();
   }
 
-  /** Draw the session just switched to. Its framework has started, so it is
-   *  only read: writing its `_config` mount would undo an edit made on disk
-   *  since it was last open, before the workspace module takes that in. */
+  /** Draw the session just switched to. Writing its `_config` mount would undo edits made while it was closed. */
   function drawSession(): void {
-    const session = app.sessionManager.getActiveSession();
-    refreshFromStore({ mount: false, restore: false });
-    addLine(`Session: ${session?.name ?? 'unknown'}`, GRAY);
+    refreshFromStore({ mount: false });
+    addLine(`Session: ${installedSessionName(app)}`, GRAY);
     state.tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
       ...(state.tokens.quota !== undefined ? { quota: state.tokens.quota } : {}) };
     state.ctxTokens = 0;
@@ -2889,45 +2881,46 @@ export async function runTui(app: AppContext): Promise<void> {
     updateStatus();
   }
 
-  /** Whether the session switch under way is this TUI's own, whose code follows the new framework itself. */
+  /** Whether the switch under way is this TUI's own, which follows the new framework itself. */
   let switchingHere = false;
+  /** Set as another client's switch is drawn: keys pressed before it showed can still be waiting to be read. */
+  let justSwitched = false;
 
-  /** Take up the session another client (the Web UI) switched to. The keys
-   *  can be in a fleet or peek view then, or a quit question open, neither of
-   *  which a switch typed here meets. */
+  /** Take up the session another client (the Web UI) switched to, with any view or the quit question open. */
   function followSwitchElsewhere(): void {
     if (stopping) return;
-    try {
-      const quitAsked = state.pendingQuitConfirm;
-      state.pendingQuitConfirm = false;
-      quitCancelledBySwitch ||= quitAsked;
-      resetTurn();
-      cleanupPeek();
-      cleanupPeekProc();
-      takeUpFramework();
-      rootTraces.follow(app.framework);
-      drawSession();
-      if (quitAsked) addLine('  (quit cancelled: another client switched the session)', GRAY);
-      if (state.viewMode !== 'chat') switchView('fleet');
-      updateStatus();
-    } catch (err) {
+    justSwitched = true;
+    setTimeout(() => { justSwitched = false; }, 0);
+    const quitAsked = state.pendingQuitConfirm;
+    state.pendingQuitConfirm = false;
+    quitCancelledBySwitch ||= quitAsked;
+    resetTurn();
+    cleanupPeek();
+    cleanupPeekProc();
+    takeUpFramework();
+    rootTraces.follow(app.framework);
+    drawSession();
+    if (quitAsked) addLine('  (quit cancelled: another client switched the session)', GRAY);
+    if (state.viewMode !== 'chat') switchView('fleet');
+    updateStatus();
+  }
+  app.onFrameworkReplaced = () => {
+    if (switchingHere) return;
+    app.switchSettled?.then(followSwitchElsewhere).catch(err => {
       addLine(`Following the session another client switched to failed: ${err}`, RED);
       state.status = 'error';
       updateStatus();
-    }
-  }
-  app.onFrameworkReplaced = () => {
-    if (!switchingHere) void app.switchSettled?.then(followSwitchElsewhere);
+    });
   };
 
   function handleSubmit() {
     if (stopping) return;
     const raw = ((input as any).plainText as string).trim();
-    if (app.switching && !switchingHere && !state.pendingQuitConfirm && raw && !raw.startsWith('/')) {
+    if ((justSwitched || (app.switching && !switchingHere)) && !state.pendingQuitConfirm && raw && !raw.startsWith('/')) {
       addLine('  (not sent: another client is switching the session — your message is still in the input)', YELLOW);
       return;
     }
-    const keepDraft = quitCancelledBySwitch && raw !== '';
+    const keepDraft = quitCancelledBySwitch && (input as any).plainText !== '';
     quitCancelledBySwitch = false;
     if (keepDraft) {
       addLine('  (not sent: the session switch cancelled the quit question — press Enter again to send this)', YELLOW);
