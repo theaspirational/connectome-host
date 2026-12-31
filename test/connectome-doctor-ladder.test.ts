@@ -853,24 +853,27 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
   const EXIT_7: Unit = { result: 'exit-code', ended: ['1', '7'], mainPid: '0' };
   const LOOP: Unit = { ...EXIT_7, active: 'activating', sub: 'auto-restart', restarts: '12' };
   const FAILED: Unit = { ...EXIT_7, active: 'failed', sub: 'failed' };
-  const READ_WHY = "Read why its last run ended in that run's log lines, above, and put that right";
+  const EARLIER = 'For earlier exits this boot, inspect journalctl --user -b -u connectome-test.service. Put right any failure there';
+  const READ_WHY = `Check the journal entries of its last run, above. ${EARLIER}`;
   const START = 'systemctl --user reset-failed connectome-test.service && systemctl --user start connectome-test.service';
   const CHANGING = 'systemd is changing its state, so run this check again in a minute, and if it stays so, see systemctl --user ' +
     'status connectome-test.service';
-  const counted = (n: number): string => `It has had ${n} restart${n === 1 ? '' : 's'} by systemd so far. If that number keeps ` +
-    'rising, its runs keep ending: read why with journalctl --user -u connectome-test.service -n 200 --no-pager';
+  const counted = (n: number): string => `Its automatic restart requests so far: ${n}. If that number keeps rising, its runs ` +
+    'keep ending: read why with journalctl --user -b -u connectome-test.service';
 
   test('between two runs, it gives how the last one ended, the restarts and that run\'s log lines, and no advice to start or wait', async () => {
     const at = { ...await install({ listens: true }) };
     at.started = at.now - 2;
     for (const [unit, ended] of [
-      [LOOP, 'result exit-code, exit status 7, 12 restarts by systemd'],
-      [{ ...LOOP, sub: 'auto-restart-queued', restarts: '1' }, 'result exit-code, exit status 7, 1 restart by systemd'],
-      [{ ...LOOP, restarts: '0', result: 'signal', ended: ['3', '11'] }, 'result signal, ended by SIGSEGV'],
+      [LOOP, 'result exit-code, exit status 7, automatic restart requests so far: 12'],
+      [{ ...LOOP, sub: 'auto-restart-queued', restarts: '1' }, 'result exit-code, exit status 7, automatic restart requests so far: 1'],
+      [{ ...LOOP, restarts: '0', result: 'signal', ended: ['3', '11'] }, 'result signal, ended by SIGSEGV, automatic restart requests so far: 0'],
+      // Restart=always starts a host that exits with 0 again too.
+      [{ ...LOOP, result: 'success', ended: ['1', '0'] }, 'exit status 0, automatic restart requests so far: 12'],
     ] as Array<[Unit, string]>) {
       systemctl(at, unit);
       const { out } = ladder(at);
-      expect(foundIn(out)).toContain(`service is activating (${ended}): its last run ended, and systemd starts it again on its own. ${READ_WHY}`);
+      expect(foundIn(out)).toContain(`service is activating (${ended}): systemd has scheduled an automatic restart. ${READ_WHY}. If the unit reaches its start limit, run this check again`);
       expect(out).toContain(`log lines of the run that ended:\n  ${stamp(at.now - 90)}  the port is taken\n  ${stamp(at.now - 89)}  connectome-test.service: Main process exited`);
       // Lines that the next run has written since aren't among them.
       expect(out).not.toContain('an ordinary line');
@@ -899,7 +902,7 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
       systemctl(at, unit);
       const { out } = ladder(at);
       expect(foundIn(out)).toContain(said);
-      expect(out).not.toMatch(/log lines of the run|starts it again on its own/);
+      expect(out).not.toMatch(/log lines of the run|scheduled an automatic restart/);
     }
   }, 20_000);
 
@@ -907,11 +910,11 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
     const at = { ...await install({ listens: true, mainPidNow: '0' }) };
     at.started = at.now - 20;
     systemctl(at, { restarts: '3' });
-    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^service started only 2\ds ago — recent restart\/crash\? It has had 3 restarts/));
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^service started only 2\ds ago — recent restart\/crash\? Its automatic restart requests so far: 3\. /));
     systemctl(at);
     expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^service started only 2\ds ago — recent restart\/crash\?$/));
     systemctl({ ...at, started: at.now - 4000 }, { restarts: '3' });
-    expect(ladder(at).out).not.toContain('It has had');
+    expect(ladder(at).out).not.toContain('Its automatic restart');
   });
 
   test('a failed unit gives its reason and that run\'s log lines, and clears the limit on starts before the start', async () => {
@@ -919,9 +922,9 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
     at.started = at.now - 2;
     // As systemd 255 shows a loop that its limit ended: the last run's result, not start-limit-hit.
     for (const [unit, ended] of [
-      [{ ...FAILED, restarts: '5' }, 'result exit-code, exit status 7, 5 restarts by systemd'],
-      [{ ...FAILED, result: 'start-limit-hit', ended: ['1', '0'] }, 'result start-limit-hit, exit status 0'],
-      [{ ...FAILED, result: 'timeout', ended: ['2', '9'] }, 'result timeout, ended by SIGKILL'],
+      [{ ...FAILED, restarts: '5' }, 'result exit-code, exit status 7, automatic restart requests so far: 5'],
+      [{ ...FAILED, result: 'start-limit-hit', ended: ['1', '0'] }, 'result start-limit-hit, exit status 0, automatic restart requests so far: 0'],
+      [{ ...FAILED, result: 'timeout', ended: ['2', '9'] }, 'result timeout, ended by SIGKILL, automatic restart requests so far: 0'],
     ] as Array<[Unit, string]>) {
       systemctl(at, unit);
       const { out } = ladder(at);
@@ -930,10 +933,27 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
       expect(out).not.toContain('recent restart');
     }
     systemctl(at, FAILED, { active: 'inactive' });
-    expect(foundIn(ladder(at).out)).toContain(`service is failed (result exit-code, exit status 7). ${READ_WHY}. Also, the system ` +
+    expect(foundIn(ladder(at).out)).toContain(`service is failed (result exit-code, exit status 7, automatic restart requests so far: 0). ${READ_WHY}. Also, the system ` +
       `manager has one that is inactive, with the working directory ${at.work}: make sure that no host runs or starts on this ` +
       `install's data directory. Then clear systemd's limit on starts, and start it: ${START}`);
   }, 20_000);
+
+  test('a run that failed before its main process started gives its lines apart from the searches that had no start time', async () => {
+    const at = await install({ listens: true });
+    systemctl(at, { ...FAILED, ended: ['0', '0'], neverStarted: true });
+    const { out } = ladder(at);
+    expect(foundIn(out)).toContain("connectome-test.service's journal wasn't searched (the unit's start time isn't known), so the " +
+      "searches for recent failures and deliveries couldn't run. The log lines of the run that ended are separate");
+    expect(out).toContain('  the port is taken\n');
+    expect(out).not.toMatch(/no run's journal|failures and deliveries aren't shown/);
+  });
+
+  test('a line whose identifier holds a colon is kept', async () => {
+    const at = await install({ listens: true });
+    writeFileSync(join(at.work, 'ended.txt'), `${at.now}.000000 host connectome:test[1]: the actual cause: [2]: a port\n`);
+    systemctl(at, FAILED);
+    expect(ladder(at).out).toContain(`  ${stamp(at.now)}  the actual cause: [2]: a port\n`);
+  });
 
   test('a system unit\'s lines are asked of the system journal', async () => {
     const at = await install({ listens: true, journalOf: 'system' });
@@ -943,7 +963,7 @@ describe.skipIf(ladderUnrunnable)('a unit that restarts on its own, or failed (#
 
   test('where that run\'s lines can\'t be had, it says so and points to systemctl status, not to the lines', async () => {
     const at = await install({ listens: true });
-    const elsewhere = "The log lines of its last run weren't found, so look for why it ended with systemctl --user status connectome-test.service, and put that right";
+    const elsewhere = `The journal entries of its last run weren't found, so check systemctl --user status connectome-test.service. ${EARLIER}`;
     systemctl(at, { ...LOOP, runId: '' });
     const without = ladder(at).out;
     expect(without).toContain('log lines of the run that ended: not known: systemd gives no id for it\n');
@@ -1021,8 +1041,9 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
         systemctl(at, own, { active, user });
         const { out } = ladder(at);
         const failed = active === 'failed';
-        expect(foundIn(out)).toContainEqual(`service is ${active}. ${failed ? 'The log lines of its last run weren\'t found, so look for why it ' +
-          'ended with systemctl status connectome-test.service, and put that right. ' : ''}Before you start this system unit, make sure that no other ` +
+        expect(foundIn(out)).toContainEqual(`service is ${active}${failed ? ' (automatic restart requests so far: 0)' : ''}. ${failed
+          ? 'The journal entries of its last run weren\'t found, so check systemctl status connectome-test.service. For earlier exits this ' +
+            'boot, inspect journalctl -b -u connectome-test.service. Put right any failure there. ' : ''}Before you start this system unit, make sure that no other ` +
           `host runs or starts on this install's data directory: ${owner}, the user it runs as, may have a unit of their own, ` +
           `under any name${failed ? '. Before the start, also clear systemd\'s limit on starts, with systemctl reset-failed connectome-test.service' : ''}`);
         expect(out).not.toContain('systemctl start');
@@ -1236,7 +1257,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s systemd manager (#704)', () => 
     systemctl(at, { loadState: 'not-found', active: 'failed' });
     const { out } = ladder(at);
     expect(out).toContain('400 prompt is too long');
-    expect(foundIn(out)).toContainEqual('service is failed, and its unit is not-found, so it can\'t be started as it is: ' +
+    expect(foundIn(out)).toContainEqual('service is failed (automatic restart requests so far: 0), and its unit is not-found, so it can\'t be started as it is: ' +
       'see systemctl --user status connectome-test.service');
   });
 
@@ -1434,7 +1455,7 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s recent start', () => {
     const { out } = ladder(at);
     expect(out).not.toMatch(recent);
     expect(out).toMatch(/^=== (findings|no obvious problems)/m);
-    expect(out).toMatch(/· routeSpeech delivery +can't be seen here: the unit has no start time, so no run's journal is read$/m);
+    expect(out).toMatch(/· routeSpeech delivery +can't be seen here: no main start time, so the delivery history wasn't searched$/m);
   });
 
   test('a unit with no start time leaves its journal\'s failures not known, since no search ran, not none found', async () => {

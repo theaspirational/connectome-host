@@ -291,13 +291,14 @@ under the working directory):
   commands are limited to loaded inactive or failed user units; permission and
   startability aren't checked. For a selected stopped system unit, check as its
   owner that no other host uses or will start on the same data. A missing
-  recorded data directory replaces start advice. For a unit that
-  failed, or that waits for systemd's own restart after a run that ended, it
-  gives systemd's result, that run's exit status or signal, the count of
-  restarts, and up to 40 of that run's journal lines, each cut at 150
-  characters. They can hold whatever the host logs, so read them before you
-  share them. The second gets no start command, and the first has the cause put
-  right and `reset-failed` run before the start. If a system journal looks empty
+  recorded data directory replaces start advice. For a failed unit, or one that
+  waits for an automatic restart (other than after exit 75, with which a host
+  asks for one), it gives systemd's result, the main exit status or signal, and
+  the count of restart requests, where systemd has them. It also shows up to 40
+  journal lines of the run that ended, each cut at 150 characters. They aren't
+  redacted, so review them before you share them. A unit that waits gets no
+  start command. For a failed one, correct the cause before you clear the start
+  limit with `reset-failed` and start it. If a system journal looks empty
   or predates the run, the script probes access with `journalctl --system` and
   reports any error. Reading it may require root or `systemd-journal`
   membership. Without `INSTALL_DIR`, `~/mythos-cm` is read if present. Otherwise

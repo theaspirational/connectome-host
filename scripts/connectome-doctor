@@ -234,14 +234,15 @@ def serves(shown):
 def journal_entries(text):
     entries = []
     for ln in (text or "").split("\n"):
-        m = re.match(r"^(\d+(?:\.\d+)?) \S+ [^:]*: (.*)$", ln)
+        # The name before [PID] can hold a colon.
+        m = re.match(r"^(\d+(?:\.\d+)?) \S+ (?:[^\[]*\[\d+\]|[^:]*): (.*)$", ln)
         if m:
             entries.append((float(m.group(1)), m.group(2)))
     return entries
 
 
 def last_run(shown):
-    """How the unit's last run ended, in systemd's words, and how often systemd has restarted it, or "" for neither."""
+    """How the unit's last run ended, in systemd's words, and its count of restarts, or "" for neither."""
     result, code, status = (shown.get(name, "") for name in ("Result", "ExecMainCode", "ExecMainStatus"))
     said = [f"result {result}"] if result not in ("", "success") else []
     if code == "1":  # CLD_EXITED; 2 and 3, CLD_KILLED and CLD_DUMPED, have the signal as the status
@@ -255,9 +256,10 @@ def last_run(shown):
 
 
 def times_restarted(shown):
-    """systemd's count of its own restarts of the unit since a start by hand, or "" for none."""
+    """systemd's count of the unit's automatic restarts since a start by hand, or "" where it gives none. It counts one that
+    its limit on starts then refuses."""
     count = shown.get("NRestarts", "")
-    return "" if count in ("", "0") else f"{count} restart{'' if count == '1' else 's'} by systemd"
+    return f"automatic restart requests so far: {count}" if count else ""
 
 
 # The system's unit of this install is read where the user has none, or where it serves and the user's here doesn't.
@@ -280,14 +282,15 @@ if props.get("ExecMainStartTimestamp"):
     t = sh(f"date -d '{props['ExecMainStartTimestamp']}' +%s")
     start_ts = float(t) if t else None
 
-# Only between two runs does systemd say that it will start the unit again. In the next start it no longer has the last run's
+# Only between two runs does systemd say that it has scheduled a restart. In the next start it no longer has the last run's
 # end, and in a stop the count of restarts doesn't tell whether another follows.
 looping = active == "activating" and props.get("SubState", "").startswith("auto-restart") and not (
     props.get("ExecMainCode") == "1" and props.get("ExecMainStatus") == RESTART_ASKED)
-counted = f"{times_restarted(props)} so far" if active in ("active", "activating") and times_restarted(props) else ""
-if counted:
-    counted += (f". If that number keeps rising, its runs keep ending: read why with {journalctl} -u {unit_q} -n 200 "
-                "--no-pager")
+boot_log = f"{journalctl} -b -u {unit_q}"
+counted = ""
+if active in ("active", "activating") and props.get("NRestarts", "") not in ("", "0"):
+    counted = (f". Its {times_restarted(props)}. If that number keeps rising, its runs keep ending: read why with "
+               f"{boot_log}")
 # The run that ended is asked for by its id, since the next one can start, and write, before the journal is read.
 ended_lines, ended_why = [], None
 if looping or active == "failed":
@@ -310,15 +313,16 @@ if manager:
         load = props.get("LoadState", "loaded")
         ended = last_run(props) if looping or active == "failed" else ""
         state = f"{active} ({ended})" if ended else active
-        read_why = ("Read why its last run ended in that run's log lines, above, and put that right" if ended_lines else
-                    f"The log lines of its last run weren't found, so look for why it ended with {systemctl} status {unit_q}, "
-                    "and put that right")
+        read_why = (("Check the journal entries of its last run, above" if ended_lines else
+                     f"The journal entries of its last run weren't found, so check {systemctl} status {unit_q}")
+                    + f". For earlier exits this boot, inspect {boot_log}. Put right any failure there")
         reset = f"{systemctl} reset-failed {unit_q}"
         if looping:
-            warn(f"service is {state}: its last run ended, and systemd starts it again on its own. {read_why}")
+            warn(f"service is {state}: systemd has scheduled an automatic restart. {read_why}. If the unit reaches its start "
+                 "limit, run this check again")
         elif active not in ("inactive", "failed"):
             warn(f"service is {active}: systemd is changing its state, so run this check again in a minute, and if it stays "
-                 f"so, see {systemctl} status {unit_q}" + (f". It has had {counted}" if counted else ""))
+                 f"so, see {systemctl} status {unit_q}{counted}")
         elif load != "loaded":
             warn(f"service is {state}, and its unit is {load}, so it can't be started as it is: "
                  f"see {systemctl} status {unit_q}")
@@ -353,8 +357,7 @@ else:
         if any("directory" in said for said in about.values()) else
         "give the host's unit as UNIT, after INSTALL_DIR; another user's own unit is seen only when that user runs this script"))
 if start_ts and NOW - start_ts < 300 and not looping and active != "failed":
-    warn(f"service started only {age(start_ts)} — recent restart/crash?" + (
-        f" It has had {counted}" if counted and active == "active" else ""))
+    warn(f"service started only {age(start_ts)} — recent restart/crash?" + (counted[1:] if active == "active" else ""))
 
 
 def check_disk(name, path, risk, measured=None):
@@ -449,8 +452,10 @@ else:
     if not journal_log and (jts is None or (start_ts and jts < start_ts)):
         warn(f"journalctl is STALE for this unit (unit logs to a file) — real logs: {agent_log}")
 if journal_log and journal_error is not None:
-    warn(f"{unit}'s journal {journal_unread} ({journal_error}), so its failures"
-         + (", deliveries and gate dump" if last_error is not None and hidden is None else " and deliveries") + " aren't shown")
+    warn(f"{unit}'s journal {journal_unread} ({journal_error}), so " + (
+        "the searches for recent failures and deliveries couldn't run. The log lines of the run that ended are separate"
+        if ended_lines else "its failures"
+        + (", deliveries and gate dump" if last_error is not None and hidden is None else " and deliveries") + " aren't shown"))
 
 stages = []
 
@@ -761,7 +766,7 @@ if journal_log:
             unknown.add(DELIVERY)
     else:
         unknown.add(DELIVERY)
-        del_detail = ("the unit has no start time, so no run's journal is read" if last_error is None and start_ts is None
+        del_detail = ("no main start time, so the delivery history wasn't searched" if last_error is None and start_ts is None
                       else f"the journal {journal_unread}" if journal_error is not None
                       else "none in the journal since the unit's latest start")
 else:

@@ -269,9 +269,11 @@ describe('connectome doctor: check 1, the service', () => {
   });
 
   const ID = '0123456789abcdef0123456789abcdef';
-  const LAST_RUN = `journalctl --user _SYSTEMD_INVOCATION_ID=${ID} + USER_INVOCATION_ID=${ID} -n 50 --no-pager`;
-  const counted = (n: number, name = HOST): string => ` It has had ${n} restart${n === 1 ? '' : 's'} by systemd so far. If that ` +
-    `number keeps rising, its runs keep ending: read why with \`journalctl --user -u ${name} -n 200 --no-pager\`.`;
+  const EARLIER = (name = HOST): string => ` For earlier exits this boot, inspect \`journalctl --user -b -u ${name}\`.`;
+  const LAST_RUN = `check the log of its last run with \`journalctl --user _SYSTEMD_INVOCATION_ID=${ID} + USER_INVOCATION_ID=${ID} -n 50 --no-pager\`.`;
+  const SCHEDULED = ' Put right any failure there. systemd has scheduled an automatic restart: if the unit reaches its start limit, run doctor again.';
+  const counted = (n: number): string => ` Its automatic restart requests so far: ${n}. If that number keeps rising, its runs ` +
+    `keep ending: read why with \`journalctl --user -b -u ${HOST}\`.`;
 
   test('between two runs, a service gives how the last one ended, its restarts and that run\'s log, with no start or wait (#707)', async () => {
     const at = install();
@@ -279,19 +281,22 @@ describe('connectome doctor: check 1, the service', () => {
     for (const sub of ['auto-restart', 'auto-restart-queued']) {
       const r = await run(at, { states: { [HOST]: `activating/${sub}/exit-code/12/1/7/${ID}` } });
       expect(r.lines.slice(1, 7)).toEqual([
-        `✗ The service ${HOST} is activating (${sub}), its last run: result exit-code, exit status 7, 12 restarts by systemd.`,
-        `  Next: its last run ended, and systemd starts it again on its own. Read why it ended with \`${LAST_RUN}\`, and put that right.`,
+        `✗ The service ${HOST} is activating (${sub}), its last run: result exit-code, exit status 7, automatic restart requests so far: 12.`,
+        `  Next: ${LAST_RUN}${EARLIER()}${SCHEDULED}`,
         expect.stringMatching(/^✗ No host answers: /),
-        '  Next: put right what ended its last run, as the service\'s line says, then run doctor again.',
+        '  Next: systemd has scheduled a restart of the service. Check its last run, as the service\'s line says, then run doctor again.',
         expect.stringMatching(/recipe\.json doesn't load: /),
-        '  Next: correct it, then run doctor again: systemd starts the service again on its own.',
+        '  Next: correct it, then run doctor again: systemd has scheduled a restart of the service.',
       ]);
       expect(r.out).not.toContain('systemctl --user start');
     }
     const r = await run(at, { states: { [HOST]: 'activating/auto-restart/signal/0/3/11' } });
-    expect(r.lines[1]).toEndWith('is activating (auto-restart), its last run: result signal, ended by SIGSEGV.');
-    // Without the run's id, the unit's last lines are the nearest.
-    expect(r.lines[2]).toContain(`\`journalctl --user -u ${HOST} -n 50 --no-pager\``);
+    expect(r.lines[1]).toEndWith('is activating (auto-restart), its last run: result signal, ended by SIGSEGV, automatic restart requests so far: 0.');
+    expect(r.lines[2]).toBe('  Next: systemd supplied no invocation ID, so these recent messages of the unit may include other runs: ' +
+      `\`journalctl --user -u ${HOST} -n 50 --no-pager\`.${EARLIER()}${SCHEDULED}`);
+    // Restart=always starts a host that exits with 0 again too.
+    const clean = await run(at, { states: { [HOST]: `activating/auto-restart/success/2/1/0/${ID}` } });
+    expect(clean.lines[1]).toEndWith('is activating (auto-restart), its last run: exit status 0, automatic restart requests so far: 2.');
   });
 
   test('a start, a stop and a restart that the host asked for aren\'t called that, and a count of restarts is given (#707)', async () => {
@@ -316,15 +321,15 @@ describe('connectome doctor: check 1, the service', () => {
     writeFileSync(join(at.work, 'recipe.json'), '{');
     // As systemd 255 shows a loop that its limit ended: the last run's result, not start-limit-hit.
     for (const [state, ended] of [
-      ['exit-code/5/1/7', 'result exit-code, exit status 7, 5 restarts by systemd'],
-      ['start-limit-hit/0/1/0', 'result start-limit-hit, exit status 0'],
-      ['timeout/0/2/9', 'result timeout, ended by SIGKILL'],
+      ['exit-code/5/1/7', 'result exit-code, exit status 7, automatic restart requests so far: 5'],
+      ['start-limit-hit/0/1/0', 'result start-limit-hit, exit status 0, automatic restart requests so far: 0'],
+      ['timeout/0/2/9', 'result timeout, ended by SIGKILL, automatic restart requests so far: 0'],
     ]) {
       const r = await run(at, { states: { [HOST]: `failed/failed/${state}/${ID}` } });
       expect(r.lines.slice(1, 7)).toEqual([
         `✗ The service ${HOST} is failed (failed), its last run: ${ended}.`,
-        `  Next: read why its last run ended with \`${LAST_RUN}\`, and put that right. Then clear systemd's limit on starts, and ` +
-          `start it: \`systemctl --user reset-failed ${HOST} && systemctl --user start ${HOST}\`.`,
+        `  Next: ${LAST_RUN}${EARLIER()} Put the cause right. Then clear systemd's limit on starts, and start it: ` +
+          `\`systemctl --user reset-failed ${HOST} && systemctl --user start ${HOST}\`.`,
         expect.stringMatching(/^✗ No host answers: /),
         '  Next: put right what ended its last run and start the service, as the service\'s line says.',
         expect.stringMatching(/recipe\.json doesn't load: /),
@@ -333,14 +338,50 @@ describe('connectome doctor: check 1, the service', () => {
     }
   });
 
-  test('the shell daemon\'s line starts no host that is restarting or failed (#707)', async () => {
+  test('a stopped shell daemon\'s line starts no host that is restarting or failed (#707)', async () => {
     const at = install({ shell: true });
     for (const host of ['activating/auto-restart/exit-code/2/1/7', 'failed/failed/exit-code/5/1/7']) {
-      const stopped = await run(at, { states: { [HOST]: host, [SHELL]: 'inactive/dead' } });
-      expect(stopped.lines[4]).toStartWith(`  Next: start it with \`systemctl --user start ${SHELL}\`, and read`);
-      const failed = await run(at, { states: { [HOST]: host, [SHELL]: 'failed/failed/exit-code/0/1/1' } });
-      expect(failed.lines[3]).toBe(`✗ The service ${SHELL} is failed (failed), its last run: result exit-code, exit status 1.`);
-      expect(failed.lines[4]).toEndWith(`start it: \`systemctl --user reset-failed ${SHELL} && systemctl --user start ${SHELL}\`.`);
+      const r = await run(at, { states: { [HOST]: host, [SHELL]: 'inactive/dead' } });
+      expect(r.lines[4]).toStartWith(`  Next: start it with \`systemctl --user start ${SHELL}\`, and read`);
+    }
+  });
+
+  test('while the shell daemon is failed or waits for a restart, only its own line gives a command (#707)', async () => {
+    const at = install({ shell: true });
+    const first = 'put the shell daemon right first, as its line says, then run doctor again.';
+    for (const [host, hostSaid] of [
+      ['inactive/dead', 'inactive (dead)'],
+      [`failed/failed/exit-code/5/1/7/${ID}`, 'failed (failed), its last run: result exit-code, exit status 7, automatic restart requests so far: 5'],
+    ]) {
+      for (const [shell, shellSaid, next] of [
+        ['failed/failed/exit-code/5/1/1', 'failed (failed), its last run: result exit-code, exit status 1, automatic restart requests so far: 5',
+          ` Put the cause right. Then clear systemd's limit on starts, and start it: \`systemctl --user reset-failed ${SHELL} && systemctl --user start ${SHELL}\`.`],
+        ['activating/auto-restart/exit-code/2/1/1',
+          'activating (auto-restart), its last run: result exit-code, exit status 1, automatic restart requests so far: 2', SCHEDULED],
+        // Only the host asks for a restart with 75.
+        ['activating/auto-restart/exit-code/2/1/75',
+          'activating (auto-restart), its last run: result exit-code, exit status 75, automatic restart requests so far: 2', SCHEDULED],
+      ]) {
+        for (const recipe of [null, '{']) {
+          if (recipe !== null) writeFileSync(join(at.work, 'recipe.json'), recipe);
+          else writeFileSync(join(at.work, 'recipe.json'), JSON.stringify({ name: 'Ember', agent: { name: 'ember', model: 'claude-test-model', systemPrompt: 'hello' } }));
+          const r = await run(at, { states: { [HOST]: host!, [SHELL]: `${shell}/${ID}` } });
+          expect(r.lines).toEqual([
+            `Checking the install at ${at.root}.`,
+            `✗ The service ${HOST} is ${hostSaid}.`,
+            `  Next: ${first}`,
+            `✗ The service ${SHELL} is ${shellSaid}.`,
+            `  Next: ${LAST_RUN}${EARLIER(SHELL)}${next}`,
+            expect.stringMatching(/^✗ No host answers: /),
+            `  Next: ${first}`,
+            ...(recipe === null ? [`✓ ${join(at.work, 'recipe.json')} loads.`]
+              : [expect.stringMatching(/^✗ .*recipe\.json doesn't load: /), `  Next: correct it, and ${first}`]),
+            '– Not checked: the model calls need the host running.',
+            '✓ Discord accepts the token.',
+            `Doctor found ${recipe === null ? 3 : 4} problems, marked ✗. 1 check wasn't made, marked –.`,
+          ]);
+        }
+      }
     }
   });
 
