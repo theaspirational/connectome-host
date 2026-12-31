@@ -1,8 +1,7 @@
-- `--audit-stores`, and the audit before an update's commit, now count only the
-  stores that a start opens: the active session's and each fleet child's active
-  one. Before, an old session whose store this release refuses or can't audit,
-  as for crossed summaries, made `--audit-stores` exit 1 and made an update go
-  back, though no start opens that store (#703). Such a store still gets its
-  line, and one more line says how many there are and what a later `/session
-  switch` to one would meet. Where `sessions.json` names no active session that
-  it lists, `--audit-stores` still counts every store.
+- `--audit-stores`, and the audit before an update's commit, no longer fail
+  because an inactive session's store is refused for crossed summaries (`store
+  topology rejected`). A start opens only the active session's store, but such
+  an old store made `--audit-stores` exit 1 and made an update go back (#703).
+  The store still gets its line, and one more line names each such session and
+  says what a later `/session switch` to it would meet. Every other failure
+  still counts, in an inactive session too.

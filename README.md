@@ -1262,9 +1262,9 @@ one that isn't there yet, which a start makes empty,
 the way a start of this version opens it, under the recipe `--recipe` names or
 else the one the last start saved. It opens them in place, so run it after a copy you'd go
 back to. It prints a line on stderr for each store under each agent name it opens it under, the recipe's or the default and each session's own, or one for a store it doesn't open, and exits 0 when no store
-that a start opens, the active session's and the fleet children's active ones,
-was refused and every such one there was audited, 1 otherwise. A failure in
-another session's store is said, and one line counts them. Run it with the
+was refused and every one there was audited, 1 otherwise. One refusal doesn't
+count: an inactive session's store refused for crossed summaries alone, since
+a start opens only the active session's. Run it with the
 agents stopped: "Updating an install" in
 [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) says when.
 

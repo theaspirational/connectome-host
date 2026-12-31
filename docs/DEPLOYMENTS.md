@@ -404,7 +404,7 @@ node '<context-manager>/dist/scripts/drain-autobiographical.js' '<store-copy>' '
 ```
 
 - The drain takes the resident's tool definitions from `--tools-log`: from the last streamed call there whose kept raw request holds tool definitions. So that call has to be the resident's own, not a subagent's, though the same log holds both. The log has to come from a host on the `anthropic` provider. Such a host keeps an ordinary call's raw request only when it was started with `LLM_CALLS_FULL_PAYLOADS=1`. So, if the resident still runs on a release that opens its store, restart it with that variable set, and stop it just after one of its turns, before you copy the store. The turn is a real one, and the store keeps it. A call whose log record would pass 16 MiB is kept without its raw request (`MAX_RECORD_BYTES` in `src/logging-record.ts`). So a turn whose calls' records are that large gives the drain no definitions. Pass the log that the restart began: each start of the host begins a new `llm-calls.<iso>.jsonl` in the data directory. Without the definitions, the drain can't compress a chunk with tool calls. When the model is a Fable or Mythos model, it can't compress any chunk. Choose `lossless` or `compact` then, which need no drain. A drain that stops short exits 1 and says why (`not drained (max-steps)`, at `--max-steps`, 200 unless given). When you run it again with the same flags on the same copy, leaving out any `--clear-merge-quarantine`, it goes on from where it stopped. A drain that finishes with quarantines left also exits 1, and says how many. A merge's quarantine clears with `--clear-merge-quarantine=<key>` on the next run. `audit-topology` names the key of a merge quarantine that stands beside a stranded summary. The drain has no flag that clears a compression quarantine, as `audit-topology` says, so a drain that ends with one can't exit 0. (`connectome quarantine`, under "Compression quarantine" below, asks a running host, not a copy.) Run the drain until it exits 0.
-- Then audit the copy again, with the same `--namespace`. The copy takes the store's place only when three runs each exited 0: the repair with `--apply`, the drain's last run after a `rebuild`, and the audit. Read the repair's output and the drain's. Put the copy in the store's place, and keep the original beside it untouched. Then run the host's store audit before you start the resident, since the scripts open the copy audit-only. Run that audit as "Updating an install" says under "Then run the new version's store audit". That section covers two kinds of fleet child. The recipe's run audits a child that the recipe names. A run on its own directory audits a child that `fleet--launch` started. Start the resident only when the host's audit exits 0 and its line for the repaired store says `opens`, since the exit status leaves out an inactive session's store. If not, put the original back. If the repair or the audit doesn't exit 0, or a drain can't be brought to exit 0 that way, discard the copy: the store is as it was when you copied it.
+- Then audit the copy again, with the same `--namespace`. The copy takes the store's place only when three runs each exited 0: the repair with `--apply`, the drain's last run after a `rebuild`, and the audit. Read the repair's output and the drain's. Put the copy in the store's place, and keep the original beside it untouched. Then run the host's store audit before you start the resident, since the scripts open the copy audit-only. Run that audit as "Updating an install" says under "Then run the new version's store audit". That section covers two kinds of fleet child. The recipe's run audits a child that the recipe names. A run on its own directory audits a child that `fleet--launch` started. Start the resident only when the host's audit exits 0 and its line for the repaired store and namespace says `opens`: the exit status leaves out an inactive session's store refused for crossed summaries. If not, put the original back. If the repair or the audit doesn't exit 0, or a drain can't be brought to exit 0 that way, discard the copy: the store is as it was when you copied it.
 
 Two traps. First, any open of a store with a normal strategy configuration chunks its newest messages under that configuration. So check a store only on a copy, with the host's audit or the audit-only scripts. Never open a live store from a script of your own. Second, a copy of a running store reads whatever state was last written to disk, so copy a stopped store.
 
@@ -678,13 +678,10 @@ it, and what has to happen first. A pull doesn't stop for it. So:
   an install" says
   what else the audit covers and what each line it prints asks of you; for
   a store it refused or couldn't audit, that's going back, below, or a
-  repair or correction and the audit again. That holds for the stores a
-  start opens, the active session's and each fleet child's active one,
-  which alone decide the exit status. An inactive session, one that
-  `sessions.json` lists beside the active one, as from before a `/session
-  new`, can be refused and the audit still exit 0: update, and leave its
-  store as it is, but do what its line says before you switch to it. For a
-  store another process
+  repair or correction and the audit again. An inactive session's store
+  refused for crossed summaries alone doesn't change the exit status. That
+  section says what an inactive session is, and why you can update and leave
+  such a store as it is. For a store another process
   holds, a busy data directory or a pending restore, do what that section
   says of it instead. Then start the servers you stopped, and the agents.
 - **To go back,** stop the agents again, with any fleet children still
@@ -962,22 +959,23 @@ while a clone installs from its tag's `bun.lock`. So:
     the child's last start saved, in the audit's environment. The audit can open
     a store under more than one agent name: the recipe's name or the default,
     and each session's own. On stderr, it prints a line for each store under
-    each such name. It prints a line too for a store that it doesn't open. Only
-    the stores that a start opens decide the exit status: the active session's,
-    and the active one of each fleet child that it audits. It exits 0 when none
-    of those was refused and each one that is there was audited.
-    An inactive session is one that `sessions.json` lists beside the active one,
-    such as the session from before a `/session new`. A start doesn't open its
-    store. The audit does, and prints its line, but a failure there doesn't
-    change the exit status. One more line for the data directory then says how
-    many such stores failed. You can update and leave those stores as they are.
-    But do what a store's line says before you switch to its session. A
-    `/session switch` to a session whose store is refused can leave the host
-    with no session, and the next start opens that session and fails too. To get
-    out of that, stop the host. Then set `activeSessionId` in the data
-    directory's `sessions.json` to the id of the session that ran before. When
-    `sessions.json` names no active session that it lists, this audit counts
-    every store, to be safe.
+    each such name. It prints a line too for a store that it doesn't open. It
+    exits 0 when no store was refused and every store there was audited.
+    One refusal doesn't count: an inactive session's store refused for crossed
+    summaries, and for nothing else. An inactive session is one that
+    `sessions.json` lists beside the active one, such as the session from before
+    a `/session new`. A start doesn't open its store. The audit still prints the
+    store's line, which says `refused: store topology rejected`. One more line for
+    the data directory names each such session. You can update and leave those
+    stores as they are. But repair such a store before you switch to its session,
+    as ["Crossed summaries: auditing and repairing a
+    store"](#crossed-summaries-auditing-and-repairing-a-store), above, says. A
+    `/session switch` to it can leave the host with no session, and the next
+    start opens that session and fails too. To get out of that, stop the host.
+    Then set `activeSessionId` in the data directory's `sessions.json` to the id
+    of the session that ran before. Any other failure counts, in an inactive
+    session too. When `sessions.json` names no active session that it lists, a
+    crossed store counts as well.
     A session can name a store in its data directory that isn't there yet. Such a
     store gets a line and no failure, since a start makes an empty one. The
     audit refuses a session's store directory that is there but holds no
@@ -1000,17 +998,17 @@ while a clone installs from its tag's `bun.lock`. So:
     the data directory. A copy made while it was pending holds the unfinished
     restore. So don't go back to that copy, and make another beside it after the
     recovery, before you run the audit again.
-    Each other line that says `refused:`, or that starts `Couldn't audit`, names
-    a store or a directory that the new version didn't open, and why. Unless
-    that is an inactive session's store, go back, below, which restores the
-    copy. A store that lies outside its data directory, or that holds a link to
-    something outside it, isn't opened, since the copy doesn't hold what it
-    reaches. Its line says how to go on. Some lines say that a strategy called a
-    model while opening a store. No audit can answer for such a store; only a
-    start can. Whether to start on it is your call. A store can be refused for
-    crossed summaries, and its line then says `store topology rejected`. Such a
-    store can instead be repaired on a copy of the stopped store, as ["Crossed
-    summaries: auditing and repairing a
+    Each other line that says `refused:`, or that starts `Couldn't audit`,
+    names a store or a directory that the new version didn't open, and why.
+    Unless it is a refusal that doesn't count, as above, go back, below, which
+    restores the copy. A store that lies outside its data
+    directory, or that holds a link to something outside it, isn't opened, since
+    the copy doesn't hold what it reaches. Its line says how to go on. Some
+    lines say that a strategy called a model while opening a store. No audit can
+    answer for such a store; only a start can. Whether to start on it is your
+    call. A store can be refused for crossed summaries, and its line then says
+    `store topology rejected`. Such a store can instead be repaired on a copy of
+    the stopped store, as ["Crossed summaries: auditing and repairing a
     store"](#crossed-summaries-auditing-and-repairing-a-store), above, says.
     Then put the repaired copy in the store's place, keep the original, and run
     the audit again before you start. The repair's own check opens the copy
@@ -1174,12 +1172,13 @@ first: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`.
      this run's other lines, as below, before you run this step again.
    - If the command exits with a status other than 0 for anything else, go back
      by step 12. Look for lines that say `refused:` or start with
-     `Couldn't audit`. Each such line names a cause, unless it names an inactive
-     session's store, as "By hand" says. The exit status leaves those out.
+     `Couldn't audit`. Each such line names a cause, unless it is an inactive
+     session's refusal that doesn't count, as "By hand" says.
    - If a line says `memory changed at load`, the store lost summaries. The
-     installed version removed them when the audit opened the store. Its first
-     start would remove them too. The line also gives words that you can say to
-     the resident. To keep the memory as it was, go back by step 12.
+     installed version removed them when the audit opened the store. A start
+     that opens the store would remove them too. The line also gives words that
+     you can say to the resident. To keep the memory as it was, go back by step
+     12.
 7. **Take the old service away, and keep its file.** Run
    `systemctl --user disable --now <unit>`. Move its unit file into the copy. If
    it has a drop-in directory (`<unit>.d`), move that too. Then run
