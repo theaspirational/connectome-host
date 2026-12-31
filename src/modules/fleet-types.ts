@@ -56,6 +56,7 @@ export type IncomingCommand =
   /** A switch's request of a fleet child, from its parent's install host:
    *  quiesce under the switch's reason and wait for its turns, answering
    *  whether it drained and who holds a turn; or end the switch's quiesce.
+   *  A parent's armed restart asks with `look`, which holds nothing.
    *  Response is `update-response`. */
   | { type: 'update-request'; request: import('../update/quiesce.js').SwitchRequest; corrId: string };
 

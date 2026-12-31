@@ -281,6 +281,7 @@ const framework = (agents: Array<{ name: string; state: { status: string } }> = 
       };
     },
     getQueueDepth: () => (holding('queue') ? 1 : 0),
+    getModule: () => null,
     pushEvent,
     getAllModules: () => hold?.startsWith('subagent') || hold === 'wake-gap'
       ? [{

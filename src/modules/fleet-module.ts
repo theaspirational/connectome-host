@@ -2351,7 +2351,7 @@ export class FleetModule implements Module {
   }
 
   private recordEvent(child: FleetChild, event: WireEvent): void {
-    if (event.type === 'panel-response') {
+    if (event.type === 'panel-response' || event.type === 'update-response') {
       this.fanOutEvent(child.name, event);
       return;
     }
@@ -2528,7 +2528,8 @@ export class FleetModule implements Module {
   async requestSwitch(childName: string, request: SwitchRequest, timeoutMs: number): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     const child = this.children.get(childName);
     if (child) await this.tryReopen(child, { withinBound: true });
-    return this.requestAnswer(childName, `update-${request.op}`, 'update-response', `the switch's ${request.op}`, timeoutMs,
+    const what = request.op === 'look' ? 'the question what is going there' : `the switch's ${request.op}`;
+    return this.requestAnswer(childName, `update-${request.op}`, 'update-response', what, timeoutMs,
       (corrId) => ({ type: 'update-request', request, corrId }));
   }
 

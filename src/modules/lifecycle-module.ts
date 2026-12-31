@@ -15,7 +15,7 @@ import { hostNoteMetadata } from '../speaker.js';
 import { EXACT_VERSION } from '../update/install.js';
 import { hostUpdate, type HostUpdate, type UpdateAnswer } from '../update/update.js';
 import {
-  TOOL_CANCEL, UNASKED_CHILD_TURN, armedName, holdLine, statusLines, toolWays, updateHoldLine,
+  TOOL_CANCEL, UNASKED_CHILD_TURN, armedName, childrenAtWork, holdLine, statusLines, toolWays, updateHoldLine,
 } from '../web/update-text.js';
 import {
   SELF_RESTART_EXIT_CODE,
@@ -237,7 +237,7 @@ export class LifecycleModule implements Module {
         data:
           `A restart is already pending, asked for by ${this.asker(pending, caller)} at ${this.when(pending.requestedAt)} ` +
           `(reason: ${pending.reason}). It happens once this turn ends and nothing is in flight, work that an extension ` +
-          `reports included. \`cancel: true\` disarms it.${this.restartHeld('`cancel: true`')}`,
+          `reports and a fleet child's work included. \`cancel: true\` disarms it.${this.restartHeld('`cancel: true`')}`,
       };
     }
 
@@ -290,7 +290,7 @@ export class LifecycleModule implements Module {
       success: true,
       data:
         `Restart armed at ${this.when(armed.requestedAt)}. It happens once this turn ends and nothing is in flight, ` +
-        'work that an extension reports included: ' +
+        'work that an extension reports and a fleet child\'s work included: ' +
         `the host exits with code ${SELF_RESTART_EXIT_CODE} for whatever supervises it to start it again, and if nothing does, ` +
         'it stays down until someone starts it. With prompt caching on, a restart that picks up changed tools or a ' +
         'changed system prompt writes your prompt cache afresh on your first turn after it. ' +
@@ -320,7 +320,7 @@ export class LifecycleModule implements Module {
     const by = call.callerAgentName ?? null;
     const plainRestart = (pending: NonNullable<ReturnType<SelfRestartState['armedRequest']>>): string =>
       `a plain restart (lifecycle--restart) is pending, asked for by ${this.asker(pending, call.callerAgentName)} at ` +
-      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle and nothing is in flight, and ` +
+      `${this.when(pending.requestedAt)}. It restarts the host once every agent is idle and nothing is in flight, a fleet child's work included, and ` +
       (this.selfRestart ? 'lifecycle--restart with cancel: true disarms it, for an agent given that tool.'
         : 'it isn\'t yours to cancel, since ' +
         'lifecycle--restart isn\'t granted here.') +
@@ -371,9 +371,13 @@ export class LifecycleModule implements Module {
 
   private restartHeld(cancel: string | null): string {
     const holds = this.state.heldBy();
-    if (holds.length === 0) return '';
-    return ' ' + holdLine(holds, `To get past it: ${cancel === null ? '' : `${cancel}, or `}an ordinary stop or restart of ` +
-      'the host by the person who runs it, which doesn\'t wait for that work and cuts it off.', (iso) => this.when(iso));
+    const children = this.state.heldByChildren();
+    if (holds.length === 0 && children === null) return '';
+    const past = `To get past it: ${cancel === null ? '' : `${cancel}, or `}an ordinary stop or restart of ` +
+      'the host by the person who runs it, which doesn\'t wait for that work and cuts it off.';
+    const waited = children === null ? '' : ` When the host last asked its fleet children, at ${this.when(children.at)}, it had to ` +
+      `wait for ${childrenAtWork(children.children)}, and it does so however long that takes.`;
+    return `${waited} ${holds.length === 0 ? past : holdLine(holds, past, (iso) => this.when(iso))}`;
   }
 
   private asker(request: SelfRestartRequest, caller?: string): string {

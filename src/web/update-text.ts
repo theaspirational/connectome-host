@@ -219,6 +219,20 @@ export function holdLine(holds: ExtensionHold[], past: string, when?: (iso: stri
   return `It waits now for work reported by ${holdNames(holds, when)}, however long that takes. ${past}`;
 }
 
+/** What each fleet child that keeps an armed restart waiting said is going there. */
+export function childrenAtWork(children: HostQuiet[]): string {
+  return list(children.map((child) => {
+    const work = !child.answered ? [child.why] : [
+      ...(child.activeTurnAgents.length > 0 ? [`mid-turn: ${list(child.activeTurnAgents)}`]
+        : child.drained ? [] : ['a wake whose turn hasn\'t started']),
+      ...child.inFlight ?? [],
+      ...(child.backgroundScripts > 0 ? [`${child.backgroundScripts} background script${child.backgroundScripts === 1 ? '' : 's'}`] : []),
+      ...(child.operatorHold !== undefined ? [operatorHeld(child.operatorHold)] : []),
+    ];
+    return `fleet child "${child.host}" (${work.join('; ')})`;
+  }));
+}
+
 const personRestart = (ways: ReaderWays): string => ways.person === undefined ? ways.restart : `the person's ${ways.person.restart}`;
 
 export function updateHoldLine(

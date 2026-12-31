@@ -282,6 +282,13 @@ describe('headless daemon — panel-request / panel-response', () => {
     expect(after.status).not.toBe(409);
   });
 
+  test("a parent's look is answered with what is going here, and leaves the host serving", async () => {
+    const looked = await switchRequest({ op: 'look', since: '2026-10-20T12:00:00.000Z' });
+    expect(looked).toMatchObject({ ok: true, data: { answered: true, drained: true, activeTurnAgents: [], backgroundScripts: 0 } });
+    expect(looked.data).not.toHaveProperty('inFlight');
+    expect((await switchRequest({ op: 'resume' })).data).toEqual({ resumed: false, why: 'it was serving' });
+  });
+
   test("a command that changes the session is refused while this host is quiesced for a release switch, changing nothing, and goes once it has resumed", async () => {
     const quiesced = await switchRequest({ op: 'quiesce', to: '9.9.9', waitMs: 0 });
     expect(quiesced.ok).toBe(true);

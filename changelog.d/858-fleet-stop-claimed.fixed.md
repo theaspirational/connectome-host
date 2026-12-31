@@ -3,5 +3,5 @@
   checks it could still start work that the stop then cut off. The parent says so in the `shutdown` it sends
   (`stopClaimed: true`), whether its recipe or an extension made the fleet. Both hosts need this release, and so does
   the package copy an extension takes its `FleetModule` from: an older one ignores or omits it. Unchanged: a parent's
-  armed restart and `--exit-when-idle` don't first ask for the child's work, and `fleet--kill`, `fleet--restart` and a
+  `--exit-when-idle` doesn't first ask for the child's work, and `fleet--kill`, `fleet--restart` and a
   parent's ordinary stop don't by themselves set `api.stopClaimed`.

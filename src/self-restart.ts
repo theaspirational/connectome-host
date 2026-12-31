@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ChildrenHold } from './restart-children.js';
 import type { ExtensionHold } from './web/update-text.js';
 
 /** EX_TEMPFAIL: nonzero, so `Restart=on-failure` and a fleet parent's
@@ -45,6 +46,7 @@ export class SelfRestartState {
   private headless = false;
   private armed: { dataDir: string; request: SelfRestartRequest } | null = null;
   private holds: () => ExtensionHold[] = () => [];
+  private children: (request: string) => ChildrenHold | null = () => null;
 
   constructor(bootId: string = randomUUID()) {
     this.bootId = bootId;
@@ -64,6 +66,15 @@ export class SelfRestartState {
 
   heldBy(): ExtensionHold[] {
     return this.armed ? this.holds() : [];
+  }
+
+  attachChildren(children: (request: string) => ChildrenHold | null): void {
+    this.children = children;
+  }
+
+  /** The fleet children the armed restart waited for when they were last asked. */
+  heldByChildren(): ChildrenHold | null {
+    return this.armed ? this.children(this.armed.request.requestedAt) : null;
   }
 
   isArmed(): boolean {

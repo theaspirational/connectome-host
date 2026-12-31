@@ -23,10 +23,11 @@ export interface SwitchFleet {
   requestSwitch(name: string, request: SwitchRequest, timeoutMs: number): Promise<{ ok: boolean; data?: unknown; error?: string }>;
 }
 
-/** A request the install's host makes of a fleet child: quiesce under the
- *  switch's reason for `to`, or end the switch's quiesce. `since` is when an
- *  agent armed the update that asks, and tells one arming from another. */
-export type SwitchRequest = { op: 'quiesce'; to: string; waitMs: number; since?: string } | { op: 'resume' };
+/** A request a parent makes of a fleet child: quiesce under the switch's
+ *  reason for `to`, end the switch's quiesce, or say what is going there and
+ *  hold nothing (`look`, for a restart that an agent armed). `since` is when
+ *  the agent armed what asks, and tells one arming from another. */
+export type SwitchRequest = { op: 'quiesce'; to: string; waitMs: number; since?: string } | { op: 'resume' } | { op: 'look'; since: string };
 
 export interface SwitchQuiet {
   drained: boolean;
@@ -50,9 +51,12 @@ const isCount = (value: unknown): value is number => typeof value === 'number' &
 const MAX_WAIT_MS = 2 ** 31 - 1 - ANSWER_MARGIN_MS;
 const isWait = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_WAIT_MS;
 
+function counted(host: string, { drained, activeTurnAgents, backgroundScripts }: HostModeStatus): HostQuiet {
+  return { host, answered: true, drained, activeTurnAgents, backgroundScripts };
+}
+
 function quiet(host: string, status: HostModeStatus): HostQuiet {
-  if (!status.quiesced) return { host, answered: false, why: SERVING_AGAIN };
-  return { host, answered: true, drained: status.drained, activeTurnAgents: status.activeTurnAgents, backgroundScripts: status.backgroundScripts };
+  return status.quiesced ? counted(host, status) : { host, answered: false, why: SERVING_AGAIN };
 }
 
 /** agent-framework bounds its own part of the wait (1 second to 10 minutes),
@@ -99,6 +103,24 @@ async function askChildren(fleet: SwitchFleet | null, to: string, waitMs: number
 // before it answers a quiesce (QUIESCE_TIMEOUT_MIN_MS).
 export async function lookAtChildren(fleet: SwitchFleet | null, to: string, since?: string): Promise<HostQuiet[]> {
   return askChildren(fleet, to, 0, since);
+}
+
+/** What one child says is going there. It holds nothing there, so there is
+ *  nothing to end after it. The limit covers connecting to the child again. */
+export async function lookAtChild(fleet: SwitchFleet, name: string, since: string, limitMs: number): Promise<HostQuiet> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fleet.requestSwitch(name, { op: 'look', since }, limitMs).then((answer) => childQuiet(name, answer)),
+      new Promise<HostQuiet>((late) => {
+        timer = setTimeout(() => late({ host: name, answered: false, why: `it gave no answer in ${limitMs} ms` }), limitMs);
+      }),
+    ]);
+  } catch (error) {
+    return { host: name, answered: false, why: said(error) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function quiesceForSwitch(
@@ -157,11 +179,16 @@ export async function resumeLeftChildren(fleet: SwitchFleet, children: Array<{ n
 
 export async function answerSwitchRequest(framework: QuiesceFramework, request: unknown): Promise<Record<string, unknown>> {
   const asked = request as Record<string, unknown> | null;
+  const operatorHeld = (status: HostModeStatus) => status.quiesced && !isSwitchQuiesce(status.reason)
+    ? { operatorHold: status.reason ? { reason: status.reason } : {} } : {};
   if (asked?.op === 'resume') return resumeIfSwitch(framework);
+  if (asked?.op === 'look') {
+    const status = framework.getHostModeStatus();
+    return { ...counted(THIS_HOST, status), ...operatorHeld(status) };
+  }
   if (asked?.op === 'quiesce' && typeof asked.to === 'string' && asked.to !== '' && isWait(asked.waitMs)) {
     const status = await quiesceAndWait(framework, switchQuiesceReason(asked.to), asked.waitMs);
-    const held = status.quiesced && !isSwitchQuiesce(status.reason);
-    return { ...quiet(THIS_HOST, status), ...(held ? { operatorHold: status.reason ? { reason: status.reason } : {} } : {}) };
+    return { ...quiet(THIS_HOST, status), ...operatorHeld(status) };
   }
   throw new Error(`This fleet child can't read the switch's request (${JSON.stringify(request)?.slice(0, 200)}), so it did ` +
     "nothing. It may run another release than the install's host does: fleet--restart of it starts it on the host's release.");

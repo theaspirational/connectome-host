@@ -430,6 +430,18 @@ describe("a fleet child's answer", () => {
     }
   });
 
+  test('a look answers the same without a quiesce, with the hold of an operator who quiesced it, and changes nothing', async () => {
+    for (const [mode, hold] of [
+      [{}, {}], [{ quiesced: true, reason: 'maintenance' }, { operatorHold: { reason: 'maintenance' } }], [{ quiesced: true, reason: SWITCH }, {}],
+    ] as const) {
+      const { framework, calls } = fakeFramework({ ...mode, holders: ['kid-agent'], drainAfter: 5 });
+      expect(await answerSwitchRequest(framework, { op: 'look', since: '2026-10-20T12:00:00.000Z' })).toEqual({
+        host: 'this host', answered: true, drained: false, activeTurnAgents: ['kid-agent'], backgroundScripts: 1, ...hold,
+      });
+      expect(calls).toEqual([]);
+    }
+  });
+
   test("a request it can't read is refused, and changes nothing", async () => {
     for (const request of [
       null, {}, { op: 'resum' }, { op: 'quiesce', waitMs: 0 }, { op: 'quiesce', to: '', waitMs: 0 },

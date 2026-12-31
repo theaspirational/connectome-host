@@ -1,0 +1,9 @@
+- **Operators and recipe authors:** a restart that a fleet parent's agent armed (`lifecycle--restart`) now asks the
+  running children first, and waits while one says that it is busy: a turn, a background script, a subagent run, an
+  operator's work or work that an extension reports (#855). Before, it stopped them in the middle of it. Asking holds
+  nothing on the child, but as an update's try does, it closes the connection of another client that took the child's
+  socket. There is no time limit, so a child that is always busy, such as one with a script left running, holds the
+  restart until the agent cancels it (`cancel: true`) or the host is stopped the ordinary way. `headless.log` and the
+  agent's `lifecycle--restart` and `lifecycle--update check` name the child and what is going there. A child that
+  doesn't answer doesn't hold it, nor does one on a release before this one, which can't read the request: restart such
+  a child on this release first. Unchanged: `--exit-when-idle`, SIGTERM and `/quit` don't ask the children.

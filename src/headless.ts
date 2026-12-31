@@ -42,7 +42,7 @@ import { stopBeacon } from './beacon.js';
 import { join, resolve } from 'node:path';
 import type { AppContext } from './index.js';
 import { ExtensionHolds, extensionAtWork, extensionsWithoutReport, newExtensionWork } from './extensions.js';
-import { TOOL_CANCEL, holdNames, type ExtensionHold } from './web/update-text.js';
+import { TOOL_CANCEL, childrenAtWork, holdNames, type ExtensionHold } from './web/update-text.js';
 import type { TraceEvent } from '@animalabs/agent-framework';
 import { type IncomingCommand, matchesSubscription } from './modules/fleet-types.js';
 import { AgentTreeReducer } from './state/agent-tree-reducer.js';
@@ -52,6 +52,7 @@ import { VIEWER_SHOWS_MOUNTS, namesOutsideMounts } from './workspace-mounts.js';
 import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
+import { RestartChildren } from './restart-children.js';
 import { traceFollower } from './piped-turns.js';
 import {
   PANEL_OPS_THAT_CHANGE_THE_SESSION, operatorWorkRunning, refusedWhileSwitchQuiesced, refusedWhileSwitching, switchLeftForStop,
@@ -933,7 +934,7 @@ export async function runHeadless(
         try {
           const data = await (asked === 'quiesce' ? trackOperatorWork(app, "the release switch's quiesce", answering) : answering);
           const turnWork = data.drained === true && turnWorkInFlight() ? ['turn work'] : [];
-          const inFlight = asked === 'quiesce' ? [...turnWork, ...workBesideTurns(), ...extensionWorkForSwitch(cmd.request)] : [];
+          const inFlight = asked === 'quiesce' || asked === 'look' ? [...turnWork, ...workBesideTurns(), ...extensionWorkForParent(cmd.request)] : [];
           reply({ type: 'update-response', corrId: cmd.corrId, ok: true, data: inFlight.length > 0 ? { ...data, inFlight } : data });
         } catch (error) {
           reply({ type: 'update-response', corrId: cmd.corrId, ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -998,9 +999,18 @@ export async function runHeadless(
 
   const extensionWaitLogMs = testing.extensionWaitLogMs ?? EXTENSION_WAIT_LOG_MS;
   const extensionWaitRepeatMs = testing.extensionWaitRepeatMs ?? EXTENSION_WAIT_REPEAT_MS;
+  const waitLog = () => {
+    let logged = { request: '', names: '', at: 0 };
+    return (request: string, names: string, waits: (names: string) => string): void => {
+      const now = performance.now();
+      if (request === logged.request && now - logged.at < (names !== logged.names ? extensionWaitLogMs : extensionWaitRepeatMs)) return;
+      logged = { request, names, at: now };
+      log(waits(names));
+    };
+  };
   const followExtensions = () => {
     const holds = new ExtensionHolds(extensionWork);
-    let logged = { request: '', names: '', at: 0 };
+    const sayWait = waitLog();
     const look = (request: string, what: string, waits: (names: string) => string): ExtensionHold[] => {
       const { atWork, unreadable, holds: held } = holds.look(request);
       for (const { extensionName, why } of unreadable) {
@@ -1008,12 +1018,7 @@ export async function runHeadless(
       }
       if (atWork.length === 0) return [];
       const working = held.filter(({ extension }) => atWork.includes(extension));
-      const names = holdNames(working);
-      const now = performance.now();
-      if (request !== logged.request || now - logged.at >= (names !== logged.names ? extensionWaitLogMs : extensionWaitRepeatMs)) {
-        logged = { request, names, at: now };
-        log(waits(names));
-      }
+      sayWait(request, holdNames(working), waits);
       return working;
     };
     return { look, heldBy: (request: string) => holds.look(request).holds };
@@ -1038,9 +1043,23 @@ export async function runHeadless(
   };
   const heldByExtensions = (): ExtensionHold[] => exitExtensions.heldBy(exitRequest().request);
   selfRestart.attachHolds(heldByExtensions);
-  const extensionWorkForSwitch = (request: unknown): string[] => {
-    const { to, since } = request as { to: string; since?: unknown };
-    const what = `[update] the switch to ${to} that this host's parent asks about`;
+  const sayChildrenWait = waitLog();
+  const restartChildren = new RestartChildren({
+    // By name, as gracefulShutdown finds it: an extension's fleet can come from another copy of the class.
+    fleet: () => {
+      const fleet = app.framework.getModule('fleet') as Partial<FleetModule> | null;
+      return typeof fleet?.runningChildren === 'function' && typeof fleet.requestSwitch === 'function' ? fleet as FleetModule : null;
+    },
+    standing: (request) => app.stopping !== true && selfRestart.armedRequest()?.requestedAt === request,
+    waits: (request, { since, children }) => sayChildrenWait(request, `${childrenAtWork(children)}, since ${since}`, (names) =>
+      `the armed restart waits for ${names}, with no time limit: ${exitRequest().past}`),
+    unanswered: (name, why) => log(`the armed restart doesn't wait for fleet child "${name}" while it doesn't say what is going there: ${why}`),
+  });
+  selfRestart.attachChildren((request) => restartChildren.heldBy(request));
+  const extensionWorkForParent = (request: unknown): string[] => {
+    const { op, to, since } = request as { op: 'quiesce' | 'look'; to?: string; since?: unknown };
+    const what = op === 'look' ? 'the armed restart that this host\'s parent asks about'
+      : `[update] the switch to ${to} that this host's parent asks about`;
     const armed = typeof since === 'string' ? `${what} ${since}` : what;
     return switchExtensions.look(armed, what, (names) => `${what} hears of work reported by ${names}`)
       .map((hold) => `work reported by ${holdNames([hold])}`);
@@ -1408,7 +1427,8 @@ export async function runHeadless(
   // script left running, since a script that ends cleanly wakes no one
   // (agent-framework 0.28.0). --exit-when-idle, and an armed self-restart,
   // which exits 75 instead, also wait for scripts: they shut down once
-  // nothing at all has been in flight for the same 500 ms.
+  // nothing at all has been in flight for the same 500 ms. The self-restart then
+  // also waits until its fleet children, asked, aren't at work.
   {
     const IDLE_CONFIRM_MS = 500;
     let lastTryLogged = '';
@@ -1470,6 +1490,7 @@ export async function runHeadless(
       if (exitSince === 0) { exitSince = now; return; }
       if (now - exitSince < IDLE_CONFIRM_MS || !idleEmitted) return;
       if (restartArmed) {
+        if (!restartChildren.letGo(selfRestart.armedRequest()!.requestedAt, exitSince)) return;
         clearInterval(idlePoll);
         extensionWork.stopClaimed = true;
         void gracefulShutdown('self-restart', SELF_RESTART_EXIT_CODE);

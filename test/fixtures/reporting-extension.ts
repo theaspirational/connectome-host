@@ -68,6 +68,8 @@ export function register(api: ExtensionApi, config: Record<string, unknown>): vo
       if (existsSync(at('ask-held')) && !existsSync(at('held-by'))) {
         mark('held-by.tmp', JSON.stringify(selfRestart.heldBy()));
         renameSync(at('held-by.tmp'), at('held-by'));
+        mark('held-by-children.tmp', JSON.stringify(selfRestart.heldByChildren()));
+        renameSync(at('held-by-children.tmp'), at('held-by-children'));
       }
       if (existsSync(at(`start-${this.review}`)) && !existsSync(at(`${this.review}-started`))) void work(this.review);
     }, 5);

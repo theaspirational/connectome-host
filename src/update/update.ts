@@ -810,7 +810,7 @@ const NO_STOP = 'Nothing was armed: this host has no stop that a restart can use
 const STOPPING_FIRST = 'the host began stopping for another reason first.';
 const STOPPING_NOW = 'Nothing was armed: this host is stopping, so nothing armed now could begin. Ask again once ' +
   'it has started again.';
-const settled = (host: HostQuiet): boolean =>
+export const settled = (host: HostQuiet): boolean =>
   host.answered && host.drained && host.backgroundScripts === 0 && host.inFlight === undefined;
 const isHeld = (host: HostQuiet): boolean => host.answered && host.operatorHold !== undefined;
 const childHold = (hosts: HostQuiet[]): string | null => {

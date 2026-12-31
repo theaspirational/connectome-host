@@ -137,6 +137,65 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
   }
 }, 40_000);
 
+const kid = (dir: string): string => join(dir, 'kid');
+function startWithChild(registers?: 'fleet' | 'late-fleet') {
+  const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
+  return start('counter', {
+    ...(registers ? { registers, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
+    prepare: (dir) => {
+      mkdirSync(kid(dir));
+      writeFileSync(join(dir, 'kid.json'), JSON.stringify({
+        name: 'Extension work child',
+        agent: { name: 'kid', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
+        modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+        extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir: kid(dir), reports: 'counter' } } },
+      }));
+    },
+  });
+}
+async function childReady(run: ReturnType<typeof start>): Promise<void> {
+  await run.until('kid/load-1');
+  const ready = performance.now() + 10_000;
+  while (!/kid +ready/.test(await run.kidRow())) {
+    if (performance.now() > ready) throw new Error('the child never read ready');
+    await Bun.sleep(50);
+  }
+}
+
+for (const { whose, registers } of [
+  { whose: 'its recipe\'s fleet' },
+  { whose: 'a fleet that its extension added from another copy of the module', registers: 'late-fleet' as const },
+]) {
+  test(`an armed restart waits for the work of a real child of ${whose}, and names the child in the log and in its status`, async () => {
+    const run = startWithChild(registers);
+    try {
+      await childReady(run);
+      run.write('kid/start-review-1-1');
+      await run.until('kid/review-1-1-started');
+      run.write('arm-restart');
+      const waits = 'the armed restart waits for fleet child "kid" (work reported by extension "memory" (since ';
+      const deadline = performance.now() + 10_000;
+      while (!run.read('headless.log').includes(waits)) {
+        if (run.host.exitCode !== null || performance.now() > deadline) throw new Error('the restart never said which child it waits for');
+        await Bun.sleep(10);
+      }
+      run.write('ask-held');
+      await run.until('held-by-children');
+      expect(JSON.parse(run.read('held-by-children'))).toMatchObject({ children: [{ host: 'kid', inFlight: [expect.stringContaining('extension "memory"')] }] });
+      await Bun.sleep(1_500);
+      expect(run.host.exitCode).toBeNull();
+      expect([run.has('stop-1'), run.has('kid/stop-1')]).toEqual([false, false]);
+      run.write('kid/release-review-1-1');
+      expect(await run.host.exited).toBe(75);
+      expect(run.has('kid/review-1-1-saved')).toBe(true);
+      expect(run.read('kid/stop-1')).toBe('true');
+      expect(run.read('headless.log').split(waits)).toHaveLength(2);
+    } finally {
+      await run.finish({ withChild: true });
+    }
+  }, 40_000);
+}
+
 for (const { how, claimed, code, stop, registers } of [
   { how: 'its parent\'s armed restart', claimed: true, code: 75, stop: (run: ReturnType<typeof start>) => run.write('arm-restart') },
   { how: 'the armed restart of a parent whose extension registered the fleet', claimed: true, code: 75, registers: 'fleet' as const,
@@ -147,27 +206,9 @@ for (const { how, claimed, code, stop, registers } of [
   { how: 'a kill of it alone', claimed: false, code: null, stop: (run: ReturnType<typeof start>) => run.command('/fleet kill kid') },
 ]) {
   test(`a real fleet child stopped by ${how}: its extensions see stopClaimed ${claimed}${claimed ? ' and start nothing new' : ''}`, async () => {
-    const kid = (dir: string): string => join(dir, 'kid');
-    const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
-    const run = start('counter', {
-      ...(registers ? { registers, fleet: { autoStart: [child] } } : { modules: { fleet: { children: [child] } } }),
-      prepare: (dir) => {
-        mkdirSync(kid(dir));
-        writeFileSync(join(dir, 'kid.json'), JSON.stringify({
-          name: 'Extension work child',
-          agent: { name: 'kid', provider: 'mock', systemPrompt: 'This test does not infer.', strategy: { type: 'reporting' } },
-          modules: { subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
-          extensions: { memory: { kind: 'strategy', path: EXTENSION, config: { dir: kid(dir), reports: 'counter' } } },
-        }));
-      },
-    });
+    const run = startWithChild(registers);
     try {
-      await run.until('kid/load-1');
-      const ready = performance.now() + 10_000;
-      while (!/kid +ready/.test(await run.kidRow())) {
-        if (performance.now() > ready) throw new Error('the child never read ready');
-        await Bun.sleep(50);
-      }
+      await childReady(run);
       if (!claimed) run.write('kid/release-late-1');
       await stop(run);
       await run.until('kid/stop-1');
