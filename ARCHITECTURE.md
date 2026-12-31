@@ -260,6 +260,7 @@ Built in `createFramework()`. Tools are exposed as `<module>--<tool>`.
 Framework features configured by top-level recipe keys rather than modules:
 `conversations` (per-channel conversation forks from a dormant trunk agent),
 `subconscious` (a secondary agent with `tune_out`), `codeExecution`,
+`inferenceRouting` (the models MCPL servers' own inference requests run on),
 `maintenanceIntervalMs` (how often the context maintenance pass runs; 0 turns
 it off).
 

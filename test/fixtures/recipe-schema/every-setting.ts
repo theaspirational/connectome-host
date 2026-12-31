@@ -165,6 +165,7 @@ export const everySetting = {
   toolClassOverrides: { 'mcpl--x--*': ['media'] },
   maintenanceIntervalMs: 5000,
   inferenceBounds: { progressBounds: { beforeContentMs: 1, betweenEventsMs: 1, thinkTokensPerSecond: 1 }, flatMinimumMs: 1 },
+  inferenceRouting: { default: 'm', byFeature: { 'x.y': 'm' }, wildcards: { 'x.*': 'm' } },
   toolResultInlineMaxChars: 1000,
 };
 

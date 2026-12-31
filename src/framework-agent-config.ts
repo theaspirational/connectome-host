@@ -1,4 +1,4 @@
-import { AgentFramework } from '@animalabs/agent-framework';
+import { AgentFramework, type FrameworkConfig } from '@animalabs/agent-framework';
 import { nearestKey } from './recipe-schema.js';
 import { noteRecipeWarning } from './recipe-warnings.js';
 import type { Recipe } from './recipe.js';
@@ -177,6 +177,16 @@ export function systemPromptFor(systemPrompt: string): string {
  */
 export function codeExecutionOption(recipe: Recipe): { codeExecution?: NonNullable<Recipe['codeExecution']> } {
   return recipe.codeExecution ? { codeExecution: recipe.codeExecution } : {};
+}
+
+/**
+ * agent-framework's `inferenceRouting` option as `AgentFramework.create` takes
+ * it. Its type requires `default`, and an empty one refuses a request that no
+ * other entry gives a model, which is what a recipe without a default means.
+ */
+export function inferenceRoutingOption(recipe: Recipe): Pick<FrameworkConfig, 'inferenceRouting'> {
+  const routing = recipe.inferenceRouting;
+  return routing ? { inferenceRouting: { ...routing, default: routing.default ?? '' } } : {};
 }
 
 /**

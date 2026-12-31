@@ -2726,6 +2726,13 @@ const inferenceBounds = z.union([
   }, takes('false or an object')),
 ], takes('false or an object'));
 
+const modelName = () => nonBlankText('a model name that isn\'t blank');
+const inferenceRouting = z.strictObject({
+  default: modelName().optional(),
+  byFeature: mapOf(modelName(), 'an object of feature set → model').optional(),
+  wildcards: mapOf(modelName(), 'an object of pattern → model').optional(),
+}, takes('an object'));
+
 const OWN_SETTINGS_FORMS = '"all", "read" or a non-empty list of setting names';
 const ownSettings = z.union([
   oneOf(['all', 'read'], OWN_SETTINGS_FORMS),
@@ -2789,6 +2796,14 @@ const recipeShape = {
    * the "Inference bounds" section of the README its package ships gives them.
    */
   inferenceBounds: inferenceBounds.optional(),
+  /**
+   * The models that MCPL servers' `inference/request`s run on
+   * (FrameworkConfig.inferenceRouting), on this host's own provider and
+   * account: `byFeature` by the feature set a request names, then the first
+   * match of `wildcards`, then `default`. A request that none of them gives a
+   * model is refused, as every one is when this is left out.
+   */
+  inferenceRouting: inferenceRouting.optional(),
   /**
    * The residence's inline cap for tool results, in characters, passed to
    * agent-framework as FrameworkConfig.toolResultInlineMaxChars. Left out,

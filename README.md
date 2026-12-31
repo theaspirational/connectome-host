@@ -241,6 +241,37 @@ are in that option's doc in agent-framework's types, which its package ships
 an install). A value that isn't a finite number of at least 1000,
 agent-framework's own minimum, stops the load, naming it.
 
+`inferenceRouting`, at the recipe's top level, names the models that MCPL
+servers' own inference requests (`inference/request`) run on. Left out, every
+such request is refused, and the log says so once per server.
+
+```json
+"inferenceRouting": {
+  "byFeature": { "memory.extract": "claude-haiku-4-5" },
+  "wildcards": { "memory.*": "claude-sonnet-4-5" },
+  "default": "claude-haiku-4-5"
+}
+```
+
+A request names one of the server's feature sets. Its model is the
+`byFeature` entry for that name, else the first `wildcards` pattern that
+matches it (`*` stands for exactly one dot-separated segment), else
+`default`. Each key is optional, and a request that none of them gives a
+model is refused. A model name that is blank or not a string, or a key other
+than these three, stops the load, naming it.
+
+These requests go to this host's own provider (`agent.provider`) with its
+credentials, so **whatever a server asks for is billed to this host's
+account**, and the models must be ones that provider serves. The entries go
+by feature set, not by server, and `default` covers every server that
+advertises `inferenceRequest`, except those the agent deployed itself. To keep
+out a server that the recipe defines itself, with its own command or url, add
+`"disabledCapabilities": ["inferenceRequest"]` to its entry. That field isn't
+passed on for a server that `mcpl-servers.json` defines: list the feature sets
+it asks under in its `disabledFeatureSets`, which turns those sets off
+altogether, or leave `default` out and name only the feature sets you mean to
+pay for.
+
 ### Prose routing
 
 Plain assistant text (anything the model writes that is not a tool call) is

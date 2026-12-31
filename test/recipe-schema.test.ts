@@ -495,10 +495,11 @@ describe('unknown keys', () => {
     ['dendrite', base({ dendrite: {} })],
     ['inferenceBounds', base({ inferenceBounds: {} })],
     ['inferenceBounds.progressBounds', base({ inferenceBounds: { progressBounds: {} } })],
+    ['inferenceRouting', base({ inferenceRouting: {} })],
   ];
 
-  test('each of the 32 closed sections refuses an unknown key in one form, naming it and the keys it takes', () => {
-    expect(closed).toHaveLength(32);
+  test('each of the 33 closed sections refuses an unknown key in one form, naming it and the keys it takes', () => {
+    expect(closed).toHaveLength(33);
     for (const [at, recipe] of closed) {
       expect(() => validateRecipe(recipe)).not.toThrow();
       const target = at.replace(/\[(\d+)\]/g, '.$1').split('.').reduce<Record<string, unknown>>(
