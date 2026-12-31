@@ -357,6 +357,8 @@ export async function auditStores(dataDirs: string[], say: Say, options: AuditOp
             tell(`${store} (${outcome.namespace ?? here.namespace}): refused: ${outcome.refused}`, true);
           } else if (outcome.unaudited !== undefined) {
             tell(`Couldn't audit ${store}: ${outcome.unaudited}`, true);
+            // Held whatever the name, and the line gives none.
+            if (outcome.unaudited === HELD_OPEN) break;
           } else if (outcome.absent) {
             const listed = resident.indexed ? 'the index lists its session, and ' : '';
             tell(`${store} (${here.namespace}): ${listed}no store is there; a start makes an empty one`);
