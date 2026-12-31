@@ -36,6 +36,8 @@ Headless mode and the fleet protocol are specified in
   unavailable on the box, run everything as user services. A box reached only
   via a login user that differs from the agent user can be driven over SSH (or
   the terminal-sessions MCP).
+- **Windows** — a program that Windows starts when the user signs in, set up by
+  `connectome service install`. See [Windows](#windows).
 
 ---
 
@@ -125,6 +127,41 @@ holds it open. So if you delete a log while its service runs, nothing writes to
 it again until the next load. To cut a log, stop the service with its stop line,
 move or delete the log, and then start the service with its start line.
 
+#### Windows
+
+`connectome service install <recipe>` needs no administrator. An account that
+isn't one can make neither a Windows service nor a scheduled task that starts at
+sign-in, so the service is a value under the account's own `Run` key. It has
+three consequences:
+
+- The resident runs while its user is signed in. A locked screen doesn't stop
+  it. Signing out, or shutting down, ends it at once, and it starts again at the
+  next sign-in. What was stored stays; a turn under way is cut off.
+- Windows restarts nothing by itself, so what it starts is a supervisor, which
+  runs the host. When the host exits with anything but 0, the supervisor starts
+  it again: at once after 75, and otherwise after a second, then longer each time
+  up to a minute, until a host has run for a minute. When the supervisor ends,
+  Windows ends the host too.
+- It can be turned off under Startup apps, in Windows' settings or Task Manager.
+  `connectome` says when it is.
+
+| | Windows |
+|---|---|
+| stop, until the next sign-in | `connectome service stop` |
+| start | `connectome service start` |
+| take away | `connectome service remove` |
+| follow the log | `Get-Content logs\agent.log -Tail 50 -Wait` |
+
+`stop` asks the host over `ipc.sock`, as `/quit` does, and ends it after 90 s.
+The service's file is `connectome-<name>.json` in
+`%LOCALAPPDATA%\connectome\services`, with the script that Windows runs beside it.
+Past 32 MB, the next start of the host moves `logs\agent.log` to `agent.log.1`.
+A shell daemon isn't set up on Windows.
+
+An install there differs in one more thing: `current` is a file that holds
+`releases/<version>`, not a link, since Windows makes links only for an
+administrator or in Developer Mode.
+
 **Stopping only when idle.** A maintenance job, such as one that copies the
 data directory while the host is down, can ask a headless host to stop only if
 it is idle at that moment:
@@ -175,7 +212,8 @@ the 2 s a mention in a tuned-out channel waits before the subconscious's
 reader starts.
 
 Under the service that `connectome service install` writes, exit 0 means the
-service stays down (`Restart=on-failure`; launchd's `SuccessfulExit` false),
+service stays down (`Restart=on-failure`; launchd's `SuccessfulExit` false;
+Windows' supervisor ends),
 so the job starts it again when it is done. Never answer `busy` with
 `systemctl --user stop`: skip the run instead.
 
