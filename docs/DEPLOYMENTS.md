@@ -678,8 +678,10 @@ it, and what has to happen first. A pull doesn't stop for it. So:
   an install" says
   what else the audit covers and what each line it prints asks of you; for
   a store it refused or couldn't audit, that's going back, below, or a
-  repair or correction and the audit again. Then start the servers you
-  stopped, and the agents.
+  repair or correction and the audit again. A store another process holds,
+  or a busy data directory, asks for neither going back nor a repair, but
+  for what that section says of it. Then start the servers you stopped, and
+  the agents.
 - **To go back,** stop the agents again, with any fleet children still
   running, the daemon if its checkout moved, and the MCPL servers reached
   by `url` that you stopped before the copy. Check the noted commits out
@@ -960,17 +962,19 @@ while a clone installs from its tag's `bun.lock`. So:
     audit refuses a session's store directory that is there but holds no
     store. A start refuses it too. Mount the store's volume if it isn't
     mounted. The copy that you took before the audit doesn't hold the store on
-    that volume. So copy what each agent keeps again, and then run the audit
-    again. If the session is to begin empty instead, remove the directory.
+    that volume. So copy what each agent keeps again, beside the first copy, and
+    then run the audit again. If the session is to begin empty instead, remove
+    the directory.
     A line that says that another process holds a store, or that the data
     directory is busy, says nothing against a store. Something still uses it,
     most often a running host. Don't go back or repair a store for such a line.
     Stop the host if it runs. Let anything else, such as another audit, a backup
-    or a restore, finish. Then run the audit again. Keep the copy that you took
-    as it is, since an audit may already have changed other stores. If the host
-    ran while you copied, the copy can lack what the host wrote, or hold only a
-    part of it.
-    Otherwise, each line that says `refused`, or that starts `Couldn't audit`,
+    or a restore, finish. If the host ran while you copied, or since, make a
+    second copy now that it's stopped, beside the first, and keep both. The first
+    can lack what the host wrote, or hold only a part of it. The second has all
+    of it, but can also hold stores that an audit has already changed. Then run
+    the audit again.
+    Each other line that says `refused`, or that starts `Couldn't audit`,
     names a store or a directory that the new version didn't open, and why. Then
     go back, below, which restores the copy. A store that lies outside its data
     directory, or that holds a link to something outside it, isn't opened, since
