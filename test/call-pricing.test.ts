@@ -172,6 +172,7 @@ describe('Anthropic per-call pricing', () => {
     expect(anthropicCacheReadMultiplier('claude-sonnet-5-5')).toBe(0.05);
     expect(anthropicCacheReadMultiplier('bedrock:claude-sonnet-5-5')).toBe(0.05);
     expect(anthropicCacheReadMultiplier('bedrock:global.anthropic.claude-sonnet-5-5')).toBe(0.05);
+    expect(anthropicCacheReadMultiplier('bedrock:global.anthropic.claude-fable-5-1')).toBe(0.025);
     expect(anthropicCacheReadMultiplier('some-unknown-model')).toBe(0.1);
   });
 
