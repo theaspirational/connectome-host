@@ -19,6 +19,7 @@ function hostPackage(hostDir: string, version: string): void {
   writeFileSync(join(hostDir, 'package.json'), JSON.stringify({ name: '@animalabs/connectome-host', version }));
   cpSync(join(import.meta.dir, '..', 'src', 'update'), join(hostDir, 'src', 'update'), { recursive: true });
   cpSync(join(import.meta.dir, '..', 'src', 'backup', 'guard.ts'), join(hostDir, 'src', 'backup', 'guard.ts'));
+  cpSync(join(import.meta.dir, '..', 'src', 'sync-path.ts'), join(hostDir, 'src', 'sync-path.ts'));
   writeFileSync(join(hostDir, 'src', 'index.ts'), [
     "import { writeFileSync } from 'node:fs';",
     "import { lockData } from './backup/guard.js';",
