@@ -13,8 +13,8 @@
   `temperature: 0` to a Claude model that always thinks, since both 5.6 models
   answer one with a 400.
   - An agent already on either model with the standard kv-unified block may get
-    another layout once, from the new cache-read price, and so write its prompt
-    cache once more.
+    another layout from the new cache-read price, and so write its prompt cache
+    again.
   - The costs in the TUI, `/usage` and the web UI beside the call ledger come from
     membrane's own price table. Until a membrane release lists these models, they
     show Opus 5's prices for Opus 5.6 and $0.20 cache reads for Sonnet 5.6.

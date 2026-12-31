@@ -10,7 +10,8 @@
  * Fable 5.1 and Claude Mythos 5.1 read at 0.025x ($0.25/MTok), a quarter of
  * the 5 pair's rate, Claude Fable 5.2 and Claude Mythos 5.2 at 0.025x too
  * ($0.20/MTok), and Claude Opus 5.5 and 5.6 and Claude Sonnet 5.5 and 5.6
- * at 0.05x ($0.20 on Opus, $0.10 on Sonnet).
+ * at 0.05x ($0.20 on Opus, $0.10 on Sonnet; Sonnet 5.5 at 0.1x before
+ * October 7, 2026).
  *
  * Source: https://platform.claude.com/docs/en/about-claude/pricing
  */
@@ -20,6 +21,12 @@ import type { CallCostBreakdown } from './web/protocol.js';
 export const ANTHROPIC_PRICING_VERSION = 'anthropic-public-2026-12-31';
 
 const DEFAULT_CACHE_READ_MULTIPLIER = 0.1;
+
+// "We've lowered the price of prompt cache reads on Claude Sonnet 5.5 from
+// $0.20 USD to $0.10 USD per million tokens" (Claude Platform release notes,
+// October 7, 2026). The notes give no time; the day is taken from its start
+// in UTC, as Anthropic's cost reports count days.
+const SONNET_5_5_READ_CUT = Date.parse('2026-10-07T00:00:00Z');
 
 interface BaseRate {
   inputPerMillion: number;
@@ -39,12 +46,14 @@ export interface PriceableCallUsage {
   serviceTier?: string;
 }
 
+/** The rates are those in force at `timestamp`; today's when it names no
+ *  time, as `priceCall`'s empty one. */
 export function priceAnthropicCall(
   model: string,
-  _timestamp: string,
+  timestamp: string,
   usage: PriceableCallUsage,
 ): CallCostBreakdown | undefined {
-  const rate = anthropicBaseRate(model, anthropicPromptTokens(usage));
+  const rate = anthropicBaseRate(model, anthropicPromptTokens(usage), timestamp);
   if (!rate || usage.unclassifiedCacheWriteTokens > 0) return undefined;
 
   // Public list pricing covers standard service. Priority Tier is contract
@@ -90,7 +99,7 @@ function anthropicPromptTokens(usage: PriceableCallUsage): number {
   return usage.inputTokens + usage.cacheReadTokens + usage.cacheWrite5mTokens + usage.cacheWrite1hTokens;
 }
 
-function anthropicBaseRate(model: string, promptTokens: number): BaseRate | undefined {
+function anthropicBaseRate(model: string, promptTokens: number, timestamp = ''): BaseRate | undefined {
   // The 5.2 and 5.1 pairs first: their prefixes also match the Fable 5 /
   // Mythos 5 test below, and they read from cache at 0.025x. The 5.2 pair is
   // $8/$40 (pricing page, read 2026-11-09).
@@ -113,7 +122,8 @@ function anthropicBaseRate(model: string, promptTokens: number): BaseRate | unde
   )) return rate(5, 25);
 
   // Sonnet 5.5 and 5.6 before Sonnet 5, whose prefix also matches them: $2/$10,
-  // cache reads $0.10 (0.05x).
+  // cache reads $0.10 (0.05x), but $0.20 (0.1x) on a 5.5 call from before the cut.
+  if (starts(model, 'claude-sonnet-5-5') && Date.parse(timestamp) < SONNET_5_5_READ_CUT) return rate(2, 10, 0.1);
   if (starts(model, 'claude-sonnet-5-5', 'claude-sonnet-5-6')) return rate(2, 10, 0.05);
 
   // Sonnet 5 is $2/$10: "The $2/$10 per million input/output token pricing for
@@ -143,7 +153,8 @@ function anthropicBaseRate(model: string, promptTokens: number): BaseRate | unde
 }
 
 export function anthropicCacheReadMultiplier(model: string): number {
-  const bare = model.replace(/^(?:[a-z]+\.)?anthropic[./]/, '');
+  // membrane takes a Bedrock id with or without a leading 'bedrock:'.
+  const bare = model.replace(/^bedrock:/, '').replace(/^(?:[a-z]+\.)?anthropic[./]/, '');
   return anthropicBaseRate(bare, 0)?.cacheReadMultiplier ?? DEFAULT_CACHE_READ_MULTIPLIER;
 }
 

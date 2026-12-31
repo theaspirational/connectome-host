@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { ANTHROPIC_PRICING_VERSION, OPENAI_PRICING_VERSION, anthropicCacheReadMultiplier, openaiCacheMultipliers, priceAnthropicCall, priceCall, type PriceCallInput } from '../src/call-pricing.js';
 
 const timestamp = '2026-07-13T12:00:00.000Z';
+const today = '2026-12-31T12:00:00.000Z';
 
 function usage(overrides: Partial<Parameters<typeof priceAnthropicCall>[2]> = {}) {
   return {
@@ -125,17 +126,37 @@ describe('Anthropic per-call pricing', () => {
     }
   });
 
-  test.each(['claude-sonnet-5-5', 'claude-sonnet-5-5-20260601', 'claude-sonnet-5-6'])('prices %s at $2/$10 with 0.05x reads, by priceCall too, not at the 0.1x that Sonnet 5 and older take', (model) => {
-    const cost = priceAnthropicCall(model, timestamp, usage({
+  test.each(['claude-sonnet-5-5', 'claude-sonnet-5-6'])('prices %s at $2/$10 with 0.05x reads, by priceCall too', (model) => {
+    const cost = priceAnthropicCall(model, today, usage({
       inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000,
       cacheWrite5mTokens: 1_000_000, cacheWrite1hTokens: 1_000_000,
     }));
     expect(cost?.total).toBeCloseTo(2 + 10 + 0.1 + 2.5 + 4, 9);
     expect(cost?.cacheRead).toBeCloseTo(0.1, 9);
     expect(priceCall(call('anthropic', model, { cacheReadTokens: 1_000_000 }))?.total).toBeCloseTo(0.1, 9);
+    expect(priceCall(call('anthropic', model, { inputTokens: 1_000_000, outputTokens: 1_000_000 }))?.total).toBeCloseTo(12, 9);
+  });
+
+  test('Sonnet 5 and older read at 0.1x', () => {
     for (const older of ['claude-sonnet-5', 'claude-sonnet-5-20260301', 'claude-sonnet-4-6', 'claude-sonnet-4-5']) {
       expect([older, anthropicCacheReadMultiplier(older)]).toEqual([older, 0.1]);
     }
+  });
+
+  test('prices a Sonnet 5.5 call from before October 7, 2026 with its reads at 0.1x, and nothing else differently', () => {
+    const all = usage({
+      inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000,
+      cacheWrite5mTokens: 1_000_000, cacheWrite1hTokens: 1_000_000,
+    });
+    const before = priceAnthropicCall('claude-sonnet-5-5', '2026-10-06T23:59:59.999Z', all)!;
+    const after = priceAnthropicCall('claude-sonnet-5-5', '2026-10-07T00:00:00.000Z', all)!;
+    expect(before.rates.cacheReadPerMillion).toBeCloseTo(0.2, 9);
+    expect(after.rates.cacheReadPerMillion).toBeCloseTo(0.1, 9);
+    expect(before.total).toBeCloseTo(2 + 10 + 0.2 + 2.5 + 4, 9);
+    expect(before).toEqual({
+      ...after, cacheRead: before.cacheRead, total: before.total,
+      rates: { ...after.rates, cacheReadPerMillion: before.rates.cacheReadPerMillion },
+    });
   });
 
   test('anthropicCacheReadMultiplier strips Bedrock and gateway prefixes and defaults to 0.1x', () => {
@@ -149,6 +170,8 @@ describe('Anthropic per-call pricing', () => {
     expect(anthropicCacheReadMultiplier('claude-opus-4-6')).toBe(0.1);
     expect(anthropicCacheReadMultiplier('claude-haiku-5-5')).toBe(0.1);
     expect(anthropicCacheReadMultiplier('claude-sonnet-5-5')).toBe(0.05);
+    expect(anthropicCacheReadMultiplier('bedrock:claude-sonnet-5-5')).toBe(0.05);
+    expect(anthropicCacheReadMultiplier('bedrock:global.anthropic.claude-sonnet-5-5')).toBe(0.05);
     expect(anthropicCacheReadMultiplier('some-unknown-model')).toBe(0.1);
   });
 
@@ -284,8 +307,8 @@ function call(provider: string, model: string, overrides: Partial<PriceCallInput
 describe('priceCall', () => {
   test('prices an Anthropic call as priceAnthropicCall does, its two writes summed', () => {
     const parts = { inputTokens: 40_000, outputTokens: 3_000, cacheReadTokens: 50_000, cacheWrite5mTokens: 7_000, cacheWrite1hTokens: 9_000 };
-    for (const model of ['claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-1']) for (const inferenceGeo of [undefined, 'us']) {
-      const ledger = priceAnthropicCall(model, timestamp, usage({ ...parts, serviceTier: undefined, inferenceGeo }))!;
+    for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-1']) for (const inferenceGeo of [undefined, 'us']) {
+      const ledger = priceAnthropicCall(model, today, usage({ ...parts, serviceTier: undefined, inferenceGeo }))!;
       const price = priceCall(call('anthropic', model, { ...parts, inferenceGeo }))!;
       expect(price).toMatchObject({ input: ledger.input, cacheRead: ledger.cacheRead, output: ledger.output, total: ledger.total, tier: 'standard', pricingVersion: ANTHROPIC_PRICING_VERSION });
       expect(price.cacheWrite).toBeCloseTo(ledger.cacheWrite5m + ledger.cacheWrite1h, 12);

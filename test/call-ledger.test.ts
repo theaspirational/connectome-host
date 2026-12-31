@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CallLedger, parseLoggedCall, summarizeCacheControls, type ProviderCallRecord } from '../src/call-ledger.js';
+import { ANTHROPIC_PRICING_VERSION } from '../src/call-pricing.js';
 import { MAX_RECORD_BYTES } from '../src/logging-record.js';
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
@@ -325,17 +326,23 @@ describe("the ledger's restore reads whole lines within the call logs' budget", 
   });
 });
 
-test('a Claude Sonnet 5.5 call read back from a log is priced with its cache reads at 0.05x', () => {
+test("Claude Sonnet 5.5 calls read back from a log keep their day's cache-read rate: 0.1x before October 7, 2026, 0.05x since", () => {
   const dir = mkdtempSync(join(tmpdir(), 'call-ledger-reprice-'));
   try {
-    writeFileSync(join(dir, 'llm-calls.test.jsonl'), JSON.stringify({
-      type: 'call', kind: 'stream', timestamp: at(0), durationMs: 1000,
+    const logged = (timestamp: string) => JSON.stringify({
+      type: 'call', kind: 'stream', timestamp, durationMs: 1000,
       requestSummary: { model: 'claude-sonnet-5-5', messages: 10, cacheBreakpoints: 1, cacheTtls: ['5m'], lineage: 'a' },
-      rawResponse: { stop_reason: 'end_turn', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 } },
-    }) + '\n');
+      rawResponse: { stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 0 } },
+    }) + '\n';
+    writeFileSync(join(dir, 'llm-calls.test.jsonl'), logged('2026-10-02T12:00:00.000Z') + logged('2026-10-15T12:00:00.000Z'));
     const { rows, summary } = new CallLedger({ dataDir: dir }).snapshot();
-    expect(rows[0]!.cost?.cacheRead).toBeCloseTo(0.1, 9);
-    expect(summary.cost).toMatchObject({ pricedCalls: 1, unpricedCalls: 0 });
+    const [before, after] = rows.map((r) => r.cost!);
+    expect(before!.rates.cacheReadPerMillion).toBeCloseTo(0.2, 9);
+    expect(before!.total).toBeCloseTo(0.1003, 9);
+    expect(after!.rates.cacheReadPerMillion).toBeCloseTo(0.1, 9);
+    expect(after!.total).toBeCloseTo(0.0503, 9);
+    expect(summary.cost).toMatchObject({ pricedCalls: 2, unpricedCalls: 0, pricingVersion: ANTHROPIC_PRICING_VERSION });
+    expect(summary.cost!.total).toBeCloseTo(0.1506, 9);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

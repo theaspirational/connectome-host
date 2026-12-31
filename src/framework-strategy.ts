@@ -17,9 +17,9 @@ import { isBuiltinStrategyType, type ExtensionRegistry } from './extensions.js';
 import { PASSTHROUGH_KEYS, validateBuiltinStrategy } from './recipe-strategy.js';
 
 /**
- * Cache prices are multiples of the model's base input price, as the
- * provider bills them: Anthropic writes at 2x on the 1-hour cache and 1.25x
- * on the 5-minute one, and Bedrock has only the 5-minute cache. Reads, and
+ * Cache prices are multiples of the model's base input price: Anthropic
+ * writes at 2x on the 1-hour cache and 1.25x on the 5-minute one, which
+ * Bedrock's always take, since membrane sends it no TTL. Reads, and
  * OpenAI's prices, come from the pricing table (anthropicCacheReadMultiplier,
  * openaiCacheMultipliers). The budget band's top, the over-budget penalty,
  * `adoptEpsilon` and `thinkingLambda` are the model's set's
