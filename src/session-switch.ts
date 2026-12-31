@@ -117,7 +117,10 @@ export function refusedForAnotherSession(
 export function installedSessionName({ frameworkSessionId: id, sessionManager }: {
   frameworkSessionId: string; sessionManager: { findSession(nameOrId: string): NamedSession | null | undefined };
 }): string {
-  try { return sessionManager.findSession(id)?.name ?? id; } catch { return id; }
+  try {
+    const session = sessionManager.findSession(id);
+    return (session?.id === id && session.name) || id;
+  } catch { return id; }
 }
 
 const running = new WeakMap<object, Map<symbol, string | null>>();

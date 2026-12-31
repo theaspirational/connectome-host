@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JsStore } from '@animalabs/chronicle';
 import { MessageStore } from '@animalabs/context-manager';
-import type { SessionIndex } from '../src/session-manager.js';
+import { SessionManager, type SessionIndex } from '../src/session-manager.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const INDEX_PATH = join(ROOT, 'src', 'index.ts');
@@ -363,6 +363,7 @@ test('in readline mode, a message typed during the console\'s own switch is not 
     const rows = await quitAndRead(session);
     const opening = 'From setup, not the person: they\'ve started a new conversation';
     expect(rows.Dest).toEqual([expect.stringContaining(opening), 'Hello there, person.', 'typed again', 'Hello there, person.']);
+    expect(rows['Session 1']!.join('\n')).not.toContain('first typed request');
     const requests = modelRequests(session);
     expect(requests).toHaveLength(3);
     expect(requests[1]).toContain(opening);
@@ -372,7 +373,7 @@ test('in readline mode, a message typed during the console\'s own switch is not 
   }
 }, 120_000);
 
-type Page = { switchTo(name: string): void; messages: string[]; welcomes(): number[] };
+type Page = { switchTo(name: string, how?: 'new' | 'switch'): void; messages: string[]; welcomes(): number[] };
 
 /** Runs `body` at the prompt of a host with a webui, with a page on it that has its first welcome. */
 async function withPage(options: Parameters<typeof startReadline>[0], body: (session: Session, page: Page) => Promise<void>): Promise<void> {
@@ -386,7 +387,7 @@ async function withPage(options: Parameters<typeof startReadline>[0], body: (ses
     ws.onmessage = (event) => { messages.push(String(event.data)); };
     const welcomes = () => messages.flatMap((text, at) => (JSON.parse(text).type === 'welcome' ? [at] : []));
     await until(() => welcomes().length > 0, 30_000, 'the webui\'s welcome', session.screen);
-    const switchTo = (name: string) => { ws!.send(JSON.stringify({ type: 'command', command: `/session new ${name}`, corrId: 'w1' })); };
+    const switchTo: Page['switchTo'] = (name, how = 'new') => { ws!.send(JSON.stringify({ type: 'command', command: `/session ${how} ${name}`, corrId: 'w1' })); };
     await body(session, { switchTo, messages, welcomes });
   } finally {
     ws?.close();
@@ -398,27 +399,38 @@ const SWITCHED_ELSEWHERE = 'Session switched (by another client):';
 const answered = (session: Session) => session.lines().some((line) => line.endsWith('person.')) && session.lines().at(-1) === '> ';
 const refused = (session: Session) => session.lines().includes(NOT_SENT) && session.lines().at(-1) === '> ';
 
-for (const { how, typed, shows } of [
-  { how: 'after /session showed the old one', typed: ['/session\r', 'only here\r'], shows: 'Current Session' },
-  { how: 'behind a refused session choice', typed: ['/session new Private\ronly here\r'], shows: 'a session switch is under way' },
+/** Waits until a message typed next is past the turn of the event loop in which one still counts as typed before `name`'s switch showed. */
+async function switchedElsewhere(session: Session, page: Page, name: () => string): Promise<void> {
+  await until(() => page.welcomes().length > 1, 30_000, 'the new session\'s welcome', session.screen);
+  await until(() => session.lines().includes(`${SWITCHED_ELSEWHERE} ${name()}`) && session.lines().at(-1) === '> ', 10_000, 'the notice and the prompt', session.screen);
+  // The answer to an empty line shows that the host has read its input since.
+  session.type('\r');
+  await until(() => session.lines().slice(-2).every((line) => line === '> '), 10_000, 'a second prompt', session.screen);
+}
+
+for (const { how, first, then, shows } of [
+  { how: 'after /session showed the old one', first: '/session\r', then: 'only here\r', shows: 'Name: First' },
+  { how: 'behind a refused session choice', first: '/session new Private\ronly here\r', then: '', shows: 'a session switch is under way' },
 ]) {
-  test(`in readline mode, a message typed during a session switch the webui asked for, ${how}, reaches no session, and one typed after it is answered in the new one`, () => withPage({}, async (session, page) => {
-    page.switchTo('Dest');
+  test(`in readline mode, a message typed during a session switch the webui asked for, ${how}, reaches no session, and one typed after it is answered in the new one`, () => withPage({
+    prepare: (dir) => { for (const name of ['Dest', 'First']) new SessionManager(dir).createSession(name); },
+  }, async (session, page) => {
+    page.switchTo('Dest', 'switch');
     await until(() => existsSync(join(session.dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework', session.screen);
-    for (const text of typed) session.type(text);
+    session.type(first);
+    await until(() => session.lines().some((line) => line.includes(shows)) && session.lines().at(-1) === '> ', 10_000, `"${shows}" and the prompt`, session.screen);
+    session.type(then);
     await until(() => refused(session), 10_000, 'the refusal and the prompt', session.screen);
-    expect(session.lines().some((line) => line.includes(shows))).toBe(true);
     expect(session.lines().some((line) => line.includes(SWITCHED_ELSEWHERE))).toBe(false);
     writeFileSync(join(session.dir, 'stop-go'), '');
-    await until(() => page.welcomes().length > 1, 30_000, 'the new session\'s welcome', session.screen);
-    expect(session.lines()).toContain(`${SWITCHED_ELSEWHERE} Dest`);
+    await switchedElsewhere(session, page, () => 'Dest');
     session.type('typed after\r');
     await until(() => answered(session), 30_000, 'the answer', session.screen);
     // A switch typed here isn't another client's.
     session.type('/session new own\r');
     await until(() => session.lines().includes('Session switched.') && session.lines().at(-1) === '> ', 30_000, 'its own switch', session.screen);
     expect(session.lines().filter((line) => line.includes(SWITCHED_ELSEWHERE))).toHaveLength(1);
-    expect(await quitAndRead(session)).toEqual({ 'Session 1': [], Dest: ['typed after', 'Hello there, person.'], own: [] });
+    expect(await quitAndRead(session)).toEqual({ First: [], Dest: ['typed after', 'Hello there, person.'], own: [] });
     const requests = modelRequests(session);
     expect(requests).toHaveLength(1);
     expect(requests[0]).toContain('typed after');
@@ -442,8 +454,7 @@ for (const whose of ['the webui', 'the console']) {
 test('in readline mode, a session switch the webui asked for goes through when the session index can\'t be read, and is shown by the session\'s id', () => withPage({ breakIndex: true }, async (session, page) => {
   writeFileSync(join(session.dir, 'stop-go'), '');
   page.switchTo('Dest');
-  await until(() => page.welcomes().length > 1, 30_000, 'the new session\'s welcome', session.screen);
-  expect(session.lines()).toContain(`${SWITCHED_ELSEWHERE} ${JSON.parse(page.messages[page.welcomes()[1]!]!).session.id}`);
+  await switchedElsewhere(session, page, () => JSON.parse(page.messages[page.welcomes()[1]!]!).session.id);
   session.type('typed after\r');
   await until(() => answered(session), 30_000, 'the answer', session.screen);
 }), 120_000);

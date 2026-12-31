@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createBranchState, handleCommand } from '../src/commands.js';
 import { NoticesModule } from '../src/modules/notices-module.js';
 import { SessionManager } from '../src/session-manager.js';
-import { switchSessionSteps } from '../src/session-switch.js';
+import { installedSessionName, switchSessionSteps } from '../src/session-switch.js';
 
 function recorder(opts: { during?: Partial<Record<'stopOld' | 'make', () => void>>; nextStop?: () => Promise<void>; makeFails?: boolean; notices?: NoticesModule } = {}) {
   const calls: string[] = [];
@@ -166,4 +166,11 @@ test('/session new and /session switch during a switch are refused before any se
   }
   expect(sessions.listSessions().map((s) => s.name).sort()).toEqual(['other', 'running']);
   expect(sessions.getActiveSession()?.id).toBe(running.id);
+});
+
+test('an installed session the index doesn\'t list is named by its id, not by a session whose id begins with it', () => {
+  const sessionManager = new SessionManager(mkdtempSync(join(tmpdir(), 'session-switch-')));
+  const { id } = sessionManager.createSession('Dest');
+  expect(installedSessionName({ frameworkSessionId: id, sessionManager })).toBe('Dest');
+  expect(installedSessionName({ frameworkSessionId: id.slice(0, 6), sessionManager })).toBe(id.slice(0, 6));
 });

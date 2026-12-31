@@ -5,9 +5,9 @@
   draws the new session, and the readline console prints
   `Session switched (by another client): <name>`. During a Web UI switch, the
   TUI leaves a submitted message in the input, unsent. Batch mode is unchanged.
-- A message typed in the readline console during any session switch, its own
-  `/session` included, isn't sent, and a line asks to type it again. During its
-  own, such a message ended the host with `Queue is closed`.
+- The readline console doesn't send or queue a message it reads during any
+  session switch, its own `/session` included, and a line asks to type it again.
+  During its own, such a message could end the host with `Queue is closed`.
 - A session switch typed in the TUI no longer undoes an edit made on disk to
   the session's gate files (`workspace.configMount`) while it was closed.
 - The TUI now follows the agent name resolved at startup, including one taken
