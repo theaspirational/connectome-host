@@ -7,7 +7,7 @@ import { join } from 'node:path';
 /** src/tui.ts's colour for a line an undo or a shed took out. */
 const DIM_GRAY = '#555555';
 
-type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; input: string; colours: Record<string, string> };
+type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; draws: number; pushed: string[]; input: string; colours: Record<string, string> };
 
 async function play(scenario: string): Promise<Map<string, Step>> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-turns-')));
@@ -32,8 +32,8 @@ async function play(scenario: string): Promise<Map<string, Step>> {
     expect(stdout).toContain('TUI_DONE');
     const steps = new Map<string, Step>();
     for (const [, json] of stdout.matchAll(/TUI_STEP (\{[^\n]*\})/g)) {
-      const { step, frame, aborts, mountRefreshes, pushed, input, colours } = JSON.parse(json);
-      steps.set(step, { frame, aborts, mountRefreshes, pushed, input, colours });
+      const { step, frame, aborts, mountRefreshes, draws, pushed, input, colours } = JSON.parse(json);
+      steps.set(step, { frame, aborts, mountRefreshes, draws, pushed, input, colours });
     }
     return steps;
   } finally {
@@ -642,7 +642,7 @@ describe("the TUI's undone marks on lines it streamed, through runTui", () => {
     expect(undone).not.toContain('a fifth');
   }, 40000);
 
-  // agent-framework traces no branch move, so the TUI reads the store's
+  // With no operator:action trace of it seen, the TUI still reads the store's
   // branch before it links or marks lines: another client's move is drawn
   // then, or once a root turn running on it ends (#485 bot review 5,
   // finding 6).
@@ -817,19 +817,49 @@ describe("the TUI's branch moves, through runTui", () => {
     for (const at of ['held, waiting', 'held']) expect(steps.get(at)!.frame, at).toContain('[… attempt-failed');
   }, 40000);
 
-  // agent-framework's switchBranch and rollbackToMessage trace nothing: the
-  // command's follow-up saying the branch changed is what tells the TUI.
+  // The TUI's own move is drawn by the command's follow-up, not by the
+  // operator:action trace that comes before it (#164).
   test("a command whose follow-up says the branch changed draws the history of the branch the store is on", async () => {
     const switched = (await play('async-branch')).get('switched');
     if (!switched) throw new Error('missing async-branch frame');
     expect(switched.frame).toContain('the side branch reply');
     expect(switched.frame).not.toContain('three ledgers');
     expect(times(switched.frame, '── session history')).toBe(1);
+    // Drawn at the start, and once for the move.
+    expect(switched.draws).toBe(2);
+    expect(switched.frame).not.toContain('by another client');
     expect(switched.frame.indexOf('the side branch reply')).toBeLessThan(switched.frame.indexOf('Switched to branch side.'));
     // agent-framework's switchBranch has written the `_config` mount inside
     // its reservation: the TUI's refresh starts no second write of it
     // (#485 bot review 2, finding 25).
     expect(switched.mountRefreshes).toEqual([]);
+  }, 40000);
+
+  test("another client's checkout, rollback or suppression is drawn as it lands, once, and the draft stays in the input", async () => {
+    const steps = await play('async-branch-elsewhere');
+    expect(steps.get('nothing moved')!.draws).toBe(1);
+    expect(steps.get('nothing moved')!.frame).toContain('three ledgers');
+    for (const [i, [at, branch]] of ([
+      ['checkout', 'side'], ['rollback', 'cut'], ['suppress', 'fork'], ['failed, the store left on its branch', 'stuck'],
+    ] as const).entries()) {
+      const { frame, draws, input, mountRefreshes } = steps.get(at)!;
+      expect(frame, at).toContain(`stored on ${branch}`);
+      expect(frame, at).toContain(`Branch moved (by another client): ${branch}`);
+      expect(frame, at).not.toContain('three ledgers');
+      expect(times(frame, 'stored on '), at).toBe(1);
+      expect(draws, at).toBe(i + 2);
+      expect(input, at).toBe('half a mess');
+      // The framework writes the `_config` mount.
+      expect(mountRefreshes, at).toEqual([]);
+    }
+    const during = steps.get('during a turn')!.frame;
+    expect(during).toContain('still counting');
+    expect(during).not.toContain('stored on late');
+    expect(steps.get('turn ended')!.frame).toContain('stored on late');
+    // The question still waits for its answer, so it is shown again.
+    const asked = steps.get('quit question')!.frame;
+    expect(asked).toContain('stored on asked');
+    expect(times(asked, 'Stop them before exit?')).toBe(1);
   }, 40000);
 });
 

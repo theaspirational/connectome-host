@@ -162,6 +162,26 @@ describe('a branch move re-initializes every agent sharing the store', () => {
     });
   }
 
+  // The TUI draws another client's move at this trace (#164).
+  test('each branch move, a suppression included, is followed by one operator:action trace, the store on the new branch by then', async () => {
+    const suppress = ['a suppression', async (w: Awaited<ReturnType<typeof twoAgents>>) => {
+      await w.framework.suppressMessages('a', { messageIds: [w.firstId] });
+    }] as const;
+    const commands = moves.map(([name, setup]) => [name, async (w: Awaited<ReturnType<typeof twoAgents>>) => { await w.run(await setup(w)); }] as const);
+    for (const [name, move] of [...commands, suppress]) {
+      const w = await twoAgents();
+      const before = w.branch();
+      const at: string[] = [];
+      w.framework.onTrace((event) => { if ((event as { type: string }).type === 'operator:action') at.push(w.branch()); });
+      await move(w);
+      expect(w.branch(), name).not.toBe(before);
+      // The setup's own actions (a nudge) come before the move.
+      expect(at.filter((branch) => branch !== before), name).toEqual([w.branch()]);
+      await cleanup?.();
+      cleanup = undefined;
+    }
+  });
+
   test('a branch move drops the undo /redo would put back, so /redo has nothing to redo', async () => {
     const w = await twoAgents();
     const store = w.framework.getStore();

@@ -98,7 +98,7 @@ export function createBranchState(): BranchState {
   };
 }
 
-/** Called as the session or the branch is switched: the checkpoints go. */
+/** Called as the session is switched: the checkpoints go. A branch move keeps them, for /restore. */
 export function resetBranchState(bs: BranchState): void {
   bs.checkpoints.clear();
 }

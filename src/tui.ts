@@ -30,7 +30,7 @@ import { switchFollowing, traceFollower } from './piped-turns.js';
 import { type FleetModule } from './modules/fleet-module.js';
 import type { WireEvent } from './modules/fleet-types.js';
 import { parseFleetRoute } from './modules/fleet-types.js';
-import { handleCommand, resetBranchState } from './commands.js';
+import { handleCommand } from './commands.js';
 import { installedSessionName, refusedWhileSwitching, trackOperatorWork } from './session-switch.js';
 import { formatQuotaReadout } from './quota-meter.js';
 import { consoleMethods, routeConsoleToLog } from './tui-console-log.js';
@@ -260,6 +260,9 @@ export function escapeLine(
       return { text: stopped ? `  (no turn interrupted — ${stopped})` : '  (no turn interrupted)', endsTurn: true };
   }
 }
+
+/** The kinds of operator:action that can move the store to another branch. */
+const BRANCH_MOVES: ReadonlySet<unknown> = new Set(['checkout', 'rollback', 'suppress']);
 
 export function rootTurnStep(
   showing: boolean,
@@ -982,8 +985,9 @@ export async function runTui(app: AppContext): Promise<void> {
   }
 
   /** Whether the store is on another branch than the one drawn, moved by
-   *  another client (a Web UI /checkout, /restore or /branchto), which
-   *  agent-framework traces nothing of: the history's cursors are the drawn
+   *  another client (a Web UI /checkout, /restore, /branchto, rollback or
+   *  suppression). Asked at the operator:action trace that follows each move,
+   *  and before each link or mark: the history's cursors are the drawn
    *  branch's, so the branch is drawn now, or once a root turn running on
    *  it ends (redrawAfterTurn), and the caller leaves the drawn lines
    *  alone. A move of this TUI's own is drawn by its command's answer, and
@@ -1240,6 +1244,8 @@ export async function runTui(app: AppContext): Promise<void> {
     state.tool = null;
 
     loadSessionHistory(draw);
+    // The quit question still waits for its answer, so it is shown again.
+    if (draw && state.pendingQuitConfirm) showQuitQuestion();
 
     if (subMod) {
       subMod.restoreFromStore();
@@ -2374,22 +2380,13 @@ export async function runTui(app: AppContext): Promise<void> {
         break;
       }
 
-      case 'branches:changed': {
-        const branchEvent = event.event as string;
-        const branch = event.branch as string;
-        const previous = event.previous as string | undefined;
-        const source = event.source as string;
-
-        if (branchEvent === 'switched') {
-          resetBranchState(app.branchState);
-          refreshFromStore();
-          addEvent(`Branch switched: ${previous ?? '?'} → ${branch} (via ${source})`, CYAN);
-        } else if (branchEvent === 'created') {
-          addEvent(`Branch created: ${branch} (via ${source})`, CYAN);
-        } else if (branchEvent === 'deleted') {
-          addEvent(`Branch deleted: ${branch} (via ${source})`, CYAN);
-        }
-        updateStatus();
+      case 'operator:action': {
+        // agent-framework sends it once a checkout, a rollback or a
+        // suppression has ended, a failed one included, whoever asked for it:
+        // one that left the store on another branch is drawn. Other actions
+        // are passed over: a suppression moves the store before it takes its
+        // rows out, and one of them traced in between would draw those.
+        if (BRANCH_MOVES.has(event.kind)) branchMovedElsewhere();
         break;
       }
     }
@@ -2834,18 +2831,25 @@ export async function runTui(app: AppContext): Promise<void> {
   let resolveExit: (() => void) | null = null;
   let rejectExit: ((error: unknown) => void) | null = null;
 
+  const runningChildren = () => (fleetMod
+    ? [...fleetMod.getChildren().values()].filter((c) => c.status === 'ready' || c.status === 'starting')
+    : []);
+
+  function showQuitQuestion(running = runningChildren()): void {
+    if (running.length === 0) return;
+    addLine(`  ${running.length} child${running.length > 1 ? 'ren' : ''} still running: ${running.map(c => c.name).join(', ')}`, YELLOW);
+    addLine('  Stop them before exit? [y/N/d]  — y=kill gracefully, d=detach and leave running, anything else cancels', YELLOW);
+  }
+
   function promptQuitConfirmIfNeeded(): boolean {
-    const running = fleetMod
-      ? [...fleetMod.getChildren().values()].filter((c) => c.status === 'ready' || c.status === 'starting')
-      : [];
+    const running = runningChildren();
     if (running.length === 0) return false;
     if (state.viewMode !== 'chat') {
       cleanupPeek();
       cleanupPeekProc();
       switchView('chat');
     }
-    addLine(`  ${running.length} child${running.length > 1 ? 'ren' : ''} still running: ${running.map(c => c.name).join(', ')}`, YELLOW);
-    addLine('  Stop them before exit? [y/N/d]  — y=kill gracefully, d=detach and leave running, anything else cancels', YELLOW);
+    showQuitQuestion(running);
     state.pendingQuitConfirm = true;
     quitCancelledBySwitch = false;
     updateStatus();
@@ -3017,10 +3021,11 @@ export async function runTui(app: AppContext): Promise<void> {
           // A turn of the root agent's can have started since the command:
           // its stream and its status are left as they are.
           const turnRunning = rootTurnShowing || streaming;
-          // A branch move or a rollback lands in the follow-up, and
-          // agent-framework traces neither: the follow-up saying the branch
-          // changed is what has the TUI draw the branch the store is on, once
-          // a turn that started on it since has ended (showRootTurnEnd).
+          // A branch move or a rollback lands in the follow-up: the
+          // follow-up saying the branch changed, not the operator:action
+          // trace before it, is what has the TUI draw the branch the store is
+          // on, once a turn that started on it since has ended
+          // (showRootTurnEnd).
           // The framework writes the `_config` mount for the move.
           if (asyncResult.branchChanged && turnRunning) {
             redrawAfterTurn ??= [];

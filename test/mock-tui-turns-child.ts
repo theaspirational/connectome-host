@@ -67,11 +67,13 @@ const history: Array<{
   { id: 'a1', participant: 'agent', content: [{ type: 'thinking', thinking: 'tally them first' }, { type: 'text', text: 'three ledgers' }] },
 ];
 const undoneRows = new Set<string>();
-/** The store's branch in `async-branch`, which a /checkout moves (the framework's switchBranch traces nothing). */
+/** The store's branch in `async-branch`, which a /checkout moves. */
 let storeBranch = 'main';
+/** How many times the TUI has drawn the history: only that reads the whole record. */
+let draws = 0;
 /** The record's reads the TUI makes of the agent's context, over `rows`. */
 const recordOf = (rows: typeof history) => ({
-  getAllMessages: () => rows,
+  getAllMessages: () => { draws++; return rows; },
   getMessageCount: () => rows.length,
   getMessageWindow: (offset: number, limit: number) => ({
     messages: rows.slice(offset, offset + limit), startIndex: offset, totalCount: rows.length,
@@ -93,7 +95,7 @@ const contextManager = (framework: string) => (scenario.startsWith('undone')
 
 /** The root agent's name; in `imported-name` the recipe gives none and the host took it from an import. */
 const rootName = scenario === 'imported-name' ? 'Hal' : 'agent';
-const modulesOf = (name: string): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-notice', 'switch-elsewhere-summary'].includes(scenario) || scenario.startsWith('switch-elsewhere-quit') ? [name === 'first' ? fleet : secondFleet]
+const modulesOf = (name: string): object[] => (['compression-hold', 'async-branch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-notice', 'switch-elsewhere-summary'].includes(scenario) || scenario.startsWith('switch-elsewhere-quit') ? [name === 'first' ? fleet : secondFleet]
   : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
 
 function fakeFramework(name: string) {
@@ -139,6 +141,7 @@ function fakeFramework(name: string) {
       storeBranch = branch;
       history.splice(1, history.length, { id: 's1', participant: 'agent', content: [{ type: 'text', text: 'the side branch reply' }] });
       if (scenario.startsWith('async-branch-turn')) await new Promise<void>((resolve) => { releaseMove = resolve; });
+      this.send('operator:action', { agentName: undefined, kind: 'checkout', params: { branch }, result: { sourceBranch: 'main', targetBranch: branch } });
     },
     // /puppet's call: an async command that moves no branch, held while a
     // scenario has set puppetGate.
@@ -262,7 +265,7 @@ async function until(done: () => boolean | Promise<boolean>, what: string): Prom
 }
 
 async function step(name: string): Promise<void> {
-  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], input: (renderer.root.findDescendantById('input') as unknown as { plainText: string } | undefined)?.plainText, colours: colours() })}\n`);
+  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], draws, pushed: [...pushed], input: (renderer.root.findDescendantById('input') as unknown as { plainText: string } | undefined)?.plainText, colours: colours() })}\n`);
 }
 
 /** The words whose colour a step reports, each where it is first drawn. */
@@ -621,7 +624,8 @@ async function play(): Promise<void> {
     subagents.parentMap.set('saved-child', 'web-retry2');
     subagents.parentMap.set('live-child', 'web-retry1-d1-1700000000001');
     await until(async () => (await frame()).includes('Session: first'), 'initial render');
-    first.send('branches:changed', { event: 'switched', branch: 'restored', previous: 'main', source: 'test' });
+    storeBranch = 'restored';
+    first.send('operator:action', { agentName: undefined, kind: 'checkout' });
     await pressed(() => mockInput.pressTab(), 'Tab');
     await until(async () => /web  \[sending /.test(await frame()), 'the rows');
     await pressed(() => mockInput.pressArrow('down'), 'Down');
@@ -737,6 +741,41 @@ async function play(): Promise<void> {
     await command('/checkout side');
     await until(async () => (await frame()).includes('Switched to branch side.'), 'the follow-up');
     await step('switched');
+  } else if (scenario === 'async-branch-elsewhere') {
+    await until(async () => (await frame()).includes('three ledgers'), 'the history');
+    /** Another client's surgery or checkout, as agent-framework ends one: the store moved, then the trace. */
+    const movedTo = (branch: string, kind: string, agentName: string | undefined, extra: Trace) => {
+      storeBranch = branch;
+      history.splice(1, history.length, { id: branch, participant: 'agent', content: [{ type: 'text', text: `stored on ${branch}` }] });
+      first.send('operator:action', { agentName, kind, ...extra });
+    };
+    await mockInput.typeText('half a mess');
+    // One that moved nothing, and an action that moves no branch.
+    first.send('operator:action', { kind: 'rollback', error: 'Cannot roll back while mira is busy' });
+    first.send('operator:action', { kind: 'nudge' });
+    await step('nothing moved');
+    movedTo('side', 'checkout', undefined, { result: { sourceBranch: 'main', targetBranch: 'side' } });
+    await step('checkout');
+    movedTo('cut', 'rollback', 'agent', { result: { sourceBranch: 'side', targetBranch: 'cut' } });
+    await step('rollback');
+    // A suppression's fork, still with the rows it is about to take out, as another action is traced.
+    storeBranch = 'fork';
+    first.send('operator:action', { kind: 'nudge' });
+    movedTo('fork', 'suppress', 'mira', { result: { sourceBranch: 'cut', targetBranch: 'fork' } });
+    await step('suppress');
+    movedTo('stuck', 'rollback', 'agent', { error: 'Rollback failed; RESTORE TO fork ALSO FAILED' });
+    await step('failed, the store left on its branch');
+    // A turn that started on the branch before the trace came streams on.
+    first.send('inference:started');
+    first.send('inference:tokens', { content: 'still counting', blockType: 'text' });
+    movedTo('late', 'checkout', undefined, {});
+    await step('during a turn');
+    first.send('inference:completed');
+    await step('turn ended');
+    await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
+    await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
+    movedTo('asked', 'checkout', undefined, {});
+    await step('quit question');
   } else if (scenario === 'undone-shed') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
     await streamed('a fifth ledger');
@@ -1226,8 +1265,8 @@ async function play(): Promise<void> {
     await step('undone');
   } else if (scenario === 'undone-moved-elsewhere') {
     await until(async () => (await frame()).includes('three ledgers'), 'the history');
-    // Another client moves the store to a shorter branch, which
-    // agent-framework traces nothing of (#485 bot review 5, finding 6).
+    // Another client moves the store to a shorter branch, and no
+    // operator:action trace of it comes (#485 bot review 5, finding 6).
     storeBranch = 'side';
     history.splice(1, history.length);
     // A turn of this session's on it: the operator's message and the

@@ -1381,7 +1381,9 @@ record and enter the window at the agent's next turn, or at a restart of the
 host before then. `/undo` and `/redo` are
 its undo and redo on the agent's window; the TUI's history and the Web UI's
 transcript mark an undone turn's rows, and the Web UI's context panels read
-the window again.
+the window again. A branch move made in the Web UI (one of these commands, or
+a rollback or suppression there) is drawn in the TUI as it lands, or once the
+agent's running turn ends or a command still running in the TUI has answered.
 
 While a session switch is under way, these are refused, each saying
 nothing changed: `/undo`, `/redo`, `/checkout`, `/branchto`, `/newtopic`,
