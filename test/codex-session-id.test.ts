@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CodexSubscriptionAdapter, codexSessionId } from '../src/codex-subscription-adapter.js';
@@ -54,6 +54,8 @@ describe('a real host process', () => {
   test('keeps its prompt-cache ids across restarts, session switches and a retry during a switch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'codex-session-id-'));
     const turns: string[] = [];
+    /** The lines each turn's request held: they show which session it belongs to. */
+    const heard: string[] = [];
     /** The attempts of the one request the first session makes besides its turns: a name for itself. */
     const naming: string[] = [];
     const named = Promise.withResolvers<void>();
@@ -67,9 +69,11 @@ describe('a real host process', () => {
       );
     };
     const backend = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 60, fetch: async (request) => {
-      const { model, prompt_cache_key: key } = await request.json() as { model: string; prompt_cache_key: string };
+      const { instructions, input, prompt_cache_key: key } = await request.json() as {
+        instructions: string; input: { role?: string; content?: { text?: string }[] }[]; prompt_cache_key: string;
+      };
       expect(request.headers.get('session_id')).toBe(key);
-      if (model !== 'gpt-5.4') {
+      if (instructions.includes('session naming')) {
         if (naming.push(key) === 1) {
           named.resolve();
           await switched.promise;
@@ -79,6 +83,8 @@ describe('a real host process', () => {
         return answer('');
       }
       const turn = turns.push(key);
+      const said = input.filter((item) => item.role === 'user').flatMap((item) => item.content ?? []).map(({ text }) => text ?? '');
+      heard.push(said.filter((text) => /^[a-z]+$/.test(text)).join(' '));
       // The third message starts the naming request. It fails once the fourth,
       // in the next session, is being answered, and that answer waits for the retry.
       if (turn === 3) await named.promise;
@@ -127,14 +133,25 @@ describe('a real host process', () => {
       expect(direct).toBe(created!);
       expect(back).toBe(first!);
       expect(await run(['seven'])).toEqual([first!]);
+      // The two sessions can have the same head, and so the same id. Their lines show that each switch happened.
+      expect(heard).toEqual([
+        'one', 'one two', 'one two three', 'four', 'four five', 'one two three six', 'one two three six seven',
+      ]);
 
       // A recipe without a name: the open session's import sidecar names the agent, not the base.
       const { activeSessionId } = JSON.parse(readFileSync(join(data, 'sessions.json'), 'utf8')) as { activeSessionId: string };
       writeFileSync(join(data, 'sessions', `${activeSessionId}.import-source.json`), JSON.stringify({ agentName: 'imported' }));
       const [unnamed] = await run(['eight'], {});
       expect(base(unnamed!)).toBe(codexSessionId(data, 'agent'));
-      renameSync(data, join(dir, 'moved'));
-      const [moved] = await run(['nine'], { dataDir: join(dir, 'moved'), agent: 'vesper' });
+      const [renamed] = await run(['nine'], { agent: 'blue' });
+      expect(base(renamed!)).toBe(codexSessionId(data, 'blue'));
+
+      // The same store under another parent, with the same last path segment.
+      const dataDir = join(dir, 'moved', 'data');
+      mkdirSync(join(dir, 'moved'));
+      renameSync(data, dataDir);
+      const [moved] = await run(['ten'], { dataDir, agent: 'vesper' });
+      expect(base(moved!)).toBe(codexSessionId(dataDir, 'vesper'));
       expect(base(moved!)).not.toBe(base(first!));
     } finally {
       await backend.stop(true);

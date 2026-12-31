@@ -31,7 +31,9 @@ builds it, and the same `prompt_cache_key`, from a base and a digest of that
 base, the request's instructions and its first input item. The host chooses the
 base once, at start: a digest of the data directory's absolute path and the
 recipe's `agent.name` (`agent` when it gives none; an import sidecar's name
-isn't used). A session switch doesn't change it.
+isn't used). A session switch doesn't change it. The host doesn't set
+`extra.prompt_cache_key`; a direct caller of the adapter that does replaces the
+built id with its own.
 
 - A request with the same instructions and first input item has the same id
   after a restart or a switch. Whether the backend still holds its cache is up
