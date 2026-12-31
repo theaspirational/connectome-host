@@ -98,7 +98,6 @@ import { SessionManager, noStoreRefusal } from './session-manager.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
 import { stopFramework } from './stop-framework.js';
-import { hearStopSignals, type StopSignals } from './stop-signals.js';
 import { StartRefusal, currentForStart, releaseHere, type ReleaseHere } from './update/host.js';
 import { installCommandAt } from './update/install-command-name.js';
 import { childrenFilePath, trialPlaces } from './update/contract.js';
@@ -763,9 +762,6 @@ async function appendMcplLogLine(dir: string, serverId: string, timestamp: numbe
   }
 }
 
-/** The writes under way, which a signal's end of the process would drop. */
-const mcplLogWrites = new Set<Promise<void>>();
-
 function setupMcplStderrLog(app: AppContext, storePath: string): void {
   const dir = mcplStderrLogDir(storePath);
   void mkdir(dir, { recursive: true }).catch(() => {});
@@ -775,9 +771,7 @@ function setupMcplStderrLog(app: AppContext, storePath: string): void {
     if (typeof e.serverId !== 'string') return;
     const line = formatMcplLifecycleLine(e);
     if (line === null) return;
-    const write = appendMcplLogLine(dir, e.serverId, e.timestamp, line);
-    mcplLogWrites.add(write);
-    void write.then(() => { mcplLogWrites.delete(write); });
+    void appendMcplLogLine(dir, e.serverId, e.timestamp, line);
   });
 }
 
@@ -791,8 +785,15 @@ async function rotateIfNeeded(path: string, incomingBytes: number): Promise<void
   }
 }
 
-/** In readline mode, returns the signals heard, for the caller to finish. */
-async function runPiped(app: AppContext): Promise<StopSignals | undefined> {
+/** How long readline mode's stop may take: 30 s, or longer where the recipe gives its fleet's children longer than the
+ *  default 15 s to stop. */
+function stopLimitMs(recipe: Recipe): number {
+  const fleet = recipe.modules?.fleet;
+  const { gracefulShutdownMs = 10_000, sigtermEscalationMs = 5_000 } = typeof fleet === 'object' ? fleet : {};
+  return Math.min(15_000 + Math.max(15_000, gracefulShutdownMs + sigtermEscalationMs), 2 ** 31 - 1);
+}
+
+async function runPiped(app: AppContext) {
   const { createInterface } = await import('node:readline');
   const { handleCommand } = await import('./commands.js');
 
@@ -891,7 +892,6 @@ async function runPiped(app: AppContext): Promise<StopSignals | undefined> {
     return;
   }
 
-  const signals = hearStopSignals();
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
   shownPrompt.showing = () => atPrompt;
   shownPrompt.redraw = () => { rl.prompt(true); };
@@ -927,9 +927,6 @@ async function runPiped(app: AppContext): Promise<StopSignals | undefined> {
     if (terminal.logging()) terminal.say(`Error log: ${terminal.logPath}`);
     let closed = false;
     rl.on('close', () => { closed = true; atPrompt = false; terminalAsker = null; turns.release(); });
-    // readline passes on its input's error, which hearStopSignals has already taken as a lost terminal's SIGHUP.
-    rl.on('error', (error) => { if (signals.heard() === null) throw error; });
-    void signals.first.then(() => { rl.close(); });
     // Closed at once, so that a line pasted after /quit isn't run.
     endInput = () => { rl.close(); };
     if (setup) {
@@ -955,22 +952,20 @@ async function runPiped(app: AppContext): Promise<StopSignals | undefined> {
     await new Promise<void>(r => rl.on('close', r));
     app.stopping = true;
     console.log('\nShutting down...');
+    const limitMs = stopLimitMs(app.recipe);
+    const limit = setTimeout(() => {
+      terminal.say(`[host] the stop hadn't finished after ${limitMs / 1000} s, so the host ends without it`);
+      process.exit(1);
+    }, limitMs);
+    limit.unref();
     const told = stopBeacon();
-    try {
-      await stopFramework(app.framework);
-    } catch (error) {
-      if (signals.heard() === null) throw error;
-      terminal.say(`[host] stopping failed: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      await told;
-      await stopWebUiServer().catch((error: unknown) => {
-        terminal.say(`[webui] closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }
-    // A switch under way stops the framework it has made.
+    try { await stopFramework(app.framework); } finally { await told; }
+    // A session switch under way stops the framework it has made. The limit holds for that too.
     if (app.switching) await app.switchSettled;
-    await Promise.all(mcplLogWrites);
-    return signals;
+    await stopWebUiServer().catch((error: unknown) => {
+      terminal.say(`[webui] closing the Web UI's server failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    clearTimeout(limit);
   } finally {
     onAlert = null;
     terminal.end();
@@ -1514,14 +1509,13 @@ async function main() {
       .notifyOpsAlert?.(kind, agentName, message, data);
   }
 
-  let signals: StopSignals | undefined;
   try {
     if (headless) {
       const { runHeadless, endHeadlessLog } = await import('./headless.js');
       beforeFatalExit = endHeadlessLog;
       await runHeadless(app, process.argv.slice(2));
     } else if (noTui) {
-      signals = await runPiped(app);
+      await runPiped(app);
     } else {
       const { runTui } = await import('./tui.js');
       try {
@@ -1536,7 +1530,6 @@ async function main() {
     credentials?.dispose();
     codexAdapter?.dispose();
   }
-  signals?.finish();
 }
 
 main().catch(async (err) => {

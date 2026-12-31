@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { createPipedTurns, switchFollowing, traceFollower, type TraceSource } from '../src/piped-turns.js';
 import { STREAM_END_TRACES, TURN_SETTLED_TRACES } from '../src/state/turn-trace.js';
 
@@ -94,15 +94,23 @@ describe('the wait for a line\'s turn', () => {
     expect(out).toEqual(['out:\n', 'out:\n']);
   });
 
-  test('a release ends the latest wait, and the wait whose place it took reports no cap', async () => {
-    const { turns, out } = setUp();
-    const first = turns.waitForTurn(10);
-    const second = turns.waitForTurn(10);
-    turns.release();
-    expect(await settled(second)).toBe(true);
-    expect(await settled(first)).toBe(false);
-    await Bun.sleep(30);
-    expect(out).toEqual([]);
+  test('a release ends the latest wait, and no wait leaves a timer that holds the process', async () => {
+    const { turns } = setUp();
+    const set = spyOn(globalThis, 'setTimeout');
+    const cleared = spyOn(globalThis, 'clearTimeout');
+    try {
+      const first = turns.waitForTurn(60_000);
+      const second = turns.waitForTurn(60_000);
+      turns.release();
+      const timers = set.mock.results.map((result) => result.value);
+      expect(timers).toHaveLength(2);
+      for (const timer of timers) expect(cleared.mock.calls.some(([one]) => one === timer)).toBe(true);
+      expect(await settled(second)).toBe(true);
+      expect(await settled(first)).toBe(false);
+    } finally {
+      set.mockRestore();
+      cleared.mockRestore();
+    }
   });
 
   test('the cap ends it when nothing settles the turn, and says so', async () => {

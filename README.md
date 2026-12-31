@@ -1254,13 +1254,6 @@ anything meant to keep serving needs `--headless`. The host prints a
 the web UI, its server outlives the agent by design, so the process keeps
 running, with no agent data behind the page, until interrupted.
 
-In readline mode on Linux, SIGTERM, SIGINT or SIGHUP stops the agent, its MCPL
-servers and its fleet children, within 30 s unless the terminal has stopped
-reading, and then ends the host by that signal. An ignored SIGHUP, as under
-`nohup`, stays ignored. On other systems a host can't tell whether a signal is
-ignored, so there it doesn't listen for any: one that isn't ignored ends it at
-once.
-
 `--audit-stores [--recipe <recipe>] <data directory>…`, given first and in
 place of a recipe, starts no agent. It opens the agent's context in every
 session's store in each data directory, and its recipe's fleet children's,
