@@ -22,6 +22,8 @@ if not sys.stdout.isatty():
 NOW = time.time()
 WARNINGS = []
 DUMP_WAIT = 5
+LOG_LINES = 40
+RESTART_ASKED = "75"  # the exit status of a host that asks to be restarted, as for an update
 
 
 def sh(cmd, timeout=15):
@@ -169,7 +171,8 @@ def ask_manager(manager):
     """The unit's properties from systemd's user or system manager, {} when it has none for this install, or None when it
     can't be asked."""
     text, why = run(f"{SYSTEMCTL[manager]} show {unit_q} -p LoadState -p ActiveState -p SubState -p NRestarts "
-                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User",
+                    "-p ExecMainStartTimestamp -p MainPID -p StandardOutput -p StandardError -p WorkingDirectory -p User "
+                    "-p Result -p ExecMainCode -p ExecMainStatus",
                     keep_cr=True)  # a directory's name can hold one, and cut there it can be another install's
     shown = dict(line.split("=", 1) for line in (text or "").split("\n") if "=" in line)
     if "ActiveState" not in shown:
@@ -228,6 +231,20 @@ def serves(shown):
     return bool(shown) and shown["ActiveState"] in ("active", "reloading", "refreshing") and shown.get("MainPID") != "0"
 
 
+def last_run(shown):
+    """How the unit's last run ended, in systemd's words, or "" where it doesn't say."""
+    result, code, status = (shown.get(name, "") for name in ("Result", "ExecMainCode", "ExecMainStatus"))
+    said = [f"result {result}"] if result not in ("", "success") else []
+    if code == "1":  # CLD_EXITED; 2 and 3, CLD_KILLED and CLD_DUMPED, have the signal as the status
+        said.append(f"exit status {status}")
+    elif code in ("2", "3"):
+        try:
+            said.append(f"ended by {signal.Signals(int(status)).name}")
+        except ValueError:
+            said.append(f"ended by signal {status}")
+    return ", ".join(said)
+
+
 # The system's unit of this install is read where the user has none, or where it serves and the user's here doesn't.
 user = ask_manager("user")
 system = {} if serves(user) and user["runs here"] else ask_manager("system")
@@ -248,6 +265,14 @@ if props.get("ExecMainStartTimestamp"):
     t = sh(f"date -d '{props['ExecMainStartTimestamp']}' +%s")
     start_ts = float(t) if t else None
 
+restarts = int(props["NRestarts"]) if props.get("NRestarts", "").isdigit() else 0
+restarted = f"{restarts} restart{'' if restarts == 1 else 's'} so far"
+# A start by hand sets NRestarts to 0, so a unit that starts with a higher one was started by systemd.
+asked = props.get("ExecMainCode") == "1" and props.get("ExecMainStatus") == RESTART_ASKED
+# A stop by hand that times out has the result timeout.
+looping = not asked and (
+    active == "activating" and (props.get("SubState", "").startswith("auto-restart") or restarts > 0)
+    or active == "deactivating" and restarts > 0 and props.get("Result", "") not in ("", "success", "timeout"))
 no_unit = None
 if manager:
     col = C_GRN if active == "running" or active == "active" else C_RED
@@ -258,25 +283,39 @@ if manager:
         print(f"             {C_DIM}{printable(other)}{C_OFF}")
     if active not in ("active", "running"):
         load = props.get("LoadState", "loaded")
-        if active not in ("inactive", "failed"):
+        ended = last_run(props) if looping or active == "failed" else ""
+        state = f"{active} ({ended})" if ended else active
+        first = again = ""
+        if active == "failed":
+            first = ". Read why in the last lines of its log, above, and put that right first"
+            # Once the limit on starts ends a loop, Result still says how the last run ended, seldom start-limit-hit.
+            if restarts > 0 or props.get("Result") == "start-limit-hit":
+                first = f", after {restarts} restart{'' if restarts == 1 else 's'} by systemd{first}"
+                again = f". If systemd refuses the start as repeated too quickly, run {systemctl} reset-failed {unit_q} first"
+        if looping:
+            warn(f"service is {state}: systemd restarts it on its own each time a run ends, {restarted}, so starting it "
+                 "won't help. Read why its runs end in the last lines of its log, above, and put that right")
+        elif active not in ("inactive", "failed"):
             warn(f"service is {active}: systemd is changing its state, so run this check again in a minute, and if it stays "
                  f"so, see {systemctl} status {unit_q}")
         elif load != "loaded":
-            warn(f"service is {active}, and its unit is {load}, so it can't be started as it is: "
+            warn(f"service is {state}, and its unit is {load}, so it can't be started as it is: "
                  f"see {systemctl} status {unit_q}")
         elif recorded and is_missing(recorded):
-            warn(f"service is {active}, and {recorded}, the data directory that setup recorded, is missing. Put it back, or "
+            warn(f"service is {state}, and {recorded}, the data directory that setup recorded, is missing. Put it back, or "
                  "correct connectome-host/install.json, and DATA_DIR where the unit sets it: a host started without it can begin "
                  "with an empty state")
         elif manager == "system":
-            warn(f"service is {active}. Before you start this system unit, make sure that no other host runs or starts on "
+            warn(f"service is {state}{first}. Before you start this system unit, make sure that no other host runs or starts on "
                  f"this install's data directory: {props.get('User') or 'root'}, the user it runs as, may have a unit of "
-                 "their own, under any name")
+                 f"their own, under any name{again}")
         elif other:
-            warn(f"service is {active}, but {other}: make sure that no host runs or starts on this install's "
-                 f"data directory before you start this one with {systemctl} start {unit_q}")
+            warn(f"service is {state}{first}{'. Also, ' if first else ', but '}{other}: make sure that no host runs or starts on this install's "
+                 f"data directory before you start this one with {systemctl} start {unit_q}{again}")
+        elif first:
+            warn(f"service is {state}{first}, then start it: {systemctl} start {unit_q}{again}")
         else:
-            warn(f"service is {active} — start it: {systemctl} start {unit_q}")
+            warn(f"service is {state} — start it: {systemctl} start {unit_q}")
 else:
     no_unit = f"{unit}'s state isn't known" if unasked else f"no {unit} was found for this install"
     found = f"{no_unit}: " + "; ".join(f"the {m} manager {said}" for m, said in about.items())
@@ -288,8 +327,13 @@ else:
         f"to check a host in another directory, give that directory as INSTALL_DIR and {unit} as UNIT"
         if any("directory" in said for said in about.values()) else
         "give the host's unit as UNIT, after INSTALL_DIR; another user's own unit is seen only when that user runs this script"))
-if start_ts and NOW - start_ts < 300:
-    warn(f"service started only {age(start_ts)} — recent restart/crash?")
+show_log = looping or active == "failed"
+if start_ts and NOW - start_ts < 300 and not show_log:
+    # Between two restarts, a host that dies while it starts is active.
+    show_log = active == "active" and restarts > 0
+    warn(f"service started only {age(start_ts)}" + (
+        f", by systemd on its own: {restarted}. If it keeps restarting, read why its runs end in the last lines of its log, "
+        "above" if show_log else " — recent restart/crash?"))
 
 
 def check_disk(name, path, risk, measured=None):
@@ -846,6 +890,31 @@ for where, found, why, unread in sources:
             print(f"  and {len(found) - 5} more, older")
     else:
         print(f"recent failures in {where}: {C_GRN}none found{C_OFF}")
+if show_log:
+    ended_before = journal_log and active == "active"
+    if journal_log:
+        # Of a host that is up again, the lines before its start: its own can be many, and the reason is in the run before.
+        # The start is known to the second, so systemd's line on the restart gives the end.
+        until = f" --until @{int(start_ts) + 1}" if ended_before else ""
+        said, why = (None, last_error) if last_error is not None else run(
+            f"{journalctl} -u {unit_q} -q --no-pager -n {1000 if ended_before else LOG_LINES}{until} -o short-unix")
+        entries = journal_entries(said)
+        if ended_before:
+            cut = [i for i, (_, msg) in enumerate(entries) if "Scheduled restart job" in msg]
+            entries = entries[:cut[-1] + 1] if cut else entries
+        said = "\n".join(f"{hhmm(ts)}  {msg}" for ts, msg in entries)
+    else:
+        said, why = read_text(agent_log, last=100_000)
+    where = printable(f"{unit}'s journal" if journal_log else agent_log) + (" before its latest start" if ended_before else "")
+    said = [ln for ln in (said or "").split("\n") if ln.strip()][-LOG_LINES:]
+    if why is not None:
+        print(f"last lines of {where}: {C_YEL}not known: {printable(why)}{C_OFF}")
+    else:
+        print(f"last lines of {where}:" + ("" if said else " none"))
+        for ln in said:
+            print(f"  {C_DIM}{printable(ln[:150])}{C_OFF}")
+    if not journal_log:
+        print(f"  systemd's own lines on the unit: {journalctl} -u {unit_q} -n {LOG_LINES} --no-pager")
 if times or untimed:
     failed_at = max(times) if times else None
     timed = " whose time is known" if untimed else ""
