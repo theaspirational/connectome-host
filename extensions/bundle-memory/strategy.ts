@@ -89,7 +89,7 @@ import {
   validOwnerAdoptions,
   type V1HoldInput,
 } from './types.js';
-import { pastHardLimit, softLimitUnder } from './context-limits.js';
+import { pastHardLimit, pauseStart, softLimitUnder } from './context-limits.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
@@ -568,6 +568,8 @@ export interface NativeReviewAssessment {
   creditableThroughSequence?: Sequence;
   passThroughSequence?: Sequence;
   prefixTokens?: number;
+  /** Beside a context that folds (ContextBesideMemory): prefixTokens less what that context holds before the window, for the starts. */
+  windowTokens?: number;
   /** v1AutoStart: the provider-based measure the start compared (only when a reading of this window exists). */
   measuredTokens?: number;
   /** nativeReview.v1Handoff: the Timeline record sent beside a request that does not hold it. */
@@ -1072,6 +1074,20 @@ function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStr
 }
 
 /**
+ * The context of an agent whose older messages are folded into summaries by another strategy (with-summaries.ts). The memory then
+ * keeps its own window, from its anchor on, which the agent does not see: what is still to be reviewed.
+ */
+export interface ContextBesideMemory {
+  /**
+   * The agent's context as it would be sent now, where it holds each of `rows` whole and unchanged and is not over `mostTokens`, with
+   * the tokens of what it holds beside them; null where it doesn't. A Review sent over it reads the agent's cached prefix.
+   */
+  shared(rows: readonly StoredMessage[], mostTokens: number): { entries: ContextEntry[]; leadTokens: number } | null;
+  /** How many tokens of the newest messages the agent's context surely holds whole. */
+  rawTokens(): number;
+}
+
+/**
  * BundleMemoryStrategy — ContextStrategy for bundle memory.
  *
  * Key invariants:
@@ -1087,6 +1103,8 @@ function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStr
  * - Activates `gen.N` from updated Git-versioned `core/` at a real rollover.
  */
 export class BundleMemoryStrategy implements ContextStrategy {
+  /** The agent's context, where another strategy lays it out and this one keeps the memory alone; null where this one does both. */
+  beside: ContextBesideMemory | null = null;
   readonly name = 'bundle-memory';
   readonly ownsSystemPrompt = true;
   readonly maxMessageTokens?: number;
@@ -1281,6 +1299,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    */
   private v1OpenStream: {
     anchor: Sequence; branch: string; through: Sequence; requestAt: number | null; selected: ReadonlyMap<string, string | undefined>;
+    /** Rows of the window that the opening request held only as a summary (noteFoldedRows). */
+    folded?: ReadonlySet<string>;
   } | null = null;
   /**
    * The last ordinary stream of this window that AF's answered-request
@@ -2266,8 +2286,19 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return !this.v1InputWaiting(call, 'early');
   }
 
-  /** Where a Review starts by itself under a limit: of the recipe's soft limit, or of its percents. */
+  /**
+   * Where a Review starts by itself under a limit. Beside a context that folds, it starts before the window's first messages can be
+   * folded there: the Review then reads what the agent's last request already cached.
+   */
   private v1StartsUnder(limitTokens: number): { background: number; pause: number } {
+    const starts = this.v1StartsOfLimits(limitTokens);
+    if (!this.beside) return starts;
+    const raw = this.v1FixedNow() + this.beside.rawTokens();
+    return { background: Math.min(starts.background, raw), pause: Math.min(starts.pause, pauseStart(raw)) };
+  }
+
+  /** Of the recipe's soft limit, or of its percents. */
+  private v1StartsOfLimits(limitTokens: number): { background: number; pause: number } {
     const { v1PressureStartPercent: pressurePercent, v1EarlyStartFraction: early } = this.config.nativeReview;
     const limits = this.coordinator.contextLimits;
     if (limits) {
@@ -2465,10 +2496,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (end === undefined || rows === undefined) return;
     const read = new Map<string, string>();
     for (const body of receipt.carried) {
+      if (this.beside && body.sequence < open.anchor) continue;
       if (!open.selected.has(body.messageId) || body.sequence > open.through || body.sequence < open.anchor) return;
       const digest = open.selected.get(body.messageId);
       // A row whose content could not be digested is never known to be unchanged.
       if (digest !== undefined) read.set(body.messageId, digest);
+    }
+    for (const id of open.folded ?? []) {
+      const digest = open.selected.get(id);
+      if (digest !== undefined) read.set(id, digest);
     }
     const notices = this.v1ReceiptNotices(receipt, rows, open.through, end, read);
     this.v1LastOrdinaryCall = { anchor: open.anchor, branch: open.branch, at: open.requestAt, answeredAt: this.now(),
@@ -2518,6 +2554,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return notices;
   }
 
+  /** Beside a context that folds: the window's rows that the request just laid out holds only as a summary. The agent has had them. */
+  noteFoldedRows(ids: Iterable<string>): void {
+    if (this.v1OpenStream) this.v1OpenStream.folded = new Set(ids);
+  }
+
   private nativeAssessmentPending(ctx: StrategyContext): boolean {
     // As assessReservedNativeReview: a parked wake goes first, so no tick is due.
     if (this.config.nativeReview.v1Window === true && this.v1YieldToOrdinary) return false;
@@ -2556,7 +2597,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // margin; otherwise the same backlog below the context start is not
     // assessed again.
     if (!this.config.nativeReview.v1AutoStart) return this.nativeIdleElapsed();
-    const measured = this.lastNativeAssessment.prefixTokens;
+    const measured = this.lastNativeAssessment.windowTokens ?? this.lastNativeAssessment.prefixTokens;
     return this.v1PressureStartDue(measured) || this.v1TtlStart() === 'cache-ttl-due' || this.v1EarlyStartDue(measured) ||
       this.v1QuietStartDue();
   }
@@ -4161,7 +4202,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     for (let openings = 1; ; openings++) {
       let opening: Awaited<ReturnType<typeof open>>;
       // What the opening's own compile read before thinking binding.
-      let compileReadOut: { read?: CompileRead } = {};
+      let compileReadOut: { read?: CompileRead; leadTokens?: number } = {};
       // A v1 window pass is the whole ordinary request, or (pressure) the
       // ordinary context through B; never a bounded recovery view.
       const v1Opening = cfg.v1Window === true && (!view || pressureView);
@@ -4344,6 +4385,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const measureRequest = this.v1Measure(ctx.messageStore);
         const measuredPrefix = measureRequest(prefix);
         const prefixTokens = measuredPrefix.tokens;
+        // What the starts are measured by: the window, without what the agent's context holds before it (ContextBesideMemory).
+        const leadTokens = compileReadOut.leadTokens ?? 0;
+        const windowTokens = Math.max(0, prefixTokens - leadTokens);
         // Reserve at least the response allowance the request actually carries
         // (sent unchanged); a configured reserve can only add headroom. This is
         // planning headroom, not a guaranteed cap (see native-review.ts).
@@ -4370,6 +4414,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         let ceiling = hard;
         const figures = {
           prefixTokens,
+          ...(leadTokens > 0 ? { windowTokens } : {}),
           ...(timelineContextTokens > 0 ? { timelineContextTokens } : {}),
           ...(responseAllowanceTokens !== undefined ? { responseAllowanceTokens } : {}),
           suffixReserveTokens: cfg.suffixReserveTokens,
@@ -4445,13 +4490,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
             // An ordinary start the admission refused over the cap is the
             // approaching context limit itself, whatever this assembly measures.
             // Below it, with v1Snapshot, the same Review starts beside ordinary turns (v1PressureStartDue).
-            if (!cfg.pilotItinerary && !forced && prefixTokens < contextStartTokens && !this.admissionPressureStands()) {
+            if (!cfg.pilotItinerary && !forced && windowTokens < contextStartTokens && !this.admissionPressureStands()) {
               // Below the context start: the background Pressure Review, the early start (v1EarlyStartFraction),
               // else the other reason, idle + approaching cache TTL, on the
               // operator's estimate only.
-              if (this.v1PressureStartDue(prefixTokens)) {
+              if (this.v1PressureStartDue(windowTokens)) {
                 autoStart = 'context-limit';
-              } else if (this.v1EarlyStartDue(prefixTokens)) {
+              } else if (this.v1EarlyStartDue(windowTokens)) {
                 trigger = 'idle';
                 autoStart = 'idle-window-fill';
               } else {
@@ -4846,7 +4891,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     open: NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>,
     view: ReviewAssemblySource | null,
     options?: PrivateMainRoundOptions,
-    readOut?: { read?: CompileRead },
+    readOut?: { read?: CompileRead; leadTokens?: number },
   ): ReturnType<NonNullable<BundleMemoryCoordinator['privateMainRoundOpener']>> {
     const source = view
       ? { startSequence: view.startSequence, endSequence: view.endSequence, ...(view.notes ? { notes: view.notes } : {}) } : null;
@@ -4859,6 +4904,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       // The opening's compile is the assembly's one dry-run select; with
       // none or several, no read is attributed to it.
       if (readOut && opening.ok && scope.reads.length === 1) readOut.read = scope.reads[0];
+      if (readOut) readOut.leadTokens = scope.leadTokens;
       return opening;
     });
   }
@@ -9255,11 +9301,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
     budget: TokenBudget,
     opts?: Parameters<ContextStrategy['select']>[3],
   ): ContextEntry[] {
-    const entries = this.opened(store, this.selectEntries(store, log, budget, opts));
+    const selected = this.selectEntries(store, log, budget, opts);
+    const assembly = opts?.dryRun === true ? this.coordinator.currentReviewAssembly() : null;
+    const shared = assembly && !assembly.source ? this.v1SharedContext(store) : null;
+    if (assembly) assembly.leadTokens = shared?.leadTokens ?? 0;
+    const entries = shared?.entries ?? this.opened(store, selected);
     // A native Review assembly's dry run: note what this select read, as the
     // compile will carry it before thinking binding (CompileRead). Digests
     // only; a row that can't be digested is left out, so it proves nothing.
-    const assembly = opts?.dryRun === true ? this.coordinator.currentReviewAssembly() : null;
     if (assembly) {
       const read = new Map<string, string>();
       const ambiguous = new Set<string>();
@@ -9275,8 +9324,16 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // A Review's request is marked though its select is a dry run: it is
     // sent. Any other dry run is a preview, unmarked as context-manager's
     // own windowed strategy leaves it.
-    if (opts?.dryRun === true && !assembly) return entries;
+    if ((opts?.dryRun === true && !assembly) || shared) return entries;
     return this.withCacheMarkers(entries, assembly === null);
+  }
+
+  /** The agent's own context for a Review of the whole window, where it can be sent for one: with room for the Review beside it. */
+  private v1SharedContext(store: MessageStoreView): { entries: ContextEntry[]; leadTokens: number } | null {
+    const limit = this.beside ? this.coordinator.getConfiguredContextLimitTokens() : null;
+    if (limit === null) return null;
+    const rows = this.v1Rows(store.getAll().filter((m) => m.sequence >= this.state.anchor));
+    return this.beside!.shared(rows, this.v1AdmissionCap(limit) - this.v1FixedNow());
   }
 
   /** The window's rows with the notes that open it. */
@@ -9590,6 +9647,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
       content: msg.content,
     }));
   }
+
+  getStandingWindow(): StandingWindow { return this.standingWindow(); }
 
   private standingWindow(): StandingWindow {
     const store = this.lastStrategyCtx!.messageStore;

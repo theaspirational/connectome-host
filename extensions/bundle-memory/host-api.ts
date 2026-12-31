@@ -7,7 +7,7 @@
  * test/bundle-memory-host-api.test.ts checks that the host's own types
  * still fit them.
  */
-import type { ContextEntry } from '@animalabs/context-manager';
+import type { AutobiographicalConfig, ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 
@@ -56,6 +56,8 @@ export interface StrategyFactoryContext {
   config: { type?: string | null } & Record<string, unknown>;
   model: string;
   timeZone: string;
+  /** The options that the Host builds its own autobiographical strategy with for this recipe. Absent on an earlier Host. */
+  autobiographical?: () => Partial<AutobiographicalConfig>;
   /** Set where the instance is for a fork of the agent that goes on beside it. It makes the strategy the Host has for such a fork:
    *  the agent's window as it stands, and a summary of the older part once the fork has outgrown its room. */
   fork?: (from: ForkedWindow) => ContextStrategy;

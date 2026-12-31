@@ -8,6 +8,7 @@ import { publicationScratchPath } from './okfy.js';
 import { PUBLICATION_SCRATCH_ENV } from './publication-link.js';
 import { canonical, isolateOrdinaryConnector, maskOrdinaryConnector, type ResolvedOrdinaryConnectors } from './ordinary-connectors.js';
 import { sessionBundlePath, sessionBundles } from './session-bundle.js';
+import { WITH_SUMMARIES } from './recipe-checks.js';
 
 /**
  * The Host's modules that this memory does not go with, and why. Every other one does: what an agent is given beside its memory
@@ -81,7 +82,7 @@ export function isolateMemoryTools(
   function refuse(reason: string): never {
     throw new Error('bundle-memory does not support this pilot configuration: ' + reason);
   }
-  if (recipe.agent.strategy?.type !== 'bundle-memory' || Object.keys(recipe.extensions ?? {}).length !== 1) {
+  if ((recipe.agent.strategy?.type !== 'bundle-memory' && recipe.agent.strategy?.type !== WITH_SUMMARIES) || Object.keys(recipe.extensions ?? {}).length !== 1) {
     refuse('requires the bundle-memory strategy and no companion extensions');
   }
   // How tools are described to the model, by a file of the operator's: no tool, and not tried beside this memory.
@@ -210,6 +211,7 @@ export function isolateMemoryTools(
     server: reviewServer, root, readMain,
     // The order OKFy lists them in.
     tools: ['okfy_query', 'okfy_show', 'okfy_overview'].filter(name => enabled.includes(name) && !blocked(name)),
+    ...(recipe.agent.strategy.type === WITH_SUMMARIES ? { noTimeline: true } : {}),
   };
   /** What the agent deploys or changes is `open`, and is kept from the memory alone. */
   const admitServer = (own: McplServerConfig): McplServerConfig => {

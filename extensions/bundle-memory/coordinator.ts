@@ -254,6 +254,8 @@ export interface ReviewAssemblyScope {
    * any other number names no single compile.
    */
   readonly reads: CompileRead[];
+  /** What the assembled request holds before the window, in tokens (ContextBesideMemory). */
+  leadTokens: number;
 }
 
 /**
@@ -305,6 +307,8 @@ export class BundleMemoryCoordinator {
   reviewRetry: MembraneConfig['retry'];
   /** The recipe's soft and hard limit (set at tool isolation), or null where it names none. */
   contextLimits: ContextLimits | null = null;
+  /** The agent's older messages are folded into summaries (with-summaries.ts), each written by a request of the agent's own. */
+  foldsIntoSummaries = false;
   /** The strategy's: a turn of the agent has ended, here because the provider refused its request as too long (`tooLong`). */
   onTurnEnded: ((tooLong: boolean) => void) | null = null;
   /** The recipe's agent.contextBudgetTokens (set at tool isolation), for the first start, which has no framework yet to ask. */
@@ -903,7 +907,7 @@ export class BundleMemoryCoordinator {
     source: ReviewAssemblyScope['source'],
     assemble: (scope: ReviewAssemblyScope) => Promise<T>,
   ): Promise<T> {
-    const scope: ReviewAssemblyScope = { source, open: true, selects: 0, reads: [] };
+    const scope: ReviewAssemblyScope = { source, open: true, selects: 0, reads: [], leadTokens: 0 };
     try {
       return await this.reviewAssemblies.run(scope, () => assemble(scope));
     } finally {
@@ -963,17 +967,24 @@ export class BundleMemoryCoordinator {
    */
   guardRequest(raw: unknown, normalized?: NormalizedRequest): void {
     const origin = requestOriginOf(normalized);
+    const ownSummary = origin?.kind === 'side' && origin.by === 'context' && origin.agent !== undefined && this.packKindOf(origin.agent) === 'own';
+    // It is no turn, and the core can have become a newer one since it was put together: the DNA is what it is held to.
+    if (ownSummary && this.foldsIntoSummaries) return this.assertDna(raw);
     const kind: PackKind = origin?.kind === 'agent' ? this.packKindOf(origin.agent)
       // The framework's summaries of the agent's own window, and what a connector asks of the model, are held to it as before.
-      : origin?.kind === 'side' && !origin.by.startsWith('server:') && !(origin.by === 'context' && origin.agent !== undefined && this.packKindOf(origin.agent) === 'own') ? 'none'
+      : origin?.kind === 'side' && !origin.by.startsWith('server:') && !ownSummary ? 'none'
         : 'own';
     // An agent that the framework has no record of is held to the rule of the one this memory belongs to.
     if (kind === 'own' || kind === 'unknown') return this.assertProviderPack(raw, normalized);
     // A fork's own summaries are among these: its strategy writes them by a prompt of their own (StreamCompaction).
     if (kind === 'none') return;
+    this.assertDna(raw);
+  }
+
+  private assertDna(raw: unknown): void {
     const dna = this.store.loadVerifiedDna();
     if (!dna.ok || !systemTextOf(raw).includes(renderPackDna(dna.text, this.reviewPrompts).trim())) {
-      throw new Error('Verified memory pack missing from the formatted request of a fork');
+      throw new Error('Verified memory pack missing from the formatted request of a fork or of a summary');
     }
   }
 

@@ -59,10 +59,10 @@ function recordingApi() {
 }
 
 describe('register: the hooks that replaced the host\'s bundle-memory code', () => {
-  test('one strategy and module, two request guards, a tool isolation, two recipe validators, a store check, the Memory Review notices and hold routes', () => {
+  test('two strategies, one module, two request guards, a tool isolation, two recipe validators, a store check, the Memory Review notices and hold routes', () => {
     const { api, seen } = recordingApi();
     register(api, CONFIG);
-    expect(seen).toMatchObject({ guards: 2, isolations: 1, storeChecks: 1, firstStartChecks: 0, strategies: ['bundle-memory'], modules: 1, privateAttempts: 1 });
+    expect(seen).toMatchObject({ guards: 2, isolations: 1, storeChecks: 1, firstStartChecks: 0, strategies: ['bundle-memory', 'bundle-memory-autobiographical'], modules: 1, privateAttempts: 1 });
     expect(seen.validators).toHaveLength(2);
     expect(seen.routes).toEqual([REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE]);
     expect([...seen.notices].map(([kind, { clear }]) => [kind, clear])).toEqual([

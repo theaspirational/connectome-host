@@ -200,6 +200,24 @@ export function refuseV1ReviewRoomOverCeiling(figures: RoomFigures): void {
   );
 }
 
+/** `agent.strategy.type` for Bundle Memory beside summaries of the older conversation (with-summaries.ts). */
+export const WITH_SUMMARIES = 'bundle-memory-autobiographical';
+
+/** Beside summaries nothing of the timeline is written, read or handed over: they hold what it would. */
+export function refuseTimelineBesideSummaries(strategy: string | null | undefined, config: Record<string, unknown>): void {
+  if (strategy !== WITH_SUMMARIES) return;
+  const native = (config.nativeReview ?? {}) as Record<string, unknown>;
+  const fold = (native.v1IdleReview as { fold?: unknown } | undefined)?.fold === true;
+  const on = ['v1TimelineFiles', 'v1TimelineTool', 'v1LatestTimelineEntry', 'v1TimelineHandoffInstructions', 'v1Handoff', 'v1HandoffWake']
+    .filter(key => native[key] !== undefined && native[key] !== false).map(key => `nativeReview.${key}`);
+  if (fold) on.push('nativeReview.v1IdleReview.fold');
+  if (config.facts === true) on.push('facts');
+  if (on.length > 0) {
+    throw new Error(`Recipe bundle-memory: ${on.join(', ')} ${on.length > 1 ? 'are' : 'is'} for a timeline, and the strategy "${WITH_SUMMARIES}" writes none: ` +
+      'the summaries hold the older conversation. Leave them out, or use the strategy "bundle-memory".');
+  }
+}
+
 /**
  * This extension's recipe validator: the fault the recipe has with its config, or undefined.
  */
@@ -211,6 +229,7 @@ export function bundleMemoryRecipeFault(ctx: RecipeValidatorContext): string | u
     refuseV1StartsOverHold(room);
     refuseV1ReviewRoomOverCeiling(room);
     refusePilotItinerary(ctx.config);
+    refuseTimelineBesideSummaries(ctx.recipe.agent.strategy?.type, ctx.config);
   } catch (error) {
     if (error instanceof Error) return error.message;
     throw error;

@@ -1,9 +1,10 @@
-import type { ExtensionApi, OpsAlertView, WebNotice } from './host-api.js';
+import type { ExtensionApi, OpsAlertView, StrategyFactoryContext, WebNotice } from './host-api.js';
 import type { McplServerConfig } from '@animalabs/agent-framework';
 import { contextLimitsOf } from './context-limits.js';
 import { refuseRemovedReviewModes, resolveBundleMemoryConfig, retiredLimitsOf } from './types.js';
 import { BundleMemoryCoordinator, resolveLateReviewRoute } from './coordinator.js';
 import { BundleMemoryStrategy } from './strategy.js';
+import { BundleMemoryWithSummariesStrategy } from './with-summaries.js';
 import { BundleMemoryModule } from './module.js';
 import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
@@ -14,7 +15,7 @@ import { BundleStore } from './bundle-store.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionBundleRefusal } from './session-bundle.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
-import { bundleMemoryRecipeFault } from './recipe-checks.js';
+import { bundleMemoryRecipeFault, WITH_SUMMARIES } from './recipe-checks.js';
 import { bundleMemoryStoreCheck } from './settled-state.js';
 import { REVIEW_HOLDS_ROUTE, REVIEW_RECONCILE_ROUTE, reviewHoldsRoute, reviewReconcileRoute, type ReviewHoldFramework } from './review-hold-routes.js';
 import { REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND, reviewBudgetNotice, withReviewBudgetText } from './notices/review-budget-notice.js';
@@ -161,7 +162,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
 
   api.registerRequestGuard((raw, normalized) => coordinator.guardRequest(raw, normalized));
   api.registerRequestGuard(refuseReviewRoundWithoutItsImages);
-  api.registerStrategy('bundle-memory', (ctx) => {
+  const strategyFor = (summaries: boolean) => (ctx: StrategyFactoryContext) => {
     if (ctx.fork) {
       return ctx.fork({
         ...coordinator.standingWindow(),
@@ -177,8 +178,13 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       coordinator.config.maxMessageTokens = ctx.config.maxMessageTokens;
     }
     coordinator.timeZone = ctx.timeZone;
-    return new BundleMemoryStrategy(coordinator, ctx.model);
-  }, { subagents: 'compacting' });
+    if (!summaries) return new BundleMemoryStrategy(coordinator, ctx.model);
+    if (!ctx.autobiographical) throw new Error(`The strategy "${WITH_SUMMARIES}" needs a newer connectome-host`);
+    return new BundleMemoryWithSummariesStrategy(coordinator, ctx.model, { ...ctx.autobiographical(), maxMessageTokens: 0 },
+      ctx.config.recentWindowTokens !== undefined);
+  };
+  api.registerStrategy('bundle-memory', strategyFor(false), { subagents: 'compacting' });
+  api.registerStrategy(WITH_SUMMARIES, strategyFor(true), { subagents: 'compacting' });
 
   let reviewServer: McplServerConfig | undefined;
   let memoryReads: MemoryReads | undefined;
@@ -189,6 +195,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       resolved.ordinaryConnectors, resolved.gitPublication === true, resolved.bundlePath);
     reviewServer = config;
     memoryReads = reads;
+    coordinator.foldsIntoSummaries = recipe.agent.strategy?.type === WITH_SUMMARIES;
     // The agent's config holds the recipe's own allowedTools list, so a name added to that list reaches it.
     isolated.denyToolsAtDispatch.push(...carryRenamedTools(recipe.agent));
     coordinator.historySearchAvailable = offersHistorySearch(recipe);

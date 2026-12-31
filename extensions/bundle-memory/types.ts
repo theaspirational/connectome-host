@@ -2450,4 +2450,4 @@ export interface ReviewWriteHoldView {
 
 
 /** The window of the agent as it stands: where it begins, and the notes that open it. A fork that reads the conversation starts there. */
-export type StandingWindow = Pick<ForkedWindow, 'anchor' | 'opening'>;
+export type StandingWindow = Pick<ForkedWindow, 'anchor' | 'opening' | 'beside'>;

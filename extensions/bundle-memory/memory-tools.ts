@@ -28,6 +28,8 @@ export interface MemoryReads {
   readMain: boolean;
   /** By OKFy's names (agent-tool-names.ts), in the order they are offered. */
   tools: readonly string[];
+  /** The memory writes no timeline records (with-summaries.ts): the tools don't speak of them. */
+  noTimeline?: boolean;
   /** The `facts` option: a search says what holds now of what it names (facts-read.ts), and memory--facts answers exact questions. */
   facts?: FactsOption;
 }
@@ -45,7 +47,7 @@ export class MemoryToolsModule implements Module {
     this.main = reads.readMain ? new MainReads(reads.root, reads.facts) : null;
     this.facts = reads.facts && new FactsKept(reads.facts.timeZone);
     this.definitions = [
-      ...reads.tools.map(name => ordinaryTool({ name }, reads.readMain, timeline !== undefined) as unknown as ToolDefinition),
+      ...reads.tools.map(name => ordinaryTool({ name }, reads.readMain, timeline !== undefined, reads.noTimeline) as unknown as ToolDefinition),
       ...(timeline ? [V1_TIMELINE_TOOL] : []),
       ...(reads.facts ? [FACTS_TOOL] : []),
     ];

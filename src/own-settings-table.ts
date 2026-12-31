@@ -29,7 +29,7 @@ const REVIEW = 'extensions.bundle-memory.config.nativeReview';
 
 /** The recipe's nativeReview where Bundle Memory runs and starts its Reviews by itself; undefined elsewhere. */
 function memoryReview(recipe: Recipe): Readonly<Record<string, unknown>> | undefined {
-  if (strategyType(recipe) !== 'bundle-memory') return undefined;
+  if (!strategyType(recipe).startsWith('bundle-memory')) return undefined;
   const review = recipe.extensions?.['bundle-memory']?.config?.nativeReview;
   return isPlainObject(review) && review.enabled === true && review.v1AutoStart === true ? review : undefined;
 }

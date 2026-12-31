@@ -143,7 +143,7 @@ export function loadExtensionApi(config: Record<string, unknown>) {
   let strategy: Parameters<ExtensionApiCopy['registerStrategy']>[1] | undefined;
   register({
     registerRequestGuard() {}, registerToolIsolation(fn) { isolate = fn; }, registerRecipeValidator() {},
-    registerStrategy(_type, factory) { strategy = factory; }, registerModule() {}, registerWebRoute() {}, registerWebNotice() {},
+    registerStrategy(type, factory) { if (type === 'bundle-memory') strategy = factory; }, registerModule() {}, registerWebRoute() {}, registerWebNotice() {},
   }, config);
   return { isolate: isolate!, strategy: strategy! };
 }

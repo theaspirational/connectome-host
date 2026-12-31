@@ -39,7 +39,7 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ContextEntry } from '@animalabs/context-manager';
+import type { AutobiographicalConfig, ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
@@ -83,6 +83,9 @@ export interface StrategyFactoryContext {
   model: string;
   /** Resolved IANA time zone for the session. */
   timeZone: string;
+  /** The options that the Host builds its own autobiographical strategy with for this recipe (the `agent.strategy` fields it knows, and its
+   *  defaults for the others): for a strategy that extends context-manager's AutobiographicalStrategy. */
+  autobiographical: () => Partial<AutobiographicalConfig>;
   /** Set where the instance is for a fork of the agent that goes on beside it. It makes the strategy the Host has for such a fork:
    *  the agent's window as it stands, and a summary of the older part once the fork has outgrown its room. */
   fork?: (from: ForkedWindow) => ContextStrategy;

@@ -982,7 +982,7 @@ const oneBundleOneSession: CommandResult = {
 function handleSessionNew(app: AppContext, name?: string): CommandResult {
   if (app.stopping) return hostStopping;
   const memories = app.sessionMemory?.();
-  if (app.recipe.agent?.strategy?.type === 'bundle-memory' && !memories) return oneBundleOneSession;
+  if (app.recipe.agent?.strategy?.type?.startsWith('bundle-memory') && !memories) return oneBundleOneSession;
   const running = stillRunning(app);
   if (running) return running;
   if (memories) return newSessionWithMemory(app, memories, name);

@@ -102,6 +102,57 @@ function forkStrategy(recipe: Recipe, model: string, from: ForkedWindow): Contex
   });
 }
 
+/**
+ * What the Host builds its autobiographical strategy with for a recipe: the recipe's own `agent.strategy` fields, and the Host's
+ * defaults for the rest. An extension's strategy that extends the built-in one takes them too (StrategyFactoryContext.autobiographical).
+ */
+function autobiographicalOptions(recipe: Recipe, model: string, timeZone: string, agentName?: string): Record<string, unknown> {
+  const strategyConfig = recipe.agent.strategy;
+  const autobiographicalOpts: Record<string, unknown> = {
+    headWindowTokens: headWindowTokens(recipe),
+    recentWindowTokens: strategyConfig?.recentWindowTokens ?? defaultRecentWindowTokens(recipe, model),
+    compressionModel: strategyConfig?.compressionModel ?? model,
+    ...(strategyConfig?.compressionMaxTokens !== undefined
+      ? { compressionMaxTokens: strategyConfig.compressionMaxTokens }
+      : {}),
+    autoTickOnNewMessage: true,
+    maxMessageTokens: strategyMessageCap(recipe),
+    ...(strategyConfig?.type === 'frontdesk' ? { timeZone } : {}),
+  };
+
+  for (const key of PASSTHROUGH_KEYS) {
+    const value = strategyConfig?.[key];
+    if (value !== undefined) autobiographicalOpts[key] = value;
+  }
+
+  if (autobiographicalOpts.adaptiveResolution === undefined) autobiographicalOpts.adaptiveResolution = true;
+
+  // context-manager's own defaults, which these replace for a recipe that
+  // leaves them out: under adaptive resolution its folding strategy is
+  // 'flat-profile', which plans layouts without regard for the prompt cache;
+  // kv-unified takes no defaults and refuses an incomplete kvUnified block;
+  // its summary participant is the literal 'Claude', which voices the
+  // agent's own recollections as a stranger's; and its summary label asks
+  // "What do you remember from earlier?", which doesn't tell the agent that
+  // a summary has replaced the exact text.
+  if (autobiographicalOpts.adaptiveResolution !== false && autobiographicalOpts.foldingStrategy === undefined) {
+    autobiographicalOpts.foldingStrategy = 'kv-unified';
+  }
+  if (autobiographicalOpts.foldingStrategy === 'kv-unified' && autobiographicalOpts.kvUnified === undefined) {
+    autobiographicalOpts.kvUnified = standardKvUnifiedConfig(recipe, model);
+  }
+  const voice = agentName ?? recipe.agent.name;
+  if (autobiographicalOpts.summaryParticipant === undefined && voice) {
+    autobiographicalOpts.summaryParticipant = voice;
+  }
+  // No host default for summaryContextLabel: what a resident reads before its
+  // own memories is context-manager's default unless its recipe sets one. A
+  // change to that wording reaches every resident's sense of its memory, so it
+  // is decided with them, per recipe, not as a host default.
+
+  return autobiographicalOpts;
+}
+
 export function buildFrameworkStrategy(
   recipe: Recipe,
   model: string,
@@ -128,6 +179,7 @@ export function buildFrameworkStrategy(
       config: (strategyConfig ?? {}) as RecipeStrategy & Record<string, unknown>,
       model,
       timeZone,
+      autobiographical: () => autobiographicalOptions(recipe, model, timeZone, agentName),
       ...(fork ? { fork: (from: ForkedWindow) => forkStrategy(recipe, model, from) } : {}),
     });
   }
@@ -140,62 +192,9 @@ export function buildFrameworkStrategy(
       'Recipe compressionInstructions requires agent-framework and host to use the same @animalabs/context-manager; deduplicate @animalabs/context-manager.',
     );
   }
-  const autobiographicalOpts: Record<string, unknown> = {
-    headWindowTokens: headWindowTokens(recipe),
-    recentWindowTokens: strategyConfig?.recentWindowTokens ?? defaultRecentWindowTokens(recipe, model),
-    compressionModel: strategyConfig?.compressionModel ?? model,
-    ...(strategyConfig?.compressionMaxTokens !== undefined
-      ? { compressionMaxTokens: strategyConfig.compressionMaxTokens }
-      : {}),
-    autoTickOnNewMessage: true,
-    maxMessageTokens: strategyMessageCap(recipe),
-    ...(strategyType === 'frontdesk' ? { timeZone } : {}),
-  };
-
-  for (const key of PASSTHROUGH_KEYS) {
-    const value = strategyConfig?.[key];
-    if (value !== undefined) autobiographicalOpts[key] = value;
-  }
-
-  if (
-    (strategyType === 'autobiographical' || strategyType === 'frontdesk') &&
-    autobiographicalOpts.adaptiveResolution === undefined
-  ) {
-    autobiographicalOpts.adaptiveResolution = true;
-  }
-
-  // context-manager's own defaults, which these replace for a recipe that
-  // leaves them out: under adaptive resolution its folding strategy is
-  // 'flat-profile', which plans layouts without regard for the prompt cache;
-  // kv-unified takes no defaults and refuses an incomplete kvUnified block;
-  // its summary participant is the literal 'Claude', which voices the
-  // agent's own recollections as a stranger's; and its summary label asks
-  // "What do you remember from earlier?", which doesn't tell the agent that
-  // a summary has replaced the exact text.
-  if (
-    (strategyType === 'autobiographical' || strategyType === 'frontdesk') &&
-    autobiographicalOpts.adaptiveResolution !== false &&
-    autobiographicalOpts.foldingStrategy === undefined
-  ) {
-    autobiographicalOpts.foldingStrategy = 'kv-unified';
-  }
-  if (autobiographicalOpts.foldingStrategy === 'kv-unified' && autobiographicalOpts.kvUnified === undefined) {
-    autobiographicalOpts.kvUnified = standardKvUnifiedConfig(recipe, model);
-  }
-  const voice = agentName ?? recipe.agent.name;
-  if (autobiographicalOpts.summaryParticipant === undefined && voice) {
-    autobiographicalOpts.summaryParticipant = voice;
-  }
-  // No host default for summaryContextLabel: what a resident reads before its
-  // own memories is context-manager's default unless its recipe sets one. A
-  // change to that wording reaches every resident's sense of its memory, so it
-  // is decided with them, per recipe, not as a host default.
-
-  return strategyType === 'passthrough'
-    ? new PassthroughStrategy()
-    : strategyType === 'frontdesk'
-      ? new FrontdeskStrategy(autobiographicalOpts)
-      : new AutobiographicalStrategy(autobiographicalOpts);
+  if (strategyType === 'passthrough') return new PassthroughStrategy();
+  const options = autobiographicalOptions(recipe, model, timeZone, agentName);
+  return strategyType === 'frontdesk' ? new FrontdeskStrategy(options) : new AutobiographicalStrategy(options);
 }
 
 /**

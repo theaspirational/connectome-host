@@ -11,7 +11,7 @@ import {
 } from '@animalabs/agent-framework';
 import type { HostRecipe as Recipe, ToolIsolationResult } from '../host-api.js';
 import {
-  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, bundleMemoryRecipeFault, isBundleMemoryExtensionEntry, refuseGuidanceEnvReferences,
+  BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, bundleMemoryRecipeFault, isBundleMemoryExtensionEntry, refuseGuidanceEnvReferences, WITH_SUMMARIES,
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
 import { readDnaManifest } from '../dna-manifest.js';
@@ -721,7 +721,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     refuseWrittenGuidance(recipeFile.text);
     recipe = (await loadRecipeFileText(recipePath, recipeFile.text, { fetchSystemPrompt: false })).recipe;
     refuseRecipeFault(recipe);
-    if (recipe.agent.strategy?.type !== 'bundle-memory') {
+    if (recipe.agent.strategy?.type !== 'bundle-memory' && recipe.agent.strategy?.type !== WITH_SUMMARIES) {
       throw new Refusal('recipe-strategy',
         `recipe strategy is ${JSON.stringify(recipe.agent.strategy?.type ?? null)}, expected "bundle-memory"`);
     }

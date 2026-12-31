@@ -16969,7 +16969,7 @@ describe.if(HAS_SHARED_ROUND)('private Review rounds: bounded retry of a transie
     let isolate: Function | undefined;
     let strategyOf: ((ctx: unknown) => unknown) | undefined;
     const api = new Proxy({}, { get: (_t, name) => name === 'registerToolIsolation' ? (f: Function) => { isolate = f; }
-      : name === 'registerStrategy' ? (_type: string, f: (ctx: unknown) => unknown) => { strategyOf = f; }
+      : name === 'registerStrategy' ? (type: string, f: (ctx: unknown) => unknown) => { if (type === 'bundle-memory') strategyOf = f; }
         : name === 'usePrivateProviderAttempts' || name === 'sessionMemory' ? undefined : () => {} });
     register(api as never, { bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
       nativeReview: { enabled: true, v1Window: true, v1AutoStart: true } });
