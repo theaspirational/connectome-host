@@ -7,13 +7,10 @@ const CONFIRM_MS = 500;
  *  a busy child isn't asked at every poll, or at each new stretch of quiet. */
 const BUSY_RETRY_MS = 5_000;
 const ANSWER_MS = 10_000;
-/** A round that waited this long for a child that then didn't answer made the
- *  others' answers old. */
-const SLOW_MS = 1_000;
-/** How long a look waits for a child that failed that slowly, until it says
- *  that it is busy, which is heeded later too: a hung child mustn't take up
- *  each stretch of quiet. */
-const MISSED_ANSWER_MS = 250;
+/** How long a look waits for a child that failed to answer one: a second try,
+ *  in case that answer was lost. A child silent then too is still asked, but
+ *  not waited for again: it mustn't take up each stretch of quiet. */
+const SECOND_TRY_MS = 250;
 
 /** The children at work at the last look, which ended at `at`. Every look
  *  since `since` has found some child at work, not always the same one. */
@@ -52,7 +49,10 @@ export class RestartChildren {
   private idleAt: number | null = null;
   private clear = false;
   private hold: ChildrenHold | null = null;
+  /** The children that said they are busy since the last look began, by launch. */
+  private readonly busy = new Map<string, HostQuiet>();
   private readonly missed = new Set<string>();
+  private readonly silent = new Set<string>();
   private readonly silentNamed = new Set<string>();
 
   constructor(private readonly host: {
@@ -73,6 +73,7 @@ export class RestartChildren {
       this.hold = null;
       this.busyUntil = 0;
       this.missed.clear();
+      this.silent.clear();
       this.silentNamed.clear();
     }
     const fleet = this.host.fleet();
@@ -99,16 +100,23 @@ export class RestartChildren {
     this.clear = false;
   }
 
-  private async lookAt(fleet: RestartFleet, { name, key }: Launch, request: string): Promise<HostQuiet> {
-    const answer = lookAtChild(fleet, name, request, ANSWER_MS);
-    if (!this.missed.has(key)) return answer;
-    void answer.then((child) => {
-      if (request !== this.request || !child.answered || settled(child)) return;
-      this.missed.delete(key);
-      this.startOver();
+  private async lookAt(fleet: RestartFleet, { name, key }: Launch): Promise<HostQuiet> {
+    const { request, hold } = this;
+    const answer = lookAtChild(fleet, name, request, ANSWER_MS).then((child) => {
+      if (request !== this.request || !child.answered) return child;
+      if (settled(child)) this.busy.delete(key);
+      else {
+        this.busy.set(key, child);
+        if (!this.asking) this.holdOn(request, hold);
+      }
+      return child;
     });
-    const wait = this.host.wait?.(MISSED_ANSWER_MS) ?? new Promise<void>((done) => { setTimeout(done, MISSED_ANSWER_MS); });
-    return Promise.race([answer, wait.then((): HostQuiet => ({ host: name, answered: false, why: `it gave no answer in ${MISSED_ANSWER_MS} ms` }))]);
+    const waitMs = this.silent.has(key) ? 0 : this.missed.has(key) ? SECOND_TRY_MS : ANSWER_MS;
+    if (waitMs === ANSWER_MS) return answer;
+    const late: HostQuiet = { host: name, answered: false, why: `it gave no answer in ${waitMs} ms` };
+    if (waitMs === 0) return late;
+    const wait = this.host.wait?.(waitMs) ?? new Promise<void>((done) => { setTimeout(done, waitMs); });
+    return Promise.race([answer, wait.then(() => late)]);
   }
 
   private async look(fleet: RestartFleet, running: Launch[]): Promise<void> {
@@ -117,17 +125,23 @@ export class RestartChildren {
     let answeredAt = begun;
     let newlyMissed = false;
     this.asking = true;
+    this.busy.clear();
     const looks = await Promise.all(running.map(async (launch) => {
       const { key } = launch;
-      const child = await this.lookAt(fleet, launch, request);
+      const child = await this.lookAt(fleet, launch);
       const took = this.now() - begun;
-      const busy = child.answered && !settled(child);
-      if (child.answered) answeredAt = begun + took;
-      if (request === this.request && !child.answered && took >= SLOW_MS && !this.missed.has(key)) {
-        this.missed.add(key);
-        newlyMissed = true;
+      if (child.answered) {
+        answeredAt = begun + took;
+        if (!settled(child)) this.missed.delete(key);
+      } else if (request === this.request) {
+        if (this.missed.has(key)) this.silent.add(key);
+        else if (took >= SECOND_TRY_MS) {
+          this.missed.add(key);
+          // Waiting for it made the others' answers old.
+          newlyMissed = true;
+        }
       }
-      return { key, child, busy };
+      return { key, child };
     }));
     this.asking = false;
     if (request !== this.request || !this.host.standing(request)) return;
@@ -136,20 +150,27 @@ export class RestartChildren {
       this.silentNamed.add(key);
       this.host.unanswered(child.host, child.why);
     }
-    const children = looks.filter(({ busy }) => busy).map(({ child }) => child);
-    const at = new Date().toISOString();
-    this.hold = children.length > 0 ? { since: this.hold?.since ?? at, at, children } : null;
-    if (this.hold !== null) {
-      this.busyUntil = this.now() + BUSY_RETRY_MS;
-      this.idleAt = null;
-      this.host.waits(request, this.hold);
-      return;
-    }
+    if (this.holdOn(request)) return;
+    this.hold = null;
     if (stretch !== this.stretch) return;
     if (newlyMissed) this.idleAt = null;
     else if (this.idleAt === null) this.idleAt = answeredAt;
     else this.clear = true;
     this.nextAt = this.idleAt === null ? 0 : this.idleAt + CONFIRM_MS;
+  }
+
+  /** Holds the restart if a child running now said that it is busy. `before`
+   *  is the hold there was when the look that a late answer is to began. */
+  private holdOn(request: string, before: ChildrenHold | null = null): boolean {
+    const children = [...this.asked].flatMap((key) => this.busy.get(key) ?? []);
+    if (children.length === 0 || !this.host.standing(request)) return false;
+    const at = new Date().toISOString();
+    this.hold = { since: (this.hold ?? before)?.since ?? at, at, children };
+    this.busyUntil = this.now() + BUSY_RETRY_MS;
+    this.idleAt = null;
+    this.clear = false;
+    this.host.waits(request, this.hold);
+    return true;
   }
 
   private now(): number {

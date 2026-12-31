@@ -97,7 +97,8 @@ function dispatch(msg: Record<string, unknown>): void {
       type: 'update-response', corrId: msg.corrId, ok: true,
       data: request.op === 'quiesce'
         ? { drained: false, activeTurnAgents: ['mock'], backgroundScripts: 0, echo: request }
-        : { resumed: true, echo: request },
+        : request.op === 'look' ? { host: 'this host', answered: true, drained: true, activeTurnAgents: [], backgroundScripts: 0 }
+          : { resumed: true, echo: request },
     });
     return;
   }

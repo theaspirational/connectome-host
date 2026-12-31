@@ -1025,6 +1025,7 @@ export async function runHeadless(
   };
   const exitExtensions = followExtensions();
   const switchExtensions = followExtensions();
+  const lookExtensions = followExtensions();
   const exitRequest = (): { request: string; what: string; past: string } => {
     const past = (ways: string) => `${ways} doesn't wait for it, and cuts it off`;
     const stop = 'an ordinary stop of the host';
@@ -1061,7 +1062,7 @@ export async function runHeadless(
     const what = op === 'look' ? 'the armed restart that this host\'s parent asks about'
       : `[update] the switch to ${to} that this host's parent asks about`;
     const armed = typeof since === 'string' ? `${what} ${since}` : what;
-    return switchExtensions.look(armed, what, (names) => `${what} hears of work reported by ${names}`)
+    return (op === 'look' ? lookExtensions : switchExtensions).look(armed, what, (names) => `${what} hears of work reported by ${names}`)
       .map((hold) => `work reported by ${holdNames([hold])}`);
   };
 

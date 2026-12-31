@@ -137,6 +137,7 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
   }
 }, 40_000);
 
+const STOPPING = 'shutdown: self-restart';
 const kid = (dir: string): string => join(dir, 'kid');
 function startWithChild(registers?: 'fleet' | 'late-fleet', { callsRestart = false } = {}) {
   const child = { name: 'kid', recipe: './kid.json', dataDir: './kid' };
@@ -186,7 +187,7 @@ for (const { whose, registers } of [
       expect(JSON.parse(run.read('held-by-children'))).toMatchObject({ children: [{ host: 'kid', inFlight: [expect.stringContaining('extension "memory"')] }] });
       await Bun.sleep(1_500);
       expect(run.host.exitCode).toBeNull();
-      expect([run.has('stop-1'), run.has('kid/stop-1')]).toEqual([false, false]);
+      expect([run.has('stop-1'), run.has('kid/stop-1'), run.read('headless.log').includes(STOPPING)]).toEqual([false, false, false]);
       run.write('kid/release-review-1-1');
       expect(await run.host.exited).toBe(75);
       expect(run.has('kid/review-1-1-saved')).toBe(true);
@@ -225,14 +226,22 @@ test('through the agent\'s own tool: a restart armed, held by a real child, canc
     await run.until('kid/review-1-1-started');
     expect(await restart({ reason: 'first' })).toContain('while a fleet child reports work');
     expect(await heldByKid()).toContain('(reason: first)');
+    // Work of the parent's own keeps it from asking the child until the second request has been read.
+    run.write('start-review-1-1');
+    await run.until('review-1-1-started');
     expect(await restart({ cancel: true })).toContain('Cancelled the restart');
     expect(await restart({ reason: 'second' })).toContain('Restart armed at');
-    expect(await restart({ reason: 'asked at once' })).not.toContain('there was work at');
+    expect(await restart({ reason: 'asked while busy' })).not.toContain('there was work at');
+    run.write('release-review-1-1');
+    await run.until('review-1-1-saved');
     expect(await heldByKid()).toContain('(reason: second)');
+    await Bun.sleep(1_500);
     expect(run.host.exitCode).toBeNull();
+    expect([run.has('stop-1'), run.has('kid/stop-1'), run.read('headless.log').includes(STOPPING)]).toEqual([false, false, false]);
     run.write('kid/release-review-1-1');
     expect(await run.host.exited).toBe(75);
     expect(run.has('kid/review-1-1-saved')).toBe(true);
+    expect(run.read('headless.log')).toContain(STOPPING);
     expect(run.read('headless.log').split('the armed restart waits for fleet child "kid"')).toHaveLength(3);
   } finally {
     await run.finish({ withChild: true });

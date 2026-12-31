@@ -51,6 +51,24 @@ test('a fleet child starts "since when" anew, and logs its line again, for an up
   }
 }, 20_000);
 
+test('a switch that asks a fleet child between two looks of its parent\'s armed restart leaves the restart\'s "since when" and its log line as they were', async () => {
+  const child = await askedChild('extension');
+  const look = { op: 'look', since: '2026-10-26T19:00:00.000Z' };
+  try {
+    const began = sinceIn(await child.ask(look));
+    await Bun.sleep(20);
+    const quiesce = { ...QUIESCE, since: '2026-10-26T20:00:00.000Z' };
+    const switchBegan = sinceIn(await child.ask(quiesce));
+    expect(switchBegan > began).toBe(true);
+    await child.ask({ op: 'resume' });
+    expect(sinceIn(await child.ask(look))).toBe(began);
+    expect(sinceIn(await child.ask(quiesce))).toBe(switchBegan);
+    expect(child.log().split(HEARS)).toHaveLength(3);
+  } finally {
+    child.end();
+  }
+}, 20_000);
+
 for (const [what, env, lines] of [
   ['is logged when it begins, once the log\'s interval has passed', { FIXTURE_WAIT_LOG_MS: '300' }, 2],
   ['soon after the first isn\'t logged at once', {}, 1],

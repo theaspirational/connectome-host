@@ -73,7 +73,7 @@ describe('FleetModule.requestPanel', () => {
     const child = fleet.getChildren().get('panelkid')!;
     const before = { events: [...child.events], lastEventAt: child.lastEventAt };
     await Bun.sleep(5);
-    expect((await fleet.requestSwitch('panelkid', { op: 'look', since: '2026-10-20T12:00:00.000Z' }, 5_000)).ok).toBe(true);
+    expect(await fleet.requestSwitch('panelkid', { op: 'look', since: '2026-10-20T12:00:00.000Z' }, 5_000)).toMatchObject({ ok: true, data: { drained: true } });
     expect({ events: child.events, lastEventAt: child.lastEventAt }).toEqual(before);
   });
 

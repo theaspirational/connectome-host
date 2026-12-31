@@ -5,6 +5,7 @@
   socket. There is no time limit, so a child that is always busy, such as one with a script left running, holds the
   restart until the agent cancels it (`cancel: true`) or the host is stopped the ordinary way. `headless.log` and the
   agent's `lifecycle--restart` and `lifecycle--update check` name the child and what is going there. A child that
-  doesn't answer doesn't hold it, nor does one on a release before this one, which can't read the request: restart such
-  a child on this release first. Work that a child starts after the last check can still be cut off. An extension's own
+  doesn't answer is waited for once, for up to 10 s, and once more for 250 ms, and then doesn't hold it unless it still
+  answers that it is busy. Nor does one on a release before this one, which can't read the request: restart such
+  a child on this release first. A child that is still starting can be stopped without being asked. Work that a child starts after the last check can still be cut off. An extension's own
   copy of `FleetModule` needs this release too, or the answers fill what `fleet--peek` shows. Unchanged: `--exit-when-idle`, SIGTERM and `/quit` don't ask the children.
