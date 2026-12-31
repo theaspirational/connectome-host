@@ -346,7 +346,7 @@ describe('connectome doctor: check 1, the service', () => {
     }
   });
 
-  test('while the shell daemon is failed or waits for a restart, only its own line gives a command (#707)', async () => {
+  test('while the shell daemon is failed or waits for a restart, only its own line gives a start command (#707)', async () => {
     const at = install({ shell: true });
     const first = 'put the shell daemon right first, as its line says, then run doctor again.';
     for (const [host, hostSaid] of [
@@ -383,6 +383,13 @@ describe('connectome doctor: check 1, the service', () => {
         }
       }
     }
+  });
+
+  test('a failed shell daemon comes first for a host that is up and doesn\'t answer, too (#707)', async () => {
+    const at = install({ shell: true });
+    const r = await run(at, { states: { [HOST]: 'active/running', [SHELL]: 'failed/failed/exit-code/5/1/1' } });
+    expect(r.lines[1]).toBe(`✓ The service ${HOST} runs.`);
+    expect(r.lines[5]).toBe('  Next: put the shell daemon right first, as its line says, then run doctor again.');
   });
 
   test('where systemd can\'t be asked, it gives systemd\'s words and the question to ask', async () => {
