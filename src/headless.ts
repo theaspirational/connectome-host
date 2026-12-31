@@ -488,6 +488,13 @@ export async function runHeadless(
   let bootEvents: Record<string, unknown>[] | null = [];
   let bootDropped = 0;
   const BOOT_EVENT_CAP = 1000;
+  // The latest inference:speech made before that first client, kept beside the
+  // cap, with its place among the events kept: right after its round's
+  // inference:completed. An earlier one isn't sent, so a client that takes the
+  // last it has read as the latest is right from the first. Null where the
+  // latest one's inference:completed was cut, since the speech would then read
+  // as the text of the last round kept.
+  let bootSpeech: { at: number; event: Record<string, unknown> } | null = null;
   let subscription = new Set<string>(['*']);
   let textsReceived = 0;
   const textsProcessing = new Map<unknown, unknown>();
@@ -617,7 +624,13 @@ export async function runHeadless(
       currentSpeech = '';
       roundOpen = false;
     } else if (t === 'inference:completed' && agentName === primaryAgentName) {
-      if (roundOpen) emit({ type: 'inference:speech', agentName, content: currentSpeech });
+      if (roundOpen) {
+        const speech = { type: 'inference:speech', agentName, content: currentSpeech };
+        if (bootEvents) {
+          const at = bootEvents.lastIndexOf(event as Record<string, unknown>) + 1;
+          bootSpeech = at > 0 ? { at, event: speech } : null;
+        } else emit(speech);
+      }
       currentSpeech = '';
       roundOpen = false;
     } else if (t === 'ops:alert' && idleStopClaimed && (event as { kind?: unknown }).kind === 'store-held-lost') {
@@ -643,6 +656,8 @@ export async function runHeadless(
     });
     bootDropped += lost;
     for (const start of lostStarts) idleTrace(start);
+    // A later reply may be among what was lost.
+    if (lost > 0) bootSpeech = null;
   } else {
     forwarding.follow(traced);
     idling.follow(traced);
@@ -664,6 +679,7 @@ export async function runHeadless(
     if (bootEvents) {
       bootEvents = [];
       bootDropped = 0;
+      bootSpeech = null;
     }
     for (const follower of followers) follower.follow(traced);
     record?.follow();
@@ -1144,10 +1160,13 @@ export async function runHeadless(
     // arrived yet. If the boot outran the caps, the replay ends by saying
     // how much was cut.
     if (bootEvents) {
+      const kept = bootEvents.length;
       const replay = bootEvents;
+      if (bootSpeech) replay.splice(bootSpeech.at, 0, bootSpeech.event);
       bootEvents = null;
+      bootSpeech = null;
       for (const event of replay) emit({ ...event, replay: true });
-      if (bootDropped > 0) emit({ type: 'lifecycle', phase: 'replay-truncated', dropped: bootDropped, kept: replay.length });
+      if (bootDropped > 0) emit({ type: 'lifecycle', phase: 'replay-truncated', dropped: bootDropped, kept });
     }
   });
 

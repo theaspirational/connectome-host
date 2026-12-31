@@ -10,7 +10,8 @@ const NOTE = "Each event's error and attemptError read \"left out\" in place of 
   "error, which shows. An event's stack and providerErrorCode, an alert's message and data, and an errorType of safety are left " +
   "out. Streamed chunks (inference:tokens) are not kept. When a round ends, its text shows as an inference:round_text, or, for " +
   "the final reply of a child's main agent, as the inference:speech that the child sends where its subscription includes it. A " +
-  "reply that the provider refused at its end can still show in either.";
+  "reply from before this host's subscription reached the child can show as inference:speech even where that subscription " +
+  "leaves it out. A reply that the provider refused at its end can still show in either.";
 
 const dirs: string[] = [];
 const fleets: FleetModule[] = [];

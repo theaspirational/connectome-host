@@ -1044,8 +1044,8 @@ export class FleetModule implements Module {
       {
         name: 'relay',
         description:
-          "Forward the source child's most recent completed speech since this host's connection to it last opened " +
-          'to the target child as a text message. ' +
+          "Send the target child, as a text message, the source child's most recent completed speech that this host has " +
+          'heard since its connection to the source last opened. ' +
           'Speech is the text of the source\'s latest inference round that ended without tool calls, outside a silent ' +
           'heartbeat, so after a silent heartbeat it is an earlier turn\'s. When that round had no text, nothing is relayed. ' +
           'A source that has exited can still be relayed (useful for "pass on the dead child\'s last findings"). ' +
@@ -1876,8 +1876,8 @@ export class FleetModule implements Module {
                 `heartbeat, and fleet--relay passes it on then if that round has text in it; if '${input.from}' ` +
                 `has nothing to answer, fleet--send gives it something.`)
           : `Nothing was relayed: '${input.from}' has no finished reply on record, since its subscription ` +
-            `(${fromChild.subscription.join(', ') || 'empty'}) leaves out inference:speech, so its replies never ` +
-            `reach this host. fleet--restart keeps that subscription, ` +
+            `(${fromChild.subscription.join(', ') || 'empty'}) leaves out inference:speech, which fleet--relay takes ` +
+            `replies from. fleet--restart keeps that subscription, ` +
             (fromChild.env !== undefined
               ? `and fleet--launch can't pass the env '${input.from}' was started with, so a relaunch would lose ` +
                 `it. Ask the user to add inference:speech to its subscription in this host's recipe, and to turn ` +
@@ -2379,7 +2379,10 @@ export class FleetModule implements Module {
       }
     } else if (event.type === 'inference:speech') {
       const content = (event as { content?: string }).content;
-      if (typeof content === 'string') {
+      // Until a child reads this host's subscribe it sends everything, its boot's reply
+      // included. Where the subscription leaves inference:speech out, no later reply would
+      // come to take that one's place, so it isn't kept as the latest.
+      if (typeof content === 'string' && matchesSubscription('inference:speech', new Set(child.subscription))) {
         child.lastCompletedSpeech = content;
       }
     }
@@ -2802,7 +2805,9 @@ const PEEK_NOTE = `Each event's error and attemptError read "${LEFT_OUT}" in pla
   "call's own error, which shows. An event's stack and providerErrorCode, an alert's message and data, and an errorType of " +
   "safety are left out. Streamed chunks (inference:tokens) are not kept. When a round ends, its text shows as an " +
   "inference:round_text, or, for the final reply of a child's main agent, as the inference:speech that the child sends where " +
-  "its subscription includes it. A reply that the provider refused at its end can still show in either.";
+  "its subscription includes it. A reply from before this host's subscription reached the child can show as " +
+  "inference:speech even where that subscription leaves it out. A reply that the provider refused at its end can still " +
+  "show in either.";
 
 function peekView(event: WireEvent): Record<string, unknown> {
   const shown = withoutErrorText(event);
