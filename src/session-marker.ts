@@ -16,16 +16,15 @@ export const ROLLOVER_NOTICE = / rolled over at \d+ bytes; the lines before this
  *  ran on stderr until the file could be opened. The run's earlier lines are
  *  not in headless.log.1 (no rollover happened), so `/bug` reads this file
  *  alone and says the run is cut (R5-4). */
-export const REOPEN_NOTICE = /headless\.log (?:was gone \(deleted, or moved by something other than the host\) and was opened anew|is open from here; the \d+ bytes of lines before this went to stderr)$/;
+export const REOPEN_NOTICE = /(?:headless|tui-error|readline-error)\.log (?:was gone \(deleted, or moved by something other than the host\) and was opened anew|is open from here; the \d+ bytes of lines before this went to stderr)$/;
 
 /** Whether a session's text opens with a reopen notice (its first lines after the marker). */
 export function reopenedLive(session: string): boolean {
-  return session.split('\n').slice(0, 4).some((line) => REOPEN_NOTICE.test(line) || OPENED_ANEW_NOTICE.test(line));
+  return session.split('\n').slice(0, 4).some((line) => REOPEN_NOTICE.test(line));
 }
 
-/** The same for the TUI's and readline mode's logs, which the host opens anew
- *  when, at the cap, the path is no longer the file it writes. */
+/** The reopen notice of the TUI's and readline mode's logs, which the host opens
+ *  anew when, at the cap, the path is no longer the file it writes. */
 export function openedAnewNotice(name: string): string {
   return `${name} was gone (deleted, or moved by something other than the host) and was opened anew`;
 }
-const OPENED_ANEW_NOTICE = /^(?:tui-error|readline-error)\.log was gone \(deleted, or moved by something other than the host\) and was opened anew$/;

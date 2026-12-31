@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
+import * as fs from 'node:fs';
 import {
-  appendFileSync, chmodSync, chownSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync,
+  appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync,
   symlinkSync, truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,6 +92,28 @@ describe('a log held open', () => {
     }
   });
 
+  test('whose next file can\'t be opened gets its name back, and is rolled over a MiB on', () => {
+    const log = join(tempDir(), 'tui-error.log');
+    const rollOver = rollOverAtOpen(log).live;
+    const fd = openSync(log, 'a');
+    let next = fd;
+    try {
+      growTo(log, LOG_MAX_BYTES);
+      const noOpen = spyOn(fs, 'openSync').mockImplementation(() => { throw Object.assign(new Error('no inode'), { code: 'ENOSPC' }); });
+      try { next = rollOver(fd); } finally { noOpen.mockRestore(); }
+      expect(next).toBe(fd);
+      expect(statSync(log).ino).toBe(fstatSync(fd).ino);
+      expect(existsSync(`${log}.1`)).toBe(false);
+      expect(readFileSync(log).subarray(-200).toString()).toContain('(no inode); trying again in ');
+      growTo(log, LOG_MAX_BYTES + 2 * 1024 * 1024);
+      next = rollOver(fd);
+      expect(readFileSync(log, 'utf8')).toMatch(ROLLED('tui-error.log'));
+      expect(() => fstatSync(fd)).toThrow('EBADF');
+    } finally {
+      closeSync(next);
+    }
+  });
+
   test('whose path was deleted, or given to another file, is opened anew, and no file is renamed', () => {
     for (const other of [undefined, 'another file\n']) {
       const log = join(tempDir(), 'tui-error.log');
@@ -178,7 +201,7 @@ describe('the file that takes a log\'s place', () => {
 
   // Needs a second group this user is in, to give the log to.
   const group = process.getgroups?.().find((gid) => gid !== process.getgid?.());
-  test.skipIf(group === undefined)('has the old one\'s group', () => {
+  test.skipIf(group === undefined)('has the old one\'s group, or no group\'s bits where it can\'t be given', () => {
     const log = join(tempDir(), 'tui-error.log');
     writeFileSync(log, '');
     chownSync(log, process.getuid!(), group!);
@@ -187,6 +210,17 @@ describe('the file that takes a log\'s place', () => {
       expect(statSync(log).gid).toBe(group!);
       expect(modeOf(log)).toBe(0o640);
     });
+    const noChown = spyOn(fs, 'fchownSync').mockImplementation(() => { throw new Error('EPERM'); });
+    try {
+      rollTwice(log, () => {
+        expect(modeOf(log)).toBe(0o600);
+        // As it was, for the live rollover to take the group from again.
+        chownSync(log, process.getuid!(), group!);
+        chmodSync(log, 0o640);
+      });
+    } finally {
+      noChown.mockRestore();
+    }
   });
 
   test('is the target\'s when the log is a link, which stays', () => {

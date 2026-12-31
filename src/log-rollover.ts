@@ -35,8 +35,9 @@ export function logTarget(logPath: string): string {
 }
 
 /** Open the file that takes over from `old`. One made here gets that one's mode
- *  and group, so no one reads it who couldn't read the old one; one that is
- *  already there keeps its own. */
+ *  and group (and owner, where the host is root), so no one reads it who
+ *  couldn't read the old one. One already there keeps its own; one made through
+ *  a link whose target is gone gets the mode alone. */
 function openAfter(path: string, old: Stats): number {
   let mode = old.mode & 0o777;
   let fd: number;
@@ -48,8 +49,11 @@ function openAfter(path: string, old: Stats): number {
   }
   try {
     const made = fstatSync(fd);
-    // Where the group can't be given, its bits would go to another group.
-    if (made.gid !== old.gid) try { fchownSync(fd, made.uid, old.gid); } catch { mode &= 0o707; }
+    const uid = process.getuid?.() === 0 ? old.uid : made.uid;
+    if (made.gid !== old.gid || made.uid !== uid) {
+      // Where the group can't be given, its bits would go to another group.
+      try { fchownSync(fd, uid, old.gid); } catch { mode &= 0o707; }
+    }
     fchmodSync(fd, mode);
   } catch {}
   return fd;
