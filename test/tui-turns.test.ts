@@ -7,7 +7,7 @@ import { join } from 'node:path';
 /** src/tui.ts's colour for a line an undo or a shed took out. */
 const DIM_GRAY = '#555555';
 
-type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; colours: Record<string, string> };
+type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; modulesRead: Record<string, number>; colours: Record<string, string> };
 
 async function play(scenario: string): Promise<Map<string, Step>> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-turns-')));
@@ -32,8 +32,8 @@ async function play(scenario: string): Promise<Map<string, Step>> {
     expect(stdout).toContain('TUI_DONE');
     const steps = new Map<string, Step>();
     for (const [, json] of stdout.matchAll(/TUI_STEP (\{[^\n]*\})/g)) {
-      const { step, frame, aborts, mountRefreshes, colours } = JSON.parse(json);
-      steps.set(step, { frame, aborts, mountRefreshes, colours });
+      const { step, frame, aborts, mountRefreshes, modulesRead, colours } = JSON.parse(json);
+      steps.set(step, { frame, aborts, mountRefreshes, modulesRead, colours });
     }
     return steps;
   } finally {
@@ -171,6 +171,32 @@ describe("the TUI's status line, through runTui", () => {
     expect(returned.frame).toContain('retry words');
     expect(returned.frame).not.toContain('dead attempt words');
     expect(returned.frame).toContain('[✓ idle]');
+  }, 40000);
+});
+
+describe('a session switch another client makes, through runTui', () => {
+  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit']) {
+    test(`${scenario}: the TUI shows the new session, and the answer to a message sent there`, async () => {
+      const steps = await play(scenario);
+      const switched = steps.get('switched')!;
+      expect(switched.frame).toContain('Session: other');
+      expect(switched.frame).toContain('[✓ idle]');
+      expect(switched.frame).not.toContain('old session words');
+      expect(switched.modulesRead.second).toBe(2);
+      if (scenario === 'switch-elsewhere-quit') expect(switched.frame).toContain('quit cancelled: another client switched the session');
+      if (scenario === 'switch-elsewhere-peek') expect(steps.get('peeking')!.frame).not.toContain('Peek proc');
+
+      const answered = steps.get('answered')!;
+      expect(answered.frame).toContain('You: hello there');
+      expect(answered.frame).toContain('new session words');
+      expect(answered.frame).not.toContain('late old words');
+      expect(answered.frame).toContain('[✓ idle]');
+    }, 40000);
+  }
+
+  test("the TUI's own switch, which the host announces too, is taken up once", async () => {
+    const switched = (await play('own-switch-once')).get('switched')!;
+    expect(switched.modulesRead.second).toBe(2);
   }, 40000);
 });
 

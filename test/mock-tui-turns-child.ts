@@ -16,6 +16,7 @@ const { renderer, mockInput, renderOnce, captureCharFrame, captureSpans } = awai
 });
 mock.module('@opentui/core', () => ({ ...core, createCliRenderer: async () => renderer }));
 const { runTui } = await import('../src/tui.js');
+const { switchSessionSteps } = await import('../src/session-switch.js');
 
 type Trace = Record<string, unknown>;
 type Listener = (event: Trace) => void;
@@ -80,6 +81,11 @@ const contextManager = () => (scenario.startsWith('undone')
       }
     : recordOf([]));
 
+const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit'].includes(scenario) ? [fleet]
+  : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
+/** How often each framework's module list was read, by name: twice each time the TUI takes one up. */
+const modulesRead: Record<string, number> = {};
+
 function fakeFramework(name: string) {
   const listeners = new Set<Listener>();
   const abortable = new Set<string>();
@@ -91,8 +97,7 @@ function fakeFramework(name: string) {
     send(type: string, extra: Trace = {}) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
-    getAllModules: () => (scenario === 'compression-hold' ? [fleet]
-      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []),
+    getAllModules: () => { modulesRead[name] = (modulesRead[name] ?? 0) + 1; return modulesOf(); },
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -159,6 +164,19 @@ const second = fakeFramework('second');
 const sessions = [{ id: 's1', name: 'first' }, { id: 's2', name: 'other' }];
 let active = sessions[0];
 let endSwitch!: (outcome: 'switched' | 'failed') => void;
+/** Another client's switch, by the host's own steps: it installs `second`. */
+function switchElsewhere(): Promise<boolean> {
+  return switchSessionSteps(app, {
+    stopOld: async () => {},
+    make: async () => second,
+    install: async (next) => {
+      active = sessions[1];
+      app.framework = next;
+      app.onFrameworkReplaced?.();
+    },
+    stopServer: async () => {},
+  });
+}
 const app = {
   membrane: {},
   recipe: { name: 'tui-turns-test', agent: { name: 'agent' } },
@@ -170,6 +188,9 @@ const app = {
     getStorePath: (id: string) => join(import.meta.dir, 'absent-session-stores', id),
   },
   framework: first as ReturnType<typeof fakeFramework>,
+  switching: undefined as boolean | undefined,
+  switchSettled: undefined as Promise<{ madeStopFailed: boolean }> | undefined,
+  onFrameworkReplaced: undefined as (() => void) | undefined,
   switchSession(sessionId: string): Promise<void> {
     return new Promise((resolve, reject) => {
       endSwitch = (outcome) => {
@@ -219,7 +240,7 @@ async function until(done: () => boolean | Promise<boolean>, what: string): Prom
 }
 
 async function step(name: string): Promise<void> {
-  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], colours: colours() })}\n`);
+  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], modulesRead: { ...modulesRead }, colours: colours() })}\n`);
 }
 
 /** The words whose colour a step reports, each where it is first drawn. */
@@ -420,6 +441,39 @@ async function play(): Promise<void> {
     held.send('inference:started');
     held.send('inference:failed', { error: 'from the framework the host holds' });
     await step('after the switch');
+  } else if (scenario === 'own-switch-once') {
+    app.switchSession = async () => { await switchElsewhere(); };
+    await command('/session switch other');
+    await until(async () => (await frame()).includes('Session: other'), 'the switch to end');
+    await step('switched');
+  } else if (scenario.startsWith('switch-elsewhere')) {
+    // A turn the old session's stop cut off, its end never traced.
+    first.send('inference:started');
+    first.send('inference:tokens', { content: 'old session words', blockType: 'text' });
+    if (scenario === 'switch-elsewhere-peek') {
+      await pressed(() => mockInput.pressTab(), 'Tab');
+      await pressed(() => mockInput.pressArrow('down'), 'Down');
+      await pressed(() => mockInput.pressKey('p'), 'p');
+      await until(async () => (await frame()).includes('Peek proc: kid'), 'the peek');
+      await switchElsewhere();
+      await step('peeking');
+      await pressed(() => mockInput.pressEscape(), 'Escape');
+    } else if (scenario === 'switch-elsewhere-quit') {
+      await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
+      await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
+      await switchElsewhere();
+    } else {
+      await switchElsewhere();
+    }
+    await until(async () => (await frame()).includes('Session: other'), 'the switch to show');
+    await step('switched');
+    await command('hello there');
+    await until(async () => (await frame()).includes('You: hello there'), 'the message to show');
+    second.send('inference:started');
+    second.send('inference:tokens', { content: 'new session words', blockType: 'text' });
+    first.send('inference:tokens', { content: 'late old words', blockType: 'text' });
+    second.send('inference:completed');
+    await step('answered');
   } else if (scenario === 'subagents') {
     first.send('inference:started');
     first.send('inference:started', { agentName: 'spawn-1' });

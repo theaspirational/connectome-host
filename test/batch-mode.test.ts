@@ -301,4 +301,46 @@ describe('batch mode end to end', () => {
       await exited;
     }
   }, 60_000);
+
+  for (const during of [false, true]) {
+    const when = during ? 'while a switch the webui asked for is stopping the old session' : 'after a switch the webui asked for';
+    test(`a line taken ${when} goes to the new session, and its answer is printed`, async () => {
+      const { dir, recipePath } = setup(true, true);
+      if (!during) writeFileSync(join(dir, 'stop-go'), '');
+      const child = spawn(process.execPath, [INDEX_PATH, recipePath], {
+        cwd: dir, env: { ...process.env, DATA_DIR: join(dir, 'data') }, stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      child.stdout!.on('data', (c: Buffer) => { stdout += c.toString('utf-8'); });
+      child.stderr!.on('data', () => { });
+      const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
+      try {
+        await waitFor(() => /\[webui\] listening on http/.test(stdout), 30_000, 'the webui');
+        const ws = new WebSocket(`${/\[webui\] listening on http(:\/\/127\.0\.0\.1:\d+)/.exec(stdout)![1]!.replace(/^/, 'ws')}/ws`);
+        let welcomes = 0;
+        ws.onmessage = (event) => { if (JSON.parse(String(event.data)).type === 'welcome') welcomes++; };
+        await waitFor(() => welcomes > 0, 30_000, 'the webui\'s welcome');
+        ws.send(JSON.stringify({ type: 'command', command: '/session new later', corrId: 'w1' }));
+        if (during) {
+          await waitFor(() => existsSync(join(dir, 'stopping-1')), 30_000, 'the switch\'s stop of the first framework');
+          child.stdin!.end('from the input\n');
+          await waitFor(() => stdout.includes('> from the input'), 30_000, 'the line to be taken');
+          writeFileSync(join(dir, 'stop-go'), '');
+        } else {
+          await waitFor(() => existsSync(join(dir, 'started-2')) && welcomes > 1, 30_000, 'the new session');
+          ws.send(JSON.stringify({ type: 'user-message', content: 'from the page' }));
+          await waitFor(() => stdout.includes('[Echo]'), 15_000, 'the answer to the page\'s line');
+          child.stdin!.end('from the input\n');
+        }
+        await waitFor(() => stdout.includes('Done.'), EXIT_WELL_INSIDE_TURN_CAP_MS, 'the batch\'s end');
+        const switchedAt = stdout.indexOf('Session switched (by another client): later');
+        expect(switchedAt).toBeGreaterThanOrEqual(0);
+        expect(stdout.slice(Math.max(switchedAt, stdout.indexOf('> from the input')))).toContain('[Echo]');
+        ws.close();
+      } finally {
+        child.kill('SIGKILL');
+        await exited;
+      }
+    }, 120_000);
+  }
 });

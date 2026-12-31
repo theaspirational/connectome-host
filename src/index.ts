@@ -812,7 +812,17 @@ async function runPiped(app: AppContext) {
     if (setup && TURN_SETTLED_TRACES.has(e.type) && e.agentName === app.agentName) queueMicrotask(() => endIfFinished());
   });
   traces.follow(app.framework);
-  let afterSwitch = async (): Promise<void> => {};
+  let afterSwitch = async (_elsewhere = false): Promise<void> => {};
+  let switchingHere = false;
+  app.onFrameworkReplaced = () => {
+    if (switchingHere) return;
+    turns.switched();
+    traces.follow(app.framework);
+    const line = `Session switched (by another client): ${app.sessionManager.getActiveSession()?.name ?? 'unknown'}`;
+    if (batch) console.log(line);
+    else say(line);
+    void afterSwitch(true);
+  };
 
   async function processLine(line: string): Promise<boolean> {
     const trimmed = line.trim();
@@ -837,11 +847,21 @@ async function runPiped(app: AppContext) {
       if (result.switchToSessionId) {
         const sessionId = result.switchToSessionId;
         turns.switched();
-        const switched = await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework);
+        switchingHere = true;
+        const switched = await switchFollowing(traces, () => app.switchSession(sessionId), () => app.framework)
+          .finally(() => { switchingHere = false; });
         console.log(switched ? 'Session switched.' : switchLeftForStop(app.sessionManager.getActiveSession()));
         if (switched) await afterSwitch();
       }
     } else {
+      // The framework a switch is stopping takes no input.
+      if (app.switching) {
+        await app.switchSettled;
+        if (app.stopping) {
+          say('The host began to stop during the session switch, so this message wasn\'t sent.');
+          return false;
+        }
+      }
       app.framework.pushEvent({
         type: 'external-message', source: 'cli',
         content: trimmed, metadata: {}, triggerInference: true,
@@ -906,9 +926,10 @@ async function runPiped(app: AppContext) {
       });
       await answered;
     };
-    afterSwitch = async () => {
+    afterSwitch = async (elsewhere = false) => {
       alerts.clear();
-      if (setup) await opening('switch');
+      // The setup conversation's opening is for a switch typed at this prompt.
+      if (setup && !elsewhere) await opening('switch');
     };
     let restarting = false;
     hostUpdate.attachStop({ supervised: false, stop: () => { restarting = true; setTimeout(() => { rl.close(); }, 0); } });

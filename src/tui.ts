@@ -288,6 +288,8 @@ interface AppContext {
   subscriptionUnmetered?: boolean;
   stopping?: boolean;
   switching?: boolean;
+  switchSettled?: Promise<unknown>;
+  onFrameworkReplaced?: () => void;
   switchSession(id: string): Promise<unknown>;
 }
 
@@ -2841,6 +2843,63 @@ export async function runTui(app: AppContext): Promise<void> {
     return true;
   }
 
+  function resetTurn(): void {
+    interrupts.reset();
+    rootTurnShowing = false;
+    turnFailures = createTurnFailures();
+    failureLines.clear();
+  }
+
+  function takeUpFramework(): void {
+    leaveBackground();
+    attemptStart = 0;
+    if (stopping) return;
+    subMod = app.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
+    fleetMod = app.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
+    subscribeFleetOps();
+    resetObservabilityState();
+  }
+
+  function drawSession(): void {
+    const session = app.sessionManager.getActiveSession();
+    refreshFromStore();
+    addLine(`Session: ${session?.name ?? 'unknown'}`, GRAY);
+    state.tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
+      ...(state.tokens.quota !== undefined ? { quota: state.tokens.quota } : {}) };
+    state.ctxTokens = 0;
+    opsAlerts.clear();
+    updateStatus();
+  }
+
+  /** Whether the session switch under way is this TUI's own, whose code follows the new framework itself. */
+  let switchingHere = false;
+
+  /** Take up the session another client (the Web UI) switched to. The keys
+   *  can be in a fleet or peek view then, or a quit question open, neither of
+   *  which a switch typed here meets. */
+  function followSwitchElsewhere(): void {
+    if (stopping) return;
+    try {
+      const quitAsked = state.pendingQuitConfirm;
+      state.pendingQuitConfirm = false;
+      resetTurn();
+      cleanupPeek();
+      cleanupPeekProc();
+      takeUpFramework();
+      rootTraces.follow(app.framework);
+      drawSession();
+      if (quitAsked) addLine('  (quit cancelled: another client switched the session)', GRAY);
+      if (state.viewMode !== 'chat') switchView('fleet');
+    } catch (err) {
+      addLine(`Following the session another client switched to failed: ${err}`, RED);
+      state.status = 'error';
+      updateStatus();
+    }
+  }
+  app.onFrameworkReplaced = () => {
+    if (!switchingHere) void app.switchSettled?.then(followSwitchElsewhere);
+  };
+
   function handleSubmit() {
     if (stopping) return;
     const raw = ((input as any).plainText as string).trim();
@@ -2966,10 +3025,8 @@ export async function runTui(app: AppContext): Promise<void> {
         state.status = 'switching';
         updateStatus();
         sentDuringSwitch = [];
-        interrupts.reset();
-        rootTurnShowing = false;
-        turnFailures = createTurnFailures();
-        failureLines.clear();
+        resetTurn();
+        switchingHere = true;
 
         const sessionId = result.switchToSessionId;
         const follower = {
@@ -2978,24 +3035,11 @@ export async function runTui(app: AppContext): Promise<void> {
         };
         void switchFollowing(follower, async () => {
           await app.switchSession(sessionId);
-          leaveBackground();
-          attemptStart = 0;
-          if (stopping) return;
-          subMod = app.framework.getAllModules().find(m => m.name === 'subagent') as SubagentModule | undefined;
-          fleetMod = app.framework.getAllModules().find(m => m.name === 'fleet') as FleetModule | undefined;
-          subscribeFleetOps();
-          resetObservabilityState();
+          takeUpFramework();
         }, () => app.framework).then(() => {
           sentDuringSwitch = undefined;
           if (stopping) return;
-          const session = app.sessionManager.getActiveSession();
-          refreshFromStore();
-          addLine(`Session: ${session?.name ?? 'unknown'}`, GRAY);
-          state.tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
-            ...(state.tokens.quota !== undefined ? { quota: state.tokens.quota } : {}) };
-          state.ctxTokens = 0;
-          opsAlerts.clear();
-          updateStatus();
+          drawSession();
         }).catch(err => {
           // The messages sent while it ran went to the framework it stopped,
           // or one it never started: none is stored, and the history isn't
@@ -3005,7 +3049,7 @@ export async function runTui(app: AppContext): Promise<void> {
           addLine(`Session switch failed: ${err}`, RED);
           state.status = 'error';
           updateStatus();
-        });
+        }).finally(() => { switchingHere = false; });
       }
 
       if (result.switchToFleetView) {
