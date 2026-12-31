@@ -7,7 +7,7 @@ import { join } from 'node:path';
 /** src/tui.ts's colour for a line an undo or a shed took out. */
 const DIM_GRAY = '#555555';
 
-type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; modulesRead: Record<string, number>; colours: Record<string, string> };
+type Step = { frame: string; aborts: string[]; mountRefreshes: string[]; pushed: string[]; modulesRead: Record<string, number>; colours: Record<string, string> };
 
 async function play(scenario: string): Promise<Map<string, Step>> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tui-turns-')));
@@ -32,8 +32,8 @@ async function play(scenario: string): Promise<Map<string, Step>> {
     expect(stdout).toContain('TUI_DONE');
     const steps = new Map<string, Step>();
     for (const [, json] of stdout.matchAll(/TUI_STEP (\{[^\n]*\})/g)) {
-      const { step, frame, aborts, mountRefreshes, modulesRead, colours } = JSON.parse(json);
-      steps.set(step, { frame, aborts, mountRefreshes, modulesRead, colours });
+      const { step, frame, aborts, mountRefreshes, pushed, modulesRead, colours } = JSON.parse(json);
+      steps.set(step, { frame, aborts, mountRefreshes, pushed, modulesRead, colours });
     }
     return steps;
   } finally {
@@ -175,7 +175,7 @@ describe("the TUI's status line, through runTui", () => {
 });
 
 describe('a session switch another client makes, through runTui', () => {
-  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit']) {
+  for (const scenario of ['switch-elsewhere', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-held']) {
     test(`${scenario}: the TUI shows the new session, and the answer to a message sent there`, async () => {
       const steps = await play(scenario);
       const switched = steps.get('switched')!;
@@ -183,8 +183,23 @@ describe('a session switch another client makes, through runTui', () => {
       expect(switched.frame).toContain('[✓ idle]');
       expect(switched.frame).not.toContain('old session words');
       expect(switched.modulesRead.second).toBe(2);
-      if (scenario === 'switch-elsewhere-quit') expect(switched.frame).toContain('quit cancelled: another client switched the session');
-      if (scenario === 'switch-elsewhere-peek') expect(steps.get('peeking')!.frame).not.toContain('Peek proc');
+      // The new session is only read: its `_config` mount isn't written over what is on disk.
+      expect(switched.mountRefreshes).toEqual([]);
+      if (scenario === 'switch-elsewhere-quit') {
+        const cancelled = steps.get('answered the cancelled question')!;
+        expect(cancelled.frame).toContain('quit cancelled: another client switched the session');
+        expect(cancelled.pushed).toEqual([]);
+        expect(steps.get('sent')!.pushed).toEqual(['second: yes', 'second: hello there']);
+      } else if (scenario === 'switch-elsewhere-held') {
+        expect(steps.get('during the switch')!.pushed).toEqual([]);
+        expect(steps.get('sent')!.pushed).toEqual(['second: typed during the switch', 'second: hello there']);
+      } else if (scenario === 'switch-elsewhere-peek') {
+        expect(steps.get('peeking')!.frame).not.toMatch(/peek.proc/i);
+      }
+      // The old turn's count isn't shown for the new one.
+      const sent = steps.get('sent')!.frame;
+      expect(sent).toContain('[… thinking');
+      expect(sent).not.toMatch(/thinking[^\]]* tok/);
 
       const answered = steps.get('answered')!;
       expect(answered.frame).toContain('You: hello there');
@@ -197,6 +212,17 @@ describe('a session switch another client makes, through runTui', () => {
   test("the TUI's own switch, which the host announces too, is taken up once", async () => {
     const switched = (await play('own-switch-once')).get('switched')!;
     expect(switched.modulesRead.second).toBe(2);
+    expect(switched.mountRefreshes).toEqual([]);
+  }, 40000);
+
+  test("a fleet summary asked for in the old session isn't shown in the new one, and doesn't let a second be asked for", async () => {
+    const steps = await play('switch-elsewhere-summary');
+    expect([...steps.keys()]).toEqual(['old answered, 2 asked']);
+    expect(steps.get('old answered, 2 asked')!.frame).not.toContain('about the old session');
+  }, 40000);
+
+  test('the TUI follows the agent by the name the host took from an import', async () => {
+    expect((await play('imported-name')).get('answered')!.frame).toContain('the import answers');
   }, 40000);
 });
 

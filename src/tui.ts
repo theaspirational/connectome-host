@@ -281,6 +281,8 @@ interface AppContext {
   membrane: Membrane;
   sessionManager: import('./session-manager.js').SessionManager;
   recipe: import('./recipe.js').Recipe;
+  /** The name the host resolved: the recipe's, or an import's when the recipe gives none. */
+  agentName?: string;
   branchState: import('./commands.js').BranchState;
   userMessageCount: number;
   quotaMeter?: import('./quota-meter.js').QuotaMeter | null;
@@ -372,7 +374,7 @@ export async function runTui(app: AppContext): Promise<void> {
   let stopping = false;
 
   const recipeName = app.recipe?.name ?? 'connectome-host';
-  const rootAgentName = app.recipe?.agent?.name ?? 'agent';
+  const rootAgentName = app.agentName ?? app.recipe?.agent?.name ?? 'agent';
   process.stdout.write(`\x1b]0;${recipeName}\x07`);
 
   const state: TuiState = {
@@ -557,6 +559,8 @@ export async function runTui(app: AppContext): Promise<void> {
   const summarySnapshotLen = new Map<string, number>();
   const summaryPending = new Set<string>();
   const summaryBackoffUntil = new Map<string, number>();
+  /** Counts the sessions taken up: a summary asked for in an earlier one is dropped. */
+  let summarySession = 0;
 
   const SUMMARY_DELTA = 2000;
   const SUMMARY_WINDOW = 10_000;
@@ -579,6 +583,7 @@ export async function runTui(app: AppContext): Promise<void> {
     if (totalLen - lastLen < SUMMARY_DELTA && summaryCache.has(agentName)) return;
 
     summaryPending.add(agentName);
+    const askedIn = summarySession;
     try {
       const window = transcript.slice(-SUMMARY_WINDOW);
       const request: NormalizedRequest = {
@@ -590,6 +595,7 @@ export async function runTui(app: AppContext): Promise<void> {
         config: { model: 'claude-haiku-4-5-20251001', maxTokens: 40, temperature: 0.3 },
       };
       const response = await membrane.complete(request);
+      if (askedIn !== summarySession) return;
       const text = response.content
         .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
         .map(b => b.text).join('').trim();
@@ -598,9 +604,9 @@ export async function runTui(app: AppContext): Promise<void> {
       summaryBackoffUntil.delete(agentName);
       if (state.viewMode === 'fleet') updateFleetView();
     } catch {
-      summaryBackoffUntil.set(agentName, Date.now() + SUMMARY_FAILURE_BACKOFF_MS);
+      if (askedIn === summarySession) summaryBackoffUntil.set(agentName, Date.now() + SUMMARY_FAILURE_BACKOFF_MS);
     } finally {
-      summaryPending.delete(agentName);
+      if (askedIn === summarySession) summaryPending.delete(agentName);
     }
   }
 
@@ -1208,8 +1214,9 @@ export async function runTui(app: AppContext): Promise<void> {
    *  framework's log. A rollback that failed and left the store on the new
    *  branch has it written by neither, and its answer says so. `draw:
    *  false` takes up the branch and draws nothing, leaving the scrollback's
-   *  lines as they are (a /clear while a redraw waits). */
-  function refreshFromStore(opts: { mount?: boolean; draw?: boolean } = {}) {
+   *  lines as they are (a /clear while a redraw waits). `restore: false`
+   *  leaves the subagent module's records alone: its start has read them. */
+  function refreshFromStore(opts: { mount?: boolean; draw?: boolean; restore?: boolean } = {}) {
     const draw = opts.draw !== false;
     redrawAfterTurn = undefined;
     // Reset streaming state BEFORE destroying renderables so nothing can
@@ -1237,7 +1244,7 @@ export async function runTui(app: AppContext): Promise<void> {
     loadSessionHistory(draw);
 
     if (subMod) {
-      subMod.restoreFromStore();
+      if (opts.restore !== false) subMod.restoreFromStore();
       state.subagents = [...subMod.activeSubagents.values()];
 
       agentParent.clear();
@@ -2574,6 +2581,7 @@ export async function runTui(app: AppContext): Promise<void> {
     agentContextTokens.clear();
     streamUsage.clear();
     agentParent.clear();
+    summarySession++;
     summaryCache.clear();
     summarySnapshotLen.clear();
     summaryPending.clear();
@@ -2848,6 +2856,7 @@ export async function runTui(app: AppContext): Promise<void> {
     rootTurnShowing = false;
     turnFailures = createTurnFailures();
     failureLines.clear();
+    streamOutputTokens = 0;
   }
 
   function takeUpFramework(): void {
@@ -2860,9 +2869,12 @@ export async function runTui(app: AppContext): Promise<void> {
     resetObservabilityState();
   }
 
+  /** Draw the session just switched to. Its framework has started, so it is
+   *  only read: writing its `_config` mount would undo an edit made on disk
+   *  since it was last open, before the workspace module takes that in. */
   function drawSession(): void {
     const session = app.sessionManager.getActiveSession();
-    refreshFromStore();
+    refreshFromStore({ mount: false, restore: false });
     addLine(`Session: ${session?.name ?? 'unknown'}`, GRAY);
     state.tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
       ...(state.tokens.quota !== undefined ? { quota: state.tokens.quota } : {}) };
@@ -2873,6 +2885,9 @@ export async function runTui(app: AppContext): Promise<void> {
 
   /** Whether the session switch under way is this TUI's own, whose code follows the new framework itself. */
   let switchingHere = false;
+  /** Another client's switch cancelled the quit question, and nothing was
+   *  entered since: an answer to the question isn't a message to the agent. */
+  let quitCancelledBySwitch = false;
 
   /** Take up the session another client (the Web UI) switched to. The keys
    *  can be in a fleet or peek view then, or a quit question open, neither of
@@ -2882,6 +2897,7 @@ export async function runTui(app: AppContext): Promise<void> {
     try {
       const quitAsked = state.pendingQuitConfirm;
       state.pendingQuitConfirm = false;
+      quitCancelledBySwitch ||= quitAsked;
       resetTurn();
       cleanupPeek();
       cleanupPeekProc();
@@ -2890,6 +2906,7 @@ export async function runTui(app: AppContext): Promise<void> {
       drawSession();
       if (quitAsked) addLine('  (quit cancelled: another client switched the session)', GRAY);
       if (state.viewMode !== 'chat') switchView('fleet');
+      updateStatus();
     } catch (err) {
       addLine(`Following the session another client switched to failed: ${err}`, RED);
       state.status = 'error';
@@ -2903,6 +2920,16 @@ export async function runTui(app: AppContext): Promise<void> {
   function handleSubmit() {
     if (stopping) return;
     const raw = ((input as any).plainText as string).trim();
+    if (app.switching && !switchingHere && !state.pendingQuitConfirm && raw && !raw.startsWith('/')) {
+      addLine('  (not sent: another client is switching the session — your message is still in the input)', YELLOW);
+      return;
+    }
+    const answersCancelledQuit = quitCancelledBySwitch && raw !== '' && !raw.startsWith('/') && resolveQuitConfirm(raw) !== 'cancel-keep-input';
+    quitCancelledBySwitch = false;
+    if (answersCancelledQuit) {
+      addLine('  (not sent: the session switch cancelled the quit question — press Enter again to send this)', YELLOW);
+      return;
+    }
     (input as any).clear();
 
     if (state.pendingQuitConfirm) {

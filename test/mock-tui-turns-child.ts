@@ -81,7 +81,9 @@ const contextManager = () => (scenario.startsWith('undone')
       }
     : recordOf([]));
 
-const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit'].includes(scenario) ? [fleet]
+/** The root agent's name; in `imported-name` the recipe gives none and the host took it from an import. */
+const rootName = scenario === 'imported-name' ? 'Hal' : 'agent';
+const modulesOf = (): object[] => (['compression-hold', 'switch-elsewhere-peek', 'switch-elsewhere-quit', 'switch-elsewhere-summary'].includes(scenario) ? [fleet]
   : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []);
 /** How often each framework's module list was read, by name: twice each time the TUI takes one up. */
 const modulesRead: Record<string, number> = {};
@@ -101,9 +103,9 @@ function fakeFramework(name: string) {
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
-    getModule: (moduleName: string) => (scenario.startsWith('async-branch') && moduleName === 'workspace' ? workspace : undefined),
-    getAgent: (agentName: string) => agentName === 'agent'
-      ? { name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }
+    getModule: (moduleName: string) => ((scenario.startsWith('async-branch') || scenario.startsWith('switch-elsewhere') || scenario === 'own-switch-once') && moduleName === 'workspace' ? workspace : undefined),
+    getAgent: (agentName: string) => agentName === rootName
+      ? { name: rootName, state: { status: 'idle' }, getContextManager: contextManager }
       : undefined,
     onTrace(listener: Listener) {
       listeners.add(listener);
@@ -117,9 +119,10 @@ function fakeFramework(name: string) {
       this.send('inference:aborted', { agentName, reason });
       return true;
     },
-    pushEvent: () => {
+    pushEvent: (event: { content: string }) => {
       // agent-framework's queue throws once it is closed (a stop's).
       if (refusePush) throw new Error('Queue is closed');
+      pushed.push(`${name}: ${event.content}`);
     },
     stop: async () => {},
     getStore: () => ({ currentBranch: () => ({ name: storeBranch }) }),
@@ -151,6 +154,8 @@ async function heldPuppet(text: string): Promise<() => void> {
   await until(() => puppetCalls > before, 'the command to start');
   return () => { puppetGate = undefined; open(); };
 }
+/** The messages each framework took. */
+const pushed: string[] = [];
 /** While set, the framework refuses a send, as its closed queue does. */
 let refusePush = false;
 /** In `async-branch-turn`, lets the moved store's answer go. */
@@ -164,10 +169,10 @@ const second = fakeFramework('second');
 const sessions = [{ id: 's1', name: 'first' }, { id: 's2', name: 'other' }];
 let active = sessions[0];
 let endSwitch!: (outcome: 'switched' | 'failed') => void;
-/** Another client's switch, by the host's own steps: it installs `second`. */
-function switchElsewhere(): Promise<boolean> {
+/** Another client's switch, by the host's own steps: it installs `second`, once `stopped` resolves. */
+function switchElsewhere(stopped: Promise<void> = Promise.resolve()): Promise<boolean> {
   return switchSessionSteps(app, {
-    stopOld: async () => {},
+    stopOld: () => stopped,
     make: async () => second,
     install: async (next) => {
       active = sessions[1];
@@ -177,9 +182,12 @@ function switchElsewhere(): Promise<boolean> {
     stopServer: async () => {},
   });
 }
+/** The fleet view's summaries asked for, each answered by its call. */
+const summaries: Array<(text: string) => void> = [];
 const app = {
-  membrane: {},
-  recipe: { name: 'tui-turns-test', agent: { name: 'agent' } },
+  membrane: { complete: () => new Promise((resolve) => { summaries.push((text) => resolve({ content: [{ type: 'text', text }] })); }) },
+  recipe: { name: 'tui-turns-test', agent: scenario === 'imported-name' ? {} : { name: 'agent' } },
+  agentName: rootName,
   credentials: { provider: 'anthropic', snapshot: () => ({ kind: 'ok' }) },
   branchState: { checkpoints: new Map() },
   sessionManager: {
@@ -240,7 +248,7 @@ async function until(done: () => boolean | Promise<boolean>, what: string): Prom
 }
 
 async function step(name: string): Promise<void> {
-  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], modulesRead: { ...modulesRead }, colours: colours() })}\n`);
+  process.stdout.write(`TUI_STEP ${JSON.stringify({ step: name, frame: await frame(), aborts: [...aborts], mountRefreshes: [...mountRefreshes], pushed: [...pushed], modulesRead: { ...modulesRead }, colours: colours() })}\n`);
 }
 
 /** The words whose colour a step reports, each where it is first drawn. */
@@ -446,6 +454,27 @@ async function play(): Promise<void> {
     await command('/session switch other');
     await until(async () => (await frame()).includes('Session: other'), 'the switch to end');
     await step('switched');
+  } else if (scenario === 'imported-name') {
+    first.send('inference:started', { agentName: 'Hal' });
+    first.send('inference:tokens', { agentName: 'Hal', content: 'the import answers', blockType: 'text' });
+    first.send('inference:completed', { agentName: 'Hal' });
+    await step('answered');
+  } else if (scenario === 'switch-elsewhere-summary') {
+    first.send('inference:started');
+    first.send('inference:tokens', { content: 'old session words '.repeat(5), blockType: 'text' });
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(() => summaries.length === 1, 'the old session\'s summary to be asked for');
+    await switchElsewhere();
+    await until(async () => !(await frame()).includes('┈ …'), 'the switch to show');
+    second.send('inference:started');
+    second.send('inference:tokens', { content: 'new session words '.repeat(5), blockType: 'text' });
+    await until(() => summaries.length === 2, 'the new session\'s summary to be asked for');
+    summaries[0]('about the old session');
+    // The poll asks again within this if the old answer took the new one's mark away.
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await step(`old answered, ${summaries.length} asked`);
+    summaries[1]('about the new session');
+    await until(async () => (await frame()).includes('about the new session'), 'the new session\'s summary');
   } else if (scenario.startsWith('switch-elsewhere')) {
     // A turn the old session's stop cut off, its end never traced.
     first.send('inference:started');
@@ -461,14 +490,29 @@ async function play(): Promise<void> {
     } else if (scenario === 'switch-elsewhere-quit') {
       await pressed(() => mockInput.pressKey('c', { ctrl: true }), 'Ctrl+C');
       await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit question');
+      await mockInput.typeText('yes');
       await switchElsewhere();
+    } else if (scenario === 'switch-elsewhere-held') {
+      let stopped!: () => void;
+      const switched = switchElsewhere(new Promise((resolve) => { stopped = resolve; }));
+      await command('typed during the switch');
+      await until(async () => (await frame()).includes('not sent'), 'the refusal to show');
+      await step('during the switch');
+      stopped();
+      await switched;
     } else {
       await switchElsewhere();
     }
     await until(async () => (await frame()).includes('Session: other'), 'the switch to show');
     await step('switched');
+    if (scenario === 'switch-elsewhere-quit') {
+      await pressed(() => mockInput.pressEnter(), 'Enter');
+      await step('answered the cancelled question');
+    }
+    if (scenario === 'switch-elsewhere-quit' || scenario === 'switch-elsewhere-held') await pressed(() => mockInput.pressEnter(), 'Enter');
     await command('hello there');
     await until(async () => (await frame()).includes('You: hello there'), 'the message to show');
+    await step('sent');
     second.send('inference:started');
     second.send('inference:tokens', { content: 'new session words', blockType: 'text' });
     first.send('inference:tokens', { content: 'late old words', blockType: 'text' });

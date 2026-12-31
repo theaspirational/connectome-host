@@ -824,6 +824,8 @@ async function runPiped(app: AppContext) {
     void afterSwitch(true);
   };
 
+  const switchEnd = async (): Promise<void> => { while (app.switching) await app.switchSettled; };
+
   async function processLine(line: string): Promise<boolean> {
     const trimmed = line.trim();
     if (!trimmed) return false;
@@ -854,19 +856,20 @@ async function runPiped(app: AppContext) {
         if (switched) await afterSwitch();
       }
     } else {
-      // The framework a switch is stopping takes no input.
-      if (app.switching) {
-        await app.switchSettled;
-        if (app.stopping) {
-          say('The host began to stop during the session switch, so this message wasn\'t sent.');
-          return false;
-        }
+      // The framework a switch is stopping takes no input, and a batch would
+      // take the end of a turn already running for this line's.
+      while (app.switching || (batch && turns.running())) await (app.switching ? app.switchSettled : turns.waitForTurn());
+      if (app.stopping) {
+        say('The host is stopping, so this message wasn\'t sent.');
+        return false;
       }
       app.framework.pushEvent({
         type: 'external-message', source: 'cli',
         content: trimmed, metadata: {}, triggerInference: true,
       });
       await turns.waitForTurn(setup && !batch ? null : undefined);
+      // Another client's switch ends the wait before it has settled.
+      await switchEnd();
     }
     return false;
   }
@@ -879,6 +882,8 @@ async function runPiped(app: AppContext) {
     console.log(`Processing ${lines.length} commands...`);
     for (const line of lines) {
       console.log(`> ${batchEchoLine(line)}`);
+      // A command would be refused while another client's switch is under way.
+      await switchEnd();
       if (await processLine(line)) break;
     }
     app.stopping = true;

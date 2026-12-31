@@ -114,6 +114,34 @@ describe('the wait for a line\'s turn', () => {
   });
 });
 
+describe('whether a turn of the primary\'s is running', () => {
+  test('from its start until it settles, through a failed attempt and its retry', () => {
+    const { turns, emit } = setUp();
+    turns.onTrace({ type: 'inference:started', agentName: 'spawn-a' });
+    expect(turns.running()).toBe(false);
+    for (const type of ['inference:started', 'inference:failed', 'inference:started']) {
+      emit(type, { error: 'overloaded' });
+      expect(turns.running()).toBe(true);
+    }
+    emit('inference:completed');
+    expect(turns.running()).toBe(false);
+    emit('inference:started');
+    turns.switched();
+    expect(turns.running()).toBe(false);
+  });
+
+  test('not once a wait has reached its cap on it, until the next turn', async () => {
+    const { turns, emit } = setUp();
+    const wait = turns.waitForTurn(10);
+    emit('inference:started');
+    await wait;
+    expect(turns.running()).toBe(false);
+    emit('inference:completed');
+    emit('inference:started');
+    expect(turns.running()).toBe(true);
+  });
+});
+
 describe('a wait given no cap', () => {
   test('doesn\'t give up, where a wait with a cap would, and ends with the turn', async () => {
     const capped = setUp();
