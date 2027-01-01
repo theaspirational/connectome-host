@@ -73,14 +73,23 @@ function remindersOf(facts: Facts, day: number): OfDay {
 }
 
 interface Hours { from: number; to: number }
-const TIME_OF_DAY = String.raw`(\d{1,2})(?:[:.](\d{2}))?(?:\s*([ap])\.?m\b\.?)?`;
-const TWO_TIMES = new RegExp(`^(?:from|between|з|із|від|с|от)?\\s*${TIME_OF_DAY}\\s*(?:-|–|—|to|till|until|and|до|по)\\s*${TIME_OF_DAY}$`, 'i');
-/** Two times of day and nothing else: 22:00-08:00, 22-8, "from 10pm to 8 am". Null where that is not what stands there, as in "not before 8, not after 22". */
+const TIME_OF_DAY = /(\d{1,2})(?:[:.](\d{2}))?(?: ?(?:([ap])\.?m\b\.?|(ранку|утра)|(вечора|вечера)|h\b|год(?!\p{L})\.?|o'clock))?/giu;
+/** What may stand before, between and after the two times and changes nothing in them. A word that is not here, such as "not" or "weekends", may. */
+const AROUND = /^(?:from|between|after|starting|з|із|від|після|с|от|после)?$/i;
+const BETWEEN = /^(?:-|–|—|to|till|until|and|and before|до|по|і до|и до)$/i;
+const BEHIND = /^(?:(?:daily|every day|every night|each day|each night|at night|local time|щодня|щоночі|кожен день|кожного дня|кожної ночі|ежедневно|каждый день|каждую ночь|UTC|GMT|[A-Z][a-z]+\/[A-Z][A-Za-z_]+)[ ,]*)*$/i;
+/** Two times of day: 22:00-08:00, 22-8, "from 10pm to 8 am daily". Null where something else stands there too, as in "not before 8, not after 22". */
 function readHours(text: string): Hours | null {
-  const parts = TWO_TIMES.exec(text.trim());
-  if (!parts) return null;
-  const [from, to] = [parts.slice(1, 4), parts.slice(4, 7)].map(([hour, minute, half]) => {
-    const h = half ? (Number(hour) % 12) + (half.toLowerCase() === 'p' ? 12 : 0) : Number(hour);
+  const own = text.trim().replace(/\s+/g, ' ').replace(/[.;]$/, '');
+  const times = [...own.matchAll(TIME_OF_DAY)];
+  if (times.length !== 2) return null;
+  const [a, b] = times as [RegExpExecArray, RegExpExecArray];
+  const clear = (part: string): string => part.replace(/[(),]/g, ' ').trim();
+  if (!AROUND.test(clear(own.slice(0, a.index))) || !BETWEEN.test(clear(own.slice(a.index + a[0].length, b.index))) || !BEHIND.test(clear(own.slice(b.index + b[0].length)))) return null;
+  const [from, to] = times.map(([, hour, minute, half, morning, evening]) => {
+    const late = half?.toLowerCase() === 'p' || evening !== undefined;
+    const halved = half !== undefined || ((morning !== undefined || evening !== undefined) && Number(hour) <= 12);
+    const h = halved ? (Number(hour) % 12) + (late ? 12 : 0) : Number(hour);
     return h > 24 || (half && Number(hour) > 12) || Number(minute ?? 0) > 59 ? NaN : (h % 24) * 60 + Number(minute ?? 0);
   }) as [number, number];
   return Number.isNaN(from) || Number.isNaN(to) || from === to ? null : { from, to };

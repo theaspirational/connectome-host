@@ -132,7 +132,7 @@ function answerOf(facts: Facts, text: string, now: number): object {
   const wanted = ranked.filter(({ named, topic }) => named > 0 || topic >= 2 || (topic === 1 && asked.length <= 2));
   const own = wanted.some(({ named }) => named > 0) ? wanted.filter(({ named }) => named > 0) : wanted;
   own.sort((a, b) => (b.named * 10 + b.topic) - (a.named * 10 + a.topic));
-  const events = eventsFor(c, asked, whole);
+  const events = eventsFor(c, now, asked, whole);
   if (!own.length) {
     // A conclusion that was asked for and cannot be had is said, so that nobody takes its absence for a no.
     const lost = [...c.withheld.keys()].filter(name => asked.some(one => wordForms(`${name.replace(/_/g, ' ')} ${c.abouts.get(name)?.text ?? ''}`).some(word => sameWord(word, one))));
@@ -148,8 +148,8 @@ function answerOf(facts: Facts, text: string, now: number): object {
   };
 }
 
-/** The events that a search names, the last ones first. */
-function eventsFor(c: Conclusions, asked: string[][], whole: (words: string[][]) => boolean): object {
+/** The events that a search names, the nearest to now first. */
+function eventsFor(c: Conclusions, now: number, asked: string[][], whole: (words: string[][]) => boolean): object {
   const names = new Map<string, number>();
   const topicOf = (name: string): number => {
     const words = wordForms(name.replace(/_/g, ' '));
@@ -162,17 +162,17 @@ function eventsFor(c: Conclusions, asked: string[][], whole: (words: string[][])
   const all = c.happened.flatMap(tuple => {
     const on = tuple.row?.on;
     const score = tuple.values.filter(value => value.kind === 'text' && isNamed(value.text)).length * 10 + topicOf(tuple.name);
-    return score >= 10 || score >= 2 || (score === 1 && asked.length <= 2) ? [{ tuple, score, at: on?.kind === 'day' ? on.at ?? on.day * DAY : 0 }] : [];
+    return score >= 10 || score >= 2 || (score === 1 && asked.length <= 2) ? [{ tuple, score, far: on?.kind === 'day' ? Math.abs(now - (on.at ?? on.day * DAY + DAY / 2)) : Infinity }] : [];
   });
   const own = all.some(({ score }) => score >= 10) ? all.filter(({ score }) => score >= 10) : all;
   // Who and what, else who: of these the last ones.
   const both = own.filter(({ score }) => score % 10 > 0);
-  const shown = (both.length ? both : own).sort((a, b) => b.score - a.score || b.at - a.at);
+  const shown = (both.length ? both : own).sort((a, b) => b.score - a.score || a.far - b.far);
   if (!shown.length) return {};
   const lines = fitting(shown.slice(0, MAX_EVENTS).map(({ tuple }) => cut(`${shownTuple(tuple)} (${tuple.row!.basis})`)), MAX_EVENTS);
   return {
     events: lines, ...(shown.length > lines.length ? { more_events: shown.length - lines.length } : {}),
-    events_notice: `What happened, as the rows of memory have it: a subject, an object, an amount and the day it is due or lasts to. Count or compare them with memory--${RULES_TOOL_NAME}.`,
+    events_notice: `What happened or is to happen, as the rows of memory have it, the nearest to now first: a subject, an object, an amount and the day it is due or lasts to. Count or compare them with memory--${RULES_TOOL_NAME}.`,
   };
 }
 

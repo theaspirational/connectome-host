@@ -64,6 +64,8 @@ const head = (columns: readonly string[]): string[] => [`| ${columns.join(' | ')
 function eventFault(row: GivenEvent, zone: string, names: RuleNames): string | null {
   for (const name of EVENT_COLUMNS) if (row[name].length > MAX_CELL_CHARS) return `its ${name} is longer than ${MAX_CELL_CHARS} characters`;
   if (row.event && !ruleName(row.event)) return `its event ${JSON.stringify(row.event)} has no word`;
+  // An hour in Ukrainian and a year in Russian: nobody who reads it later can tell.
+  if (/^(?:\d*[02-9])?1 ?год$/i.test(row.amount.trim())) return `its amount ${JSON.stringify(row.amount)} may be an hour or a year: write 1h, or 1 year`;
   return eventRows('', `${head(EVENT_COLUMNS).join('\n')}\n${tableLine(row as EventCells, EVENT_COLUMNS)}`, zone, names).faults[0]?.fault ?? null;
 }
 
@@ -118,6 +120,8 @@ export interface RulesWritten {
   added: number; known: number; removed: number; unusable: number; rulesAdded: number; rulesRemoved: number;
   /** Rules that wait because the one they replace cannot be removed now. */
   rulesHeld: number;
+  /** Rows that should say something new and cannot be changed. */
+  unchanged: string[];
   /** The page that each given event and rule went to. */
   placed: Map<GivenEvent | GivenRule, string>;
 }
@@ -125,7 +129,7 @@ export interface RulesWritten {
 /** The pages with the given events and rules on them. `given` has to be what `mendRules` left. */
 export function writeRules(given: GivenRules, facts: Facts, { taken = () => false, still = new Set(), limit = FACTS_PAGE_BYTES }: WriteOptions = {}): RulesWritten {
   const { zone, names } = facts;
-  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0, rulesHeld: 0, placed: new Map() };
+  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0, rulesHeld: 0, unchanged: [], placed: new Map() };
   const sheets: Sheet[] = facts.pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(page => ({ id: page.id, title: page.title, before: page.text, text: page.text, closed: !isOpen(page, still) }));
   const topics: Sheet[] = facts.rules.map(page => ({ ...page, title: titleOf(page.text), before: page.text, closed: !isOpen(page, still) || (blocksOf(page.text).some(({ end }) => end === null) && readRules(page.id, page.text, zone, names).faults.length > 0) }));
   const there = (id: string): boolean => [...sheets, ...topics].some(sheet => sheet.id === id) || taken(id);
@@ -175,9 +179,12 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     const mine = (text: string): TableRow[] => tableRows(text, isEventHead).filter(one => key(cellsOf(one, sheet.title)) === key(row));
     const old = mine(sheet.text);
     const lines = sheet.text.split('\n');
+    const wider = new Set<string>();
     for (const one of old) for (const name of ['until', 'basis'] as const) {
       if (!row[name] || one.cell(name) === row[name]) continue;
-      if (!one.columns.includes(name) && !widened(lines, one.at, name)) return false;
+      const table = `${name}|${headOf(lines, one.at)}`;
+      if (!one.columns.includes(name) && !wider.has(table) && !widened(lines, one.at, name)) return false;
+      wider.add(table);
       const at = cellAt(lines, one.at, name);
       const parts = lines[one.at]!.split(/(?<!\\)\|/);
       if (at === null || parts.length <= at) return false;
@@ -192,6 +199,7 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
   };
   /** Whether a row holds more than the Host wrote there. */
   const withOwnWords = (one: TableRow): boolean => one.columns.some(name => !(EVENT_COLUMNS as readonly string[]).includes(name) && one.cell(name) !== '') || one.line.split(/(?<!\\)\|/).length > one.columns.length + 2;
+  const stays = (row: EventCells, { id }: Sheet, why: string): void => { out.unusable++; out.unchanged.push(`${id}: ${row.event} of ${row.subject} on ${row.on} could not get ${row.until ? `its day ${row.until}` : 'its basis'}, since ${why}`); };
   for (const one of given.events) {
     const { remove, ...own } = one;
     if (remove) continue;
@@ -202,14 +210,14 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     // A guess takes nothing from what was said, and a pass over older messages changes no row that is there.
     if (had && (had.sheet.closed || (newGuess && !oldGuess) || (given.late && !(oldGuess && !newGuess)) || ((nameKey(had.cells.until) === nameKey(row.until) || !row.until) && !(oldGuess && !newGuess)))) { out.known++; continue; }
     // Two rows of it that differ in their day are two events to the rules: this one is one of them, or nobody knows which.
-    if (had && new Set(tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)).map(one => nameKey(one.cell('until')))).size > 1) { out.known++; continue; }
+    if (had && new Set(tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)).map(one => nameKey(one.cell('until')))).size > 1) { stays(row, had.sheet, 'it stands there twice with two days'); continue; }
     // What the row said beside that still holds.
     if (had && !row.until) row = { ...row, until: had.cells.until };
     // The same event with what was not known of it before: its row says it now.
     if (had && replaced(had.sheet, row)) { known.set(key(row), { sheet: had.sheet, cells: row }); out.placed.set(one, had.sheet.id); out.added++; continue; }
     const old = had ? tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)) : [];
     // A person's words are not moved and not lost for it.
-    if (old.some(withOwnWords)) { out.known++; continue; }
+    if (had && old.some(withOwnWords)) { stays(row, had.sheet, 'the table has no room for it'); continue; }
     if (had) drop(had.sheet, old);
     const sheet = put(row);
     if (!sheet) { out.unusable++; if (had) had.sheet.text = withEvent(had.sheet, had.cells, names) ?? had.sheet.text; continue; }

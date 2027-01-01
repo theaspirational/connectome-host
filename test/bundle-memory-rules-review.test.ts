@@ -189,6 +189,11 @@ describe('the pages as a person has them', () => {
   test('two rows that differ in that day only are two, and none of them is changed', () => {
     const table = `${front}| event | object | on | until | basis |\n| --- | --- | --- | --- | --- |\n| promised | invoice copy | 2026-12-10 | 2026-12-14 | said Ada |\n| promised | invoice copy | 2026-12-10 | 2026-12-15 | said Ada |\n`;
     expect(after(table, { events: [later] })).toBe(table);
+    expect(put([{ id: HARBOR, text: table }], { events: [later] })).toMatchObject({ known: 0, unusable: 1, unchanged: [expect.stringContaining('promised of Harbor')] });
+  });
+  test('two rows that are the same each get it, in one new column', () => {
+    const table = `${front}| event | object | on | basis | note |\n| --- | --- | --- | --- | --- |\n| promised | invoice copy | 2026-12-10 | said Ada | one |\n| promised | invoice copy | 2026-12-10 | said Ada | two |\n`;
+    expect(after(table, { events: [later] })).toContain('| one | 2026-12-20 |\n| promised | invoice copy | 2026-12-10 | said Ada | two | 2026-12-20 |\n');
   });
   test('a comment goes with its rule, and a heading or a draft above it stays', () => {
     const rules = '% ==== about dates ====\na(X) :- promised(X).\n\n% why b\nb(X) :- promised(X).\n% a draft: d(X) :- promised(X).\nc(X) :- promised(X).';

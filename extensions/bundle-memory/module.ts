@@ -328,9 +328,12 @@ export class BundleMemoryModule implements Module {
       const is = mark ? coverTest(mark, manager)(row) : undefined;
       if (is === 'covered') return 'read';
       if (is === 'not-covered') return 'unread';
-      // After a restart AF may know of no answer: one that stands behind the message was given to it. An agent that never answered has read nothing.
-      if (rows.slice(rows.indexOf(row) + 1).some(({ participant }) => participant === agent.name)) return 'read';
-      return mark ? 'unknown' : 'unread';
+      // After a restart AF may know of no answer. An answer right behind the message may be that of a turn which ran when it was stored and never saw
+      // it; one that comes after something else was given with it. Told twice is better than never, and the agent sees that it has told it.
+      const after = rows.slice(rows.indexOf(row) + 1);
+      const other = after.findIndex(({ participant }) => participant !== agent.name);
+      if (other >= 0 && after.slice(other).some(({ participant }) => participant === agent.name)) return 'read';
+      return mark && after.length ? 'unknown' : 'unread';
     } catch {
       return 'unknown';
     }

@@ -82,9 +82,7 @@ function readNumber(text: string): NumberValue | null {
   const n = Number(`${whole!.replace(/[, \u00a0]/g, '')}.${dot ?? comma ?? '0'}`) * (sign === '-' ? -1 : 1);
   const word = (before || after || '').toLowerCase();
   const length = LENGTHS[word];
-  // `1 год` is an hour in Ukrainian and a year in Russian; `2 год` and `1,5 год` are hours.
-  const year = word === 'год' && Number.isInteger(n) && Math.abs(n) % 10 === 1 && Math.abs(n) % 100 !== 11;
-  if (length !== undefined && !year) return numberValue(n * length.size, length.unit, text);
+  if (length !== undefined) return numberValue(n * length.size, length.unit, text);
   return numberValue(n, word ? UNITS[word] ?? word : undefined, text);
 }
 
@@ -152,7 +150,9 @@ export function readValue(text: string, zone: string, names?: FactNames): Value 
   const minutes = readClock(text);
   return readNumber(text) ?? (minutes === null ? null : clockValue(minutes)) ?? readDay(text, zone) ?? textValue(text, names);
 }
-export const same = (a: Value, b: Value): boolean => a.key === b.key || (a.kind === 'number' && b.kind === 'number' && tidy(a.number) === tidy(b.number) && unitOf(a, b) !== null) ||
+const sameNumber = (a: NumberValue, b: NumberValue): boolean => { const [x, y] = inOneUnit(a, b); return tidy(x.number) === tidy(y.number) && unitOf(x, y) !== null; };
+/** Whether two values are one thing: 100 is $100, a day is any time on it, and 24 hours are a day. */
+export const same = (a: Value, b: Value): boolean => a.key === b.key || (a.kind === 'number' && b.kind === 'number' && sameNumber(a, b)) ||
   (a.kind === 'day' && b.kind === 'day' && a.day === b.day && (a.at === undefined || b.at === undefined));
 /** The key without a unit. */
 export const plainKey = (own: Value): string => own.kind === 'number' ? `n${tidy(own.number)}` : own.key;
@@ -170,7 +170,11 @@ export function order(a: Value, b: Value): number | null {
 export const firmOrder = (a: Value, b: Value): number => order(a, b) || (a.kind === 'day' && b.kind === 'day' ? instant(a) - instant(b) : 0) || Number(a.key > b.key) - Number(a.key < b.key);
 /** A day, with or without a time, as a number that grows with time. */
 export const instant = (value: Value): number => value.kind === 'day' ? value.day * 2 * DAY + (value.at === undefined ? 0 : value.at - value.day * DAY + DAY / 2) : 0;
-/** Of two values that are the same, the one that says more: the day with its time, the number with its unit. */
-export const fuller = (a: Value, b: Value): Value => (b.kind === 'day' && b.at !== undefined) || (b.kind === 'number' && b.unit !== undefined) ? b : a;
+/** Of two values that are the same, the one that says more: the day with its time, the number with its unit, and days before hours. */
+export const fuller = (a: Value, b: Value): Value => a.kind === 'number' && a.unit === DAYS && b.kind === 'number' ? a : (b.kind === 'day' && b.at !== undefined) || (b.kind === 'number' && b.unit !== undefined) ? b : a;
+/** Whole days that are written in hours. */
+const wholeDays = (own: Value): boolean => own.kind === 'number' && own.unit === MINUTES && tidy(own.number) % 1440 === 0;
 /** What `same` values have in common: for a list by value. */
-export const looseKey = (own: Value): string => own.kind === 'day' ? `d${own.day}` : plainKey(own);
+export const looseKey = (own: Value): string => own.kind === 'day' ? `d${own.day}` : own.kind === 'number' && wholeDays(own) ? `n${tidy(own.number) / 1440}` : plainKey(own);
+/** Whether a value may be the same as one with another key. */
+export const isOpen = (own: Value): boolean => own.kind === 'day' ? own.at === undefined : own.kind === 'number' && (own.unit === undefined || own.unit === DAYS || wholeDays(own));

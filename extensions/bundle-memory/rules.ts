@@ -40,7 +40,7 @@ import {
   type About, type Atom, type Literal, type Rule, type RuleNames, type Term,
 } from './rules-language.js';
 import {
-  addMonths, atClock, clockAt, clockValue, DAY, dayNumber, DAYS, dayValue, firmOrder, fuller, inOneUnit, instant, instantValue, isDay, looseKey, MINUTE, MINUTES, mixesTime, MONTHS, NONE, numberValue,
+  addMonths, atClock, clockAt, clockValue, DAY, dayNumber, DAYS, dayValue, firmOrder, fuller, inOneUnit, isOpen, instant, instantValue, isDay, looseKey, MINUTE, MINUTES, mixesTime, MONTHS, NONE, numberValue,
   order, plainKey, readDay, readValue, same, textValue, unitOf, weekdayValue, type DayValue, type NumberValue, type Value,
 } from './rules-values.js';
 
@@ -110,14 +110,23 @@ const told = ({ head, atom }: Rule): boolean => head === 'never' || (head === 'r
 const atomsOf = (body: readonly Literal[], negative = false): Array<{ name: string; negative: boolean }> => body.flatMap(l =>
   l.l === 'atom' ? [{ name: l.atom.name, negative: negative || l.not }] : l.l === 'agg' ? atomsOf(l.body, true) : []);
 
-/** `D = E` between two variables makes them one, so that what is known of either is known of both. Gives the conditions so, and what each name became. */
+/**
+ * `D = E` between two variables makes them one, so that what is known of either is known of both. Gives the conditions so, and what each name
+ * became. Two of which nothing outside a sum gives either one stay as they are: that is said to be a slip.
+ */
 function unified(body: readonly Literal[]): { body: Literal[]; now: (name: string) => string } {
   const became = new Map<string, string>();
   const now = (name: string): string => { let own = name; while (became.has(own)) own = became.get(own)!; return own; };
-  const one = (term: Term): string | null => term.t === 'var' && !isWild(term.name) && term.name !== TODAY && term.name !== NOW ? now(term.name) : null;
+  const one = (term: Term | undefined): string | null => term?.t === 'var' && !isWild(term.name) && term.name !== TODAY && term.name !== NOW ? term.name : null;
+  const pair = (l: Literal): [string, string] | null => { const [a, b] = l.l === 'cmp' && l.op === '=' ? [one(l.a), one(l.b)] : [null, null]; return a === null || b === null ? null : [a, b]; };
+  const pairs = body.flatMap(l => { const own = pair(l); return own ? [own] : []; });
+  if (!pairs.length) return { body: [...body], now };
+  const given = new Set(body.flatMap(l => (l.l === 'atom' ? (l.not ? [] : [...l.atom.args, l.atom.on]) : l.l === 'agg' ? [l.a] : l.op === '=' && !pair(l) ? [l.a, l.b] : []).flatMap(term => one(term) ?? [])));
+  for (let more = true; more;) { more = false; for (const [a, b] of pairs) if (given.has(a) !== given.has(b)) { given.add(a).add(b); more = true; } }
   const rest = body.filter(l => {
-    const [a, b] = l.l === 'cmp' && l.op === '=' ? [one(l.a), one(l.b)] : [null, null];
-    if (a === null || b === null) return true;
+    const own = pair(l);
+    if (!own || !given.has(own[0])) return true;
+    const [a, b] = own.map(now) as [string, string];
     if (a !== b) became.set(b, a);
     return false;
   });
@@ -268,6 +277,8 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   /** The days off of somebody or something, for `workday(D, N, W)`: events `day off`, each with all its days through its until. */
   const daysOff = new Map<string, Set<number>>();
   const dayOff = knownName('day off', names);
+  /** Who has days off in any row, counted here or not. */
+  const daysOffOf = new Map(rows.flatMap(page => page.rows).filter(row => knownName(row.event, names) === dayOff).map(({ subject }) => [subject.key, subject.text]));
   for (const { values } of events.get(dayOff) ?? []) {
     const [subject, , , until, on] = values;
     if (on?.kind !== 'day') continue;
@@ -334,8 +345,8 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     if (term.t === 'op') { checkTerm(term.a); checkTerm(term.b); return; }
     term.args.forEach(checkTerm);
     const whose = term.fn === 'workday' ? term.args[2] : undefined;
-    if (whose?.t !== 'const' || daysOff.has(whose.value.key) || expected.some(({ expects, words: own }) => expects === dayOff && own.some(word => readValue(word, zone, names.subjects).key === whose.value.key))) return;
-    wrong(`there is no event "day off" of ${JSON.stringify(whose.value.text)}`, like(whose.value.text, (events.get(dayOff) ?? []).map(({ values }) => values[0]!.text)), '', `day_off(${JSON.stringify(whose.value.text)})`);
+    if (whose?.t !== 'const' || daysOffOf.has(whose.value.key) || expected.some(({ expects, words: own }) => expects === dayOff && own.some(word => readValue(word, zone, names.subjects).key === whose.value.key))) return;
+    wrong(`there is no event "day off" of ${JSON.stringify(whose.value.text)}`, like(whose.value.text, daysOffOf.values()), '', `day_off(${JSON.stringify(whose.value.text)})`);
   };
   const termsOf = (l: Literal): Array<Term | undefined> => l.l === 'atom' ? [...l.atom.args, l.atom.on] : l.l === 'cmp' ? [l.a, l.b] : [l.a, l.of, ...l.body.flatMap(termsOf)];
   const checkAtom = (atom: Atom): void => {
@@ -791,7 +802,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
               const loose = `${tuple.name}|${values.map(looseKey).join('|')}`;
               const like = stateByAll.get(loose) ?? { full: [], open: [] };
               stateByAll.set(loose, like);
-              const open = values.some(value => (value.kind === 'day' && value.at === undefined) || (value.kind === 'number' && value.unit === undefined));
+              const open = values.some(isOpen);
               for (const mate of open ? [...like.full, ...like.open] : like.open) { step(); if (mate.values.every((value, i) => same(value, values[i]!))) { mate.mates.push(state); state.mates.push(mate); } }
               (open ? like.open : like.full).push(state);
               const list = stateLists.get(tuple.name) ?? [];

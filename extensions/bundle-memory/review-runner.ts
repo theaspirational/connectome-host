@@ -4845,6 +4845,7 @@ async function runReadBeforeWriteReview(params: {
       rulesPlaced = more.placed;
       const count = (rules: GivenRules): number => rules.events.length + rules.rules.length;
       console.log(`[bundle-memory] events: ${more.added} added, ${more.known} known already, ${more.removed} removed; rules: ${more.rulesAdded} added, ${more.rulesRemoved} removed; ${Math.max(0, count(given) - count(kept)) + more.unusable + more.rulesHeld} left out`);
+      if (more.unchanged.length) console.warn(`[bundle-memory] rows of events to be put right by hand: ${more.unchanged.join('; ')}`.slice(0, 1000));
       if (faults.length) console.warn(`[bundle-memory] events and rules that are not written: ${faults.join('; ')}`.slice(0, 1000));
       return more.writes;
     } catch (err) {

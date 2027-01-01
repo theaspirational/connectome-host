@@ -75,6 +75,8 @@ describe('when a reminder is told', () => {
     for (const [words, from, to] of [['22:00-24:00', 1320, 0], ['22-8', 1320, 480], ['22:00 to 08:00', 1320, 480], ['10pm-8am', 1320, 480], ['з 22.30 до 08:00', 1350, 480]] as const) expect(quietHours(quiet(words), at('2027-01-01T12:00'))).toEqual({ hours: { from, to } });
     expect(quietHours(quiet('none'), at('2027-01-01T12:00'))).toEqual({ hours: null });
     for (const words of ['not before 8, not after 22', '22:00-08:00, at weekends 9:00', 'after 22', '2 times, 3 hours']) expect(quietHours(quiet(words), at('2027-01-01T12:00'))).toEqual({ hours: null, unread: words });
+    for (const words of ['22:00-08:00.', 'from 22:00 to 08:00 daily', '22:00 to 8:00 every day', '22:00-08:00 Europe/Kyiv', 'з 22:00 по 08:00 ранку', 'з 10 вечора до 8 ранку', 'after 22:00 and before 08:00', '23h-7h', '22 год - 8 год.'])
+      expect([words, quietHours(quiet(words), at('2027-01-01T12:00'))]).toEqual([words, { hours: { from: words === '23h-7h' ? 1380 : 1320, to: words === '23h-7h' ? 420 : 480 } }]);
     const first = step(quiet('at night'), null, '2027-01-01T12:00');
     expect(first.broken).toEqual([expect.objectContaining({ text: expect.stringContaining('"at night"') })]);
     expect(step(quiet('at night'), first.state, '2027-01-01T12:01').broken).toEqual([]);

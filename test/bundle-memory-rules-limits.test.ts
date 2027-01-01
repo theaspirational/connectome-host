@@ -215,9 +215,26 @@ describe('what the third look found', () => {
     expect(found([row('took', 'a', '', '24 h'), row('took', 'b', '', '2 days')], 'all(S) :- S = sum{A : took(_, _, A)}.').all('all')).toEqual(['72 h']);
     expect(found([row('took', 'a', '', '24 h'), row('took', 'b', '', '2 days'), row('took', 'c', '', '5')], 'all(S) :- S = sum{A : took(_, _, A)}.').faults).toEqual([expect.stringContaining('give each its')]);
   });
-  test('`1 год` may be a year, and is no hour; `2 год` is', () => {
-    const c = found([row('took', 'a', '', '1 год'), row('took', 'b', '', '2 год')], 'hour(W) :- took(W, _, A), A = 1h.\ntwo(W) :- took(W, _, A), A = 2h.\nlong(W) :- took(W, _, A), A >= 2h.');
-    expect([c.all('hour'), c.all('two'), c.faults]).toEqual([[], ['b'], [expect.stringContaining('1 год')]]);
+  test('`1 год` is an hour, and is asked about before it is written, since in Russian it is a year', () => {
+    const c = found([row('took', 'a', '', '1 год'), row('took', 'b', '', '2 год'), row('took', 'c', '', '21 год')], 'all(S) :- S = sum{A : took(_, _, A)}.');
+    expect([c.faults, c.all('all')]).toEqual([[], ['24 h']]);
+    const one = (amount: string) => mended({ events: [{ event: 'took', subject: 'a', amount, on: '2026-12-10', basis: 'seen' }] }, world([], '')).faults;
+    expect([one('1 год'), one('21 год'), one('11 год'), one('1,5 год')]).toEqual([[expect.stringContaining('write 1h, or 1 year')], [expect.stringContaining('an hour or a year')], [], []]);
+  });
+  test('24 hours are a day, whichever way they are compared', () => {
+    const c = found([row('took', 'Ann', '', '1 day'), row('gave', 'Ann', '', '24 h')], 'eq(W) :- took(W, _, A), A = 24h.\nne(W) :- took(W, _, A), A != 24h.\nboth(W) :- took(W, _, A), gave(W, _, A).\npair(W) :- took(W, _, A), gave(W, _, B), A = B.\nstarts s(A) on D :- took(_, _, A) on D.\non(W) :- gave(W, _, A), s(A).');
+    expect([c.faults, c.all('eq'), c.all('ne'), c.all('both'), c.all('pair'), c.all('on')]).toEqual([[], ['Ann'], [], ['Ann'], ['Ann'], ['Ann']]);
+  });
+  test('"D = E" of two names that nothing gives is a slip, and no condition that is always true', () => {
+    const pages = world([row('paid', 'Ann', '', '$100', '2026-12-16'), row('paid', 'Ann', '', '$40', '2026-12-01')], '');
+    for (const conditions of ['T = sum{A : paid(_, _, A) on D}, D = Today', 'paid(A, _, _), D = E', 'D = E']) expect(ask(pages, { conditions })).toContain('nothing says what');
+    expect(ask(pages, { conditions: 'T = sum{A : paid(_, _, A) on D}, paid(_) on E, D = E' })).toMatchObject({ found: 2 });
+  });
+  test('a day off that is not counted is no slip', () => {
+    const rule = 'due(X, D) :- sent(X) on S, D = workday(S, 3, "Olena").';
+    const pages = world([row('sent', 'Ann', '', '', '2026-12-08'), row('day off', 'Olena', '', '', '2026-12-14')], rule);
+    expect(ask(pages, { conditions: 'due(X, D)', today: '2026-12-10' })).toMatchObject({ found: 1 });
+    expect(found([row('sent', 'Ann'), row('day off', 'Olena', '', '', '2026-12-14', '', 'guess')], rule).faults).toEqual([]);
   });
   test('the value of a fact is no slip for a subject that is like it', () => {
     expect(found([row('due', 'Oda')], 'ok(W) :- due(W), value(W, "state", "open").', ['| Oden | state | open | 2026-12-01 | | said |', '| Oda | state | open | 2026-12-01 | | said |']).all('ok')).toEqual(['Oda']);
