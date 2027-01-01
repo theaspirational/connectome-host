@@ -133,10 +133,15 @@ describe('headless daemon — describe / snapshot', () => {
       'lifecycle:ready (filter test)',
     );
 
-    sock.write(JSON.stringify({ type: 'subscribe', events: ['command-output'] }) + '\n');
-    await new Promise((r) => setTimeout(r, 100));
+    const traced = () => r.events.filter((e) => e.type === 'message:added').map((e) => e.source);
+    sock.write(JSON.stringify({ type: 'text', content: 'before' }) + '\n');
+    await waitFor(() => traced().length === 1, 3_000, 'the trace of a text sent before the subscription');
 
+    // The host takes a client's lines in order, so by the snapshot it has
+    // traced the second text.
     const eventsBefore = r.events.length;
+    sock.write(JSON.stringify({ type: 'subscribe', events: ['command-output'] }) + '\n');
+    sock.write(JSON.stringify({ type: 'text', content: 'after' }) + '\n');
     sock.write(JSON.stringify({ type: 'describe', corrId: 'filter-test' }) + '\n');
 
     await waitFor(
@@ -144,6 +149,7 @@ describe('headless daemon — describe / snapshot', () => {
       3_000,
       'snapshot delivered despite narrow subscription',
     );
+    expect(traced()).toEqual(['before']);
 
     r.stop();
     sock.destroy();

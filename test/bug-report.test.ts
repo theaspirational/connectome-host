@@ -707,8 +707,25 @@ describe('what the report says about itself', () => {
   });
 
   test("a note that the servers file or overlay couldn't be read is printed in the report", () => {
-    const facts = { ...canaryFactsless(), configNotes: ["the servers file couldn't be read"] };
-    expect(formatBugReport('x', facts).report).toContain("(the servers file couldn't be read)");
+    const dir = scratch();
+    try {
+      const good = join(dir, 'good.json');
+      const broken = join(dir, 'broken.json');
+      writeFileSync(good, JSON.stringify({ mcplServers: {} }));
+      writeFileSync(broken, '{ not json');
+      const reportFor = (file: string, overlay: string) => formatBugReport('x', gatherBugReportFacts({
+        now: NOW, mode: 'batch', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined, callLog: null,
+        configNotes: composedServerConfigs({}, file, overlay).notes,
+      })).report;
+      const fileNote = "(the servers file couldn't be read)";
+      const overlayNote = "(the agent overlay couldn't be read)";
+      expect(reportFor(broken, good)).toContain(fileNote);
+      expect(reportFor(broken, good)).not.toContain(overlayNote);
+      expect(reportFor(good, broken)).toContain(overlayNote);
+      expect(reportFor(good, broken)).not.toContain(fileNote);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('a record with no provider takes the setup\'s, only for the writers that omit it', () => {

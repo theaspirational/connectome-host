@@ -17,11 +17,21 @@ function fakeFramework(options: {
   let entered = 0;
   let mode = { quiesced: options.quiesced ?? false, reason: options.reason };
   let ended = false;
-  let fields: Partial<HostModeStatus> = {};
-  const status = (): HostModeStatus => ({
-    ...mode, drained: ended || reads >= (options.drainAfter ?? 0), activeTurns: 0, parkedAdmissions: 0, gatedRequests: 0,
-    backgroundScripts: 1, activeTurnAgents: ended ? [] : options.holders ?? [], ...fields,
-  } as HostModeStatus);
+  let fields: Partial<Pick<HostModeStatus, 'activeTurnAgents' | 'backgroundScripts'>> = {};
+  // As agent-framework's getHostModeStatus: drained once no agent holds a turn
+  // and no wake is parked on provider admission. Until this host drains, its
+  // `holders` hold turns; one that names none has a parked wake.
+  const status = (): HostModeStatus => {
+    const draining = !ended && reads < (options.drainAfter ?? 0);
+    const { activeTurnAgents, backgroundScripts } = {
+      activeTurnAgents: draining ? options.holders ?? [] : [], backgroundScripts: 1, ...fields,
+    };
+    const parkedAdmissions = draining && !options.holders?.length ? 1 : 0;
+    return {
+      ...mode, drained: activeTurnAgents.length === 0 && parkedAdmissions === 0, activeTurns: activeTurnAgents.length,
+      activeTurnAgents, parkedAdmissions, gatedRequests: 0, backgroundScripts,
+    } as HostModeStatus;
+  };
   const framework: QuiesceFramework = {
     quiesce: async (opts = {}) => {
       entered += 1;
@@ -46,7 +56,7 @@ function fakeFramework(options: {
   };
   return {
     framework, calls, mode: () => mode, reads: () => reads, entered: () => entered,
-    drain: () => { ended = true; }, set: (status: Partial<HostModeStatus>) => { fields = { ...fields, ...status }; },
+    drain: () => { ended = true; }, set: (status: typeof fields) => { fields = { ...fields, ...status }; },
   };
 }
 
@@ -68,7 +78,8 @@ function fakeFleet(
   return { fleet, asked, running };
 }
 
-const drained = (holders: string[] = []) => () => ({ ok: true, data: { drained: true, activeTurnAgents: holders, backgroundScripts: 0 } });
+const answering = (holders: string[]) => () => ({ ok: true, data: { drained: holders.length === 0, activeTurnAgents: holders, backgroundScripts: 0 } });
+const drained = () => answering([]);
 
 function held<T = void>(): { promise: Promise<T>; settle: (value: T) => void } {
   let settle!: (value: T) => void;
@@ -177,7 +188,7 @@ describe('quiesceForSwitch', () => {
     const { framework, entered } = fakeFramework({ quiesceWaits: own.promise });
     const { fleet, asked } = fakeFleet(
       { kid: drained(), unconnected: (times) => (times === 1 ? { ok: false, error: "child 'unconnected' is still starting" } : drained()()) },
-      { late: drained(['late-agent']) },
+      { late: answering(['late-agent']) },
     );
     const quiet = quiesceForSwitch(framework, fleet, { to: '0.14.0', timeoutMs: 5_000 });
     await until(() => entered() === 1 && asked.length === 2, 'the first two children are asked while this host waits');
@@ -189,9 +200,9 @@ describe('quiesceForSwitch', () => {
     expect(result.hosts.slice(1)).toEqual([
       { host: 'kid', answered: true, drained: true, activeTurnAgents: [], backgroundScripts: 0 },
       { host: 'unconnected', answered: true, drained: true, activeTurnAgents: [], backgroundScripts: 0 },
-      { host: 'late', answered: true, drained: true, activeTurnAgents: ['late-agent'], backgroundScripts: 0 },
+      { host: 'late', answered: true, drained: false, activeTurnAgents: ['late-agent'], backgroundScripts: 0 },
     ]);
-    expect(result.drained).toBe(true);
+    expect(result.drained).toBe(false);
   });
 
   test("an answer from the wait that no longer holds at the look isn't counted, for a child or for this host", async () => {
@@ -246,7 +257,7 @@ describe('quiesceForSwitch', () => {
       expect(result.drained).toBe(true);
 
       const turn = fakeFramework();
-      const busy = await look(turn, () => turn.set({ drained: false, activeTurnAgents: ['late-agent'] }));
+      const busy = await look(turn, () => turn.set({ activeTurnAgents: ['late-agent'] }));
       expect(busy.result.hosts[0]).toEqual({ host: 'this host', answered: true, drained: false, activeTurnAgents: ['late-agent'], backgroundScripts: 1 });
       expect(busy.result.drained).toBe(false);
     });
@@ -411,9 +422,9 @@ describe('resuming', () => {
 
 describe("a fleet child's answer", () => {
   test('a quiesce answers whether it drained and who holds a turn; a resume, what it did', async () => {
-    const { framework, calls } = fakeFramework({ holders: ['kid-agent'] });
+    const { framework, calls } = fakeFramework({ drainAfter: Number.POSITIVE_INFINITY, holders: ['kid-agent'] });
     expect(await answerSwitchRequest(framework, { op: 'quiesce', to: '0.14.0', waitMs: 0 })).toEqual({
-      host: 'this host', answered: true, drained: true, activeTurnAgents: ['kid-agent'], backgroundScripts: 1,
+      host: 'this host', answered: true, drained: false, activeTurnAgents: ['kid-agent'], backgroundScripts: 1,
     });
     expect(await answerSwitchRequest(framework, { op: 'resume' })).toEqual({ resumed: true });
     expect(calls).toEqual([`quiesce ${SWITCH} for 0 ms`, 'resume']);

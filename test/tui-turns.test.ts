@@ -103,6 +103,16 @@ describe("the TUI's Escape, through runTui", () => {
   }, 40000);
 });
 
+describe("the TUI's quit prompt, through runTui", () => {
+  test('a message typed at the prompt cancels the quit and is back in the input, where Enter sends it', async () => {
+    const steps = await play('quit-kept-input');
+    const cancelled = steps.get('cancelled')!.frame;
+    expect(times(cancelled, 'actually, first summarize')).toBe(1);
+    expect(cancelled).not.toContain('You: actually');
+    expect(steps.get('Enter')!.frame).toContain('You: actually, first summarize');
+  }, 40000);
+});
+
 describe("the TUI's status line, through runTui", () => {
   test('compression hold events appear in chat and in a fleet child’s peek log', async () => {
     const steps = await play('compression-hold');

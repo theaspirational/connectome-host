@@ -932,20 +932,30 @@ describe('a cancel reaches the whole run', () => {
     test(`a cancel during a ${call.name}'s setup${over} ends the run before the attempt starts`, async () => {
       let started = 0;
       const h = await harness({ maxRetries: 0, ...config }, async () => { started++; await sleep(5); return { speech: 'ran', toolCallsCount: 0 }; });
-      const fw = h.framework as unknown as { createEphemeralAgent: (c: unknown) => Promise<unknown> };
+      const fw = h.framework as unknown as { createEphemeralAgent: (c: unknown) => Promise<{ cleanup(): void }> };
       const create = fw.createEphemeralAgent.bind(fw);
+      const creation = gate();
       let creating = false;
-      fw.createEphemeralAgent = async (c) => { creating = true; await sleep(200); return create(c); };
+      let givenBack = 0;
+      fw.createEphemeralAgent = async (c) => {
+        creating = true;
+        await creation.wait;
+        const created = await create(c);
+        return { ...created, cleanup: () => { givenBack++; created.cleanup(); } };
+      };
       try {
         await h.subagent.handleToolCall(call('scout'));
         await until(() => creating);
         const done = outcome(h, 'scout');
         expect(h.subagent.cancelSubagent('scout')).toBe(true);
         expect((await done).text).toBe('[Stopped by user] (no output: it was stopped before its run began, so nothing ran)');
+        // Only once its agent exists could the stopped run start its attempt.
+        creation.open();
+        await until(() => givenBack > 0 || started > 0);
         await sleep(100);
-        expect(started).toBe(0);
+        expect({ started, givenBack }).toEqual({ started: 0, givenBack: 1 });
         expect(h.subagent.getConcurrencyStatus()).toMatchObject({ active: 0, queued: 0 });
-      } finally { await h.cleanup(); }
+      } finally { creation.open(); await h.cleanup(); }
     }, 20_000);
   }
 

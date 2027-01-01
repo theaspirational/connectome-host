@@ -91,7 +91,7 @@ function fakeFramework(name: string) {
     send(type: string, extra: Trace = {}) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
-    getAllModules: () => (scenario === 'compression-hold' ? [fleet]
+    getAllModules: () => (scenario === 'compression-hold' || scenario === 'quit-kept-input' ? [fleet]
       : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []),
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
@@ -389,6 +389,14 @@ async function play(): Promise<void> {
       for (const listener of fleetListeners) listener(fleetChild.name, event);
     }
     await step('fleet hold ended');
+  } else if (scenario === 'quit-kept-input') {
+    await command('/quit');
+    await until(async () => (await frame()).includes('Stop them before exit?'), 'the quit prompt');
+    await command('actually, first summarize');
+    await until(async () => (await frame()).includes('(quit cancelled'), 'the quit to be cancelled');
+    await step('cancelled');
+    await pressed(() => mockInput.pressEnter(), 'Enter');
+    await step('Enter');
   } else if (scenario === 'missed-start') {
     first.send('inference:tool_calls_yielded', { calls: [{ name: 'search' }] });
     await step('no start, then tools');

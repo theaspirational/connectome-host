@@ -17,7 +17,8 @@ interface Receipt {
   settledBeforeSwitch: boolean | null;
   destroyed: boolean;
   unhandled: boolean;
-  originalError: boolean;
+  /** Whether a stop that failed gave the framework's own error; absent from one that didn't fail. */
+  originalError?: boolean;
 }
 
 const KILL_AFTER_MS = 45_000;
@@ -69,7 +70,7 @@ for (const control of ['ctrl-c', 'quit', 'SIGTERM', 'SIGINT', 'SIGHUP']) {
       expect(receipt).toEqual({
         ...STOPPED_ONCE,
         status: mode === 'healthy' ? 'fulfilled' : 'rejected',
-        originalError: mode !== 'healthy',
+        ...(mode !== 'healthy' ? { originalError: true } : {}),
       });
       expect(signal).toBeNull();
       expect(code).toBe(mode === 'healthy' ? 0 : 1);
@@ -86,7 +87,7 @@ for (const [control, line] of [
 ]) {
   test(`TUI ${control} stops the framework once, and the log names the first error`, async () => {
     const { receipt, code, signal, log } = await runChild('healthy', control);
-    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
     expect(terminalLines(log)).toEqual([line]);
     expect({ code, signal }).toEqual({ code: 0, signal: null });
   }, 60_000);
@@ -98,7 +99,7 @@ for (const [control, line] of [
 ]) {
   test(`TUI ${control} logs the failed step, and still stops the framework once`, async () => {
     const { receipt, code, signal, log } = await runChild('healthy', control);
-    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
     expect(stoppingLines(log)).toEqual([line]);
     expect({ code, signal }).toEqual({ code: 0, signal: null });
   }, 60_000);
@@ -106,7 +107,7 @@ for (const [control, line] of [
 
 test('a terminal error once the stop has settled, after the log has ended, is swallowed and writes nothing', async () => {
   const { receipt, code, signal, log } = await runChild('healthy', 'late-error');
-  expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+  expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
   expect(terminalLines(log)).toEqual([]);
   expect({ code, signal }).toEqual({ code: 0, signal: null });
 }, 60_000);
@@ -120,7 +121,7 @@ test("the TUI settles only once its log has its last lines, so a host that exits
 
 test('a terminal error that comes once a signal has started the stop gets its line too', async () => {
   const { receipt, code, signal, log } = await runChild('slow', 'error-during-stop');
-  expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+  expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
   expect(terminalLines(log)).toEqual(['terminal failed (write EIO): stopping as /quit does']);
   expect({ code, signal }).toEqual({ code: 0, signal: null });
 }, 60_000);
@@ -128,7 +129,7 @@ test('a terminal error that comes once a signal has started the stop gets its li
 for (const second of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   test(`a second stop signal, ${second}, while the framework stops joins the stop`, async () => {
     const { receipt, code, signal } = await runChild('slow', `SIGTERM-then-${second}`);
-    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
     expect({ code, signal }).toEqual({ code: 0, signal: null });
   }, 60_000);
 }
@@ -146,7 +147,7 @@ for (const [control, how] of [['late-command', 'a stop signal'], ['late-command-
     // bare /newtopic's summary given back at the stop has to (#485 bot
     // review 3, finding 10).
     expect(stdout).toContain('puppet agent: late_tool → ok (toolu_late)');
-    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled', originalError: false });
+    expect(receipt).toEqual({ ...STOPPED_ONCE, status: 'fulfilled' });
     expect({ code, signal }).toEqual({ code: 0, signal: null });
   }, 60_000);
 }
@@ -166,7 +167,7 @@ test("a stop during a session switch doesn't wait for it, and the switch stops w
     settledBeforeSwitch: true,
     stopCalls: 1, detachedAtStop: 1, traceDetached: 1,
     switchedStopCalls: 1, switchedDetachedAtStop: 1, serverStops: 1, followedAfterStop: 0, activeAfterStop: 0, modulesReadAfterStop: 0,
-    destroyed: true, unhandled: false, originalError: false,
+    destroyed: true, unhandled: false,
   });
   expect(stoppingLines(log)).toEqual([]);
   expect({ code, signal }).toEqual({ code: 0, signal: null });

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import { LoggingAnthropicAdapter, createOffPathRefusalCallback } from '../src/logging-adapter.js';
 import type { ModuleContext, TraceEvent } from '@animalabs/agent-framework';
 import {
@@ -920,19 +920,33 @@ describe('absent chat server', () => {
   });
 
   test('two posts failing after a reconnect do not chain into an endless retry loop', async () => {
-    const h = await started({ statusChannels: ['zulip:a', 'zulip:b'] }, { brokenServers: ['zulip'] });
-    const releaseA = h.hold('zulip:a');
-    const releaseB = h.hold('zulip:b');
-    h.alert('quota-spent', 'spent');
-    h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
-    releaseA();
-    releaseB();
-    for (let i = 0; i < 6; i++) await h.settle();
-    const after = h.calls.n;
-    for (let i = 0; i < 6; i++) await h.settle();
-    expect(h.calls.n).toBe(after);
-    expect(h.module.episodeState()[0]!.pending.sort()).toEqual(['zulip:a', 'zulip:b']);
-    expect(h.posts).toEqual([]);
+    // On a fake clock, a retry left on any timer comes due as the clock is
+    // moved on, and the rest of the notice work is promises alone.
+    jest.useFakeTimers();
+    try {
+      const promisesRun = async () => { for (let i = 0; i < 500; i++) await null; };
+      const h = await started({ statusChannels: ['zulip:a', 'zulip:b'] }, { brokenServers: ['zulip'] });
+      const releaseA = h.hold('zulip:a');
+      const releaseB = h.hold('zulip:b');
+      h.alert('quota-spent', 'spent');
+      h.emit({ type: 'mcpl:server-reconnected', serverId: 'zulip', attempts: 1 });
+      expect(h.calls.n).toBe(2);
+      releaseA();
+      releaseB();
+      await promisesRun();
+      const after = h.calls.n;
+      expect(after).toBeGreaterThan(2);
+      for (let i = 0; i < 10; i++) {
+        jest.advanceTimersByTime(60_000);
+        await promisesRun();
+      }
+      expect(h.calls.n).toBe(after);
+      expect(h.timers).toEqual([]);
+      expect(h.module.episodeState()[0]!.pending.sort()).toEqual(['zulip:a', 'zulip:b']);
+      expect(h.posts).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('a reflush request belongs to the post that failed, not to whichever caller finishes first', async () => {

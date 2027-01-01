@@ -1271,12 +1271,16 @@ describe('WebUiModule observer flow (e2e)', () => {
     expect(m).not.toBeNull();
 
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { cookie: `fkm_obs=${m![1]}` } } as never);
-    const firstFrame = await Promise.race([
-      new Promise<string>((r) => ws.addEventListener('message', (ev) => r(String((ev as MessageEvent).data)))),
-      new Promise<string>((r) => setTimeout(() => r('SILENCE'), 1500)),
-    ]);
+    // A full client's message passes both observer gates, so what it hears
+    // first is that no app is set here. A connection that isn't honored is
+    // refused, or asked for an observer's hello first.
+    const first = new Promise<unknown>((r) => {
+      ws.addEventListener('message', (ev) => r(JSON.parse(String((ev as MessageEvent).data))));
+      ws.addEventListener('close', (ev) => r(`closed: ${ev.code}`));
+    });
+    ws.addEventListener('open', () => ws.send(JSON.stringify({ type: 'user-message', content: 'hi' })));
+    expect(await first).toEqual({ type: 'error', message: 'host not ready' });
     ws.close();
-    expect(firstFrame).toBe('SILENCE');
   }, 10_000);
 
   test('wrong key: hello rejected and socket closed', async () => {

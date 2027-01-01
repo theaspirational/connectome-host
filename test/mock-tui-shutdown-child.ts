@@ -32,7 +32,12 @@ let ready!: () => void;
 const initialized = new Promise<void>(resolve => { ready = resolve; });
 let stopStarted!: () => void;
 const stopUnderWay = new Promise<void>(resolve => { stopStarted = resolve; });
-process.on('unhandledRejection', () => { unhandled = true; });
+const lastRejection = new Error('the rejection finish() makes');
+let lastReported = false;
+process.on('unhandledRejection', (reason) => {
+  if (reason === lastRejection) lastReported = true;
+  else unhandled = true;
+});
 let secondSignalSent!: () => void;
 const secondSent = new Promise<void>(resolve => { secondSignalSent = resolve; });
 let commandStarted!: () => void;
@@ -40,19 +45,32 @@ const commandUnderWay = new Promise<void>(resolve => { commandStarted = resolve;
 let errorEmitted!: () => void;
 const errorDuringStop = new Promise<void>(resolve => { errorEmitted = resolve; });
 
-function mockFramework(body: () => Promise<void>) {
+/** As agent-framework's, its stop() first waits for the operator work under
+ *  way, a puppetToolCall's included, and only then tears down. */
+function mockFramework(stopBegun: () => void, teardown: () => Promise<void> = async () => {}) {
   let stopping: Promise<void> | undefined;
+  const operatorWork = new Set<Promise<unknown>>();
+  const puppetCall = async () => {
+    commandStarted();
+    await stopUnderWay;
+    process.stdout.write('LATE_COMMAND_ANSWERED\n');
+    return { toolUseId: 'toolu_late', result: { isError: false, data: 'ok' } };
+  };
+  const stopOnce = async () => {
+    stopBegun();
+    await Promise.allSettled(operatorWork);
+    await teardown();
+  };
   return {
     getAllModules: () => { if (stopSignalled) modulesReadAfterStop++; return []; },
     getModule: () => undefined,
     getAgent: () => undefined,
     getAllAgents: () => [{ name: 'agent' }],
     getHostModeStatus: () => ({ quiesced: false, drained: true, activeTurnAgents: [] }),
-    puppetToolCall: async () => {
-      commandStarted();
-      await stopUnderWay;
-      process.stdout.write('LATE_COMMAND_ANSWERED\n');
-      return { toolUseId: 'toolu_late', result: { isError: false, data: 'ok' } };
+    puppetToolCall: () => {
+      const call = puppetCall();
+      operatorWork.add(call);
+      return call;
     },
     // As agent-framework's: onTrace returns its listener's unsubscribe, and
     // offTrace removes a listener too. Either detaches it.
@@ -65,18 +83,19 @@ function mockFramework(body: () => Promise<void>) {
       };
     },
     offTrace: () => { traceDetached++; },
-    stop: () => (stopping ??= body()),
+    stop: () => (stopping ??= stopOnce()),
   };
 }
-const framework = mockFramework(async () => {
+const framework = mockFramework(() => {
   stopCalls++;
   detachedAtStop ??= traceDetached;
   stopStarted();
+}, async () => {
   if (mode === 'delayed-failure') await sleep(25);
   if (mode === 'slow') await (control.startsWith('SIGTERM-then-') ? secondSent.then(() => sleep(2000)) : errorDuringStop);
   if (mode === 'failure' || mode === 'delayed-failure') throw failure;
 });
-const switched = mockFramework(async () => {
+const switched = mockFramework(() => {
   switchedStopCalls++;
   switchedDetachedAtStop ??= traceDetached;
 });
@@ -114,13 +133,15 @@ const app = {
 };
 
 async function finish(status: string, error?: unknown): Promise<void> {
-  // A turn of the timers first, so an unhandled rejection the settlement leaves
-  // is reported before the receipt.
+  // Unhandled rejections are reported in the order they're made, so once this
+  // one is, any that the settlement left has been.
   await sleep(20);
+  void Promise.reject(lastRejection);
+  while (!lastReported) await sleep(1);
   process.stdout.write(`TUI_RESULT ${JSON.stringify({
     status, stopCalls, switchedStopCalls, traceDetached, followedAfterStop, detachedAtStop, switchedDetachedAtStop,
     serverStops, activeAfterStop, modulesReadAfterStop, settledBeforeSwitch,
-    destroyed: renderer.isDestroyed, unhandled, originalError: error === failure,
+    destroyed: renderer.isDestroyed, unhandled, ...(status === 'rejected' ? { originalError: error === failure } : {}),
   })}\n`);
   if (status === 'rejected') console.error('Fatal error:', error);
   process.exit(status === 'fulfilled' ? 0 : status === 'rejected' ? 1 : 2);

@@ -1,4 +1,7 @@
 import { describe, test, expect } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { validateRecipe } from '../src/recipe.js';
 
 function recipeWith(cacheKeepalive?: unknown, cacheTtl?: unknown) {
@@ -11,6 +14,45 @@ function recipeWith(cacheKeepalive?: unknown, cacheTtl?: unknown) {
     },
   };
 }
+
+/** The adapter the host builds for an Anthropic agent with these keepalive settings. */
+function hostAdapterFor(cacheKeepalive?: unknown): { adapter: string; on: boolean } {
+  const dir = mkdtempSync(join(tmpdir(), 'keepalive-default-'));
+  try {
+    const { name, agent } = recipeWith(cacheKeepalive);
+    const path = join(dir, 'recipe.json');
+    writeFileSync(path, JSON.stringify({
+      name, agent: { ...agent, name: 'main', provider: 'anthropic', model: 'claude-sonnet-4-5-20250929' }, modules: {}, mcpServers: {},
+    }));
+    const result = Bun.spawnSync([
+      process.execPath, '--preload', resolve(import.meta.dir, 'capture-keepalive-create.preload.ts'),
+      resolve(import.meta.dir, '../src/index.ts'), path,
+    ], {
+      cwd: dir,
+      env: {
+        PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: dir, DATA_DIR: join(dir, 'data'), CONNECTOME_UPDATE_CHECK: '0',
+        ANTHROPIC_API_KEY: 'sk-test-keepalive', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
+      },
+      stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 15_000,
+    });
+    const line = result.stdout.toString().split('\n').find((l) => l.startsWith('KEEPALIVE_CAPTURE='));
+    if (!line) throw new Error(`create() not reached (exit ${result.exitCode}): ${result.stderr}`);
+    return JSON.parse(line.slice('KEEPALIVE_CAPTURE='.length));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('the keepalive of the adapter the host builds', () => {
+  test('is on when the recipe omits cacheKeepalive, or tunes it without enabled', () => {
+    expect(hostAdapterFor()).toEqual({ adapter: 'LoggingAnthropicAdapter', on: true });
+    expect(hostAdapterFor({ maxIdleHours: 12 })).toEqual({ adapter: 'LoggingAnthropicAdapter', on: true });
+  }, 40_000);
+
+  test('is off when the recipe turns it off', () => {
+    expect(hostAdapterFor({ enabled: false })).toEqual({ adapter: 'LoggingAnthropicAdapter', on: false });
+  }, 20_000);
+});
 
 describe('recipe agent.cacheKeepalive validation', () => {
   test('omitting it is valid, and leaves it unset', () => {

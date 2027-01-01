@@ -432,14 +432,15 @@ describe('a file item', () => {
   test("the file's mode is set before its sync, so the sync holds it", () => {
     chmodSync(file, 0o444);
     const events: string[] = [];
+    const isFile = (fd: number) => fs.fstatSync(fd).ino === statSync(file).ino;
     const realFchmod = fs.fchmodSync;
     const realFsync = fs.fsyncSync;
     const chmods = spyOn(fs, 'fchmodSync').mockImplementation(((fd: number, mode: fs.Mode) => {
-      events.push('mode');
+      if (isFile(fd)) events.push('mode');
       realFchmod(fd, mode);
     }) as typeof fs.fchmodSync);
     const syncs = spyOn(fs, 'fsyncSync').mockImplementation(((fd: number) => {
-      events.push('sync');
+      if (isFile(fd)) events.push('sync');
       realFsync(fd);
     }) as typeof fs.fsyncSync);
     try {

@@ -247,6 +247,12 @@ describe('fleet--await', () => {
   const idlesOf = (fleet: FleetModule, name: string) => () => fleet.getChildren().get(name)!.events
     .filter((e) => e.type === 'lifecycle' && (e as { phase?: string }).phase === 'idle').length;
 
+  const started = (fleet: FleetModule, ...names: string[]) => waitFor(
+    () => names.every((name) => fleet.getChildren().get(name)!.events.some((e) => e.type === 'inference:started')),
+    2_000,
+    `${names.join(' and ')} started`,
+  );
+
   test('after a text to a child that has gone idle, waits for the idle that follows it', async () => {
     const fleet = makeFleet();
     await fleet.start({} as unknown as Parameters<typeof fleet.start>[0]);
@@ -472,19 +478,23 @@ describe('fleet--await', () => {
     await launchChild(fleet, 'p', join(tmpDir, 'p'));
     await launchChild(fleet, 'q', join(tmpDir, 'q'));
 
-    const awaitPromise = (async () => {
-      await new Promise((r) => setTimeout(r, 50));
-      return fleet.handleToolCall({
-        id: 'await-both',
-        name: 'await',
-        input: { names: ['p', 'q'], timeoutMs: 5_000 },
-      });
-    })();
+    const pWork = heldUntilReleased('p');
+    const qWork = heldUntilReleased('q');
+    await send(fleet, 'p', pWork.text);
+    await send(fleet, 'q', qWork.text);
 
-    await send(fleet, 'p', 'work');
-    await send(fleet, 'q', 'work');
+    const waiting = fleet.handleToolCall({
+      id: 'await-both',
+      name: 'await',
+      input: { names: ['p', 'q'], timeoutMs: 5_000 },
+    });
+    const settled = settledFlag(waiting);
+    pWork.release();
+    await waitFor(() => idlesOf(fleet, 'p')() === 1, 3_000, 'p idle');
+    expect(settled()).toBe(false);
+    qWork.release();
 
-    const res = await awaitPromise;
+    const res = await waiting;
     expect(res.success).toBe(true);
     const data = res.data as { names: string[]; completed: boolean };
     expect(data.completed).toBe(true);
@@ -499,22 +509,25 @@ describe('fleet--await', () => {
     await launchChild(fleet, 'fast', join(tmpDir, 'fast'));
     await launchChild(fleet, 'slow', join(tmpDir, 'slow'));
 
-    const awaitPromise = (async () => {
-      await new Promise((r) => setTimeout(r, 50));
-      return fleet.handleToolCall({
-        id: 'await-any',
-        name: 'await',
-        input: { names: ['fast', 'slow'], timeoutMs: 5_000, requireAll: false },
-      });
-    })();
+    const fastWork = heldUntilReleased('fast');
+    await send(fleet, 'fast', fastWork.text);
+    await send(fleet, 'slow', heldUntilReleased('slow').text);
 
-    await send(fleet, 'fast', 'quick');
+    const waiting = fleet.handleToolCall({
+      id: 'await-any',
+      name: 'await',
+      input: { names: ['fast', 'slow'], timeoutMs: 5_000, requireAll: false },
+    });
+    const settled = settledFlag(waiting);
+    await started(fleet, 'fast', 'slow');
+    expect(settled()).toBe(false);
+    fastWork.release();
 
-    const res = await awaitPromise;
+    const res = await waiting;
     expect(res.success).toBe(true);
     const data = res.data as { names: string[]; completed: boolean };
     expect(data.completed).toBe(true);
-    expect(data.names).toContain('fast');
+    expect(data.names).toEqual(['fast']);
 
     await fleet.stop();
   }, 15_000);
@@ -561,18 +574,19 @@ describe('fleet--await', () => {
     await fleet.start({} as unknown as Parameters<typeof fleet.start>[0]);
     await launchChild(fleet, 'doomed', join(tmpDir, 'doomed'));
 
-    const awaitPromise = (async () => {
-      await new Promise((r) => setTimeout(r, 50));
-      return fleet.handleToolCall({
-        id: 'await-crash',
-        name: 'await',
-        input: { names: ['doomed'], timeoutMs: 5_000 },
-      });
-    })();
+    await send(fleet, 'doomed', heldUntilReleased('doomed').text);
 
+    const waiting = fleet.handleToolCall({
+      id: 'await-crash',
+      name: 'await',
+      input: { names: ['doomed'], timeoutMs: 5_000 },
+    });
+    const settled = settledFlag(waiting);
+    await started(fleet, 'doomed');
+    expect(settled()).toBe(false);
     await command(fleet, 'doomed', '/crash');
 
-    const res = await awaitPromise;
+    const res = await waiting;
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/crashed|exited/);
 
