@@ -592,8 +592,19 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['{record}'],
   },
   newTopicRecord: {
-    text: ' Your timeline record is all that the next window shows of this topic, so a later question about it must find its way from there. ' +
-      'Where the topic began before this stretch, say in the record in a few words what the record before it holds of the topic.',
+    text: ' Your timeline record is all that the next window shows of this topic, so a later question about it must find its way from there.',
+  },
+  // Where the record before this stretch was shown above, or there is none.
+  newTopicBefore: {
+    text: ' Where the topic began before this stretch, say in the record in a few words what the record before it holds of the topic.',
+  },
+  // Where an earlier Review of the same window left a record that has opened no window yet.
+  newTopicEarlier: {
+    text: 'An earlier Review read the first part of this same window, and its record is below. It was to open your next window, and yours ' +
+      'opens it instead. So this record covers more than your stretch: begin it with what the earlier one holds of this topic, ' +
+      'in a few words, and go on with your stretch.\n<earlier_record>\n{record}\n</earlier_record>',
+    vars: ['record'],
+    required: ['{record}'],
   },
   newTopicWords: {
     text: 'With the command they wrote the words below. They belong to the conversation and open your next window word for word. ' +

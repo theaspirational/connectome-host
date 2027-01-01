@@ -253,6 +253,80 @@ describe('/newtopic', () => {
     expect(review).toContain('say in the record in a few words what the record before it holds of the topic');
   });
 
+  test('an earlier Review of the same window left a record that opened no window yet: it is given to this Review, to begin its own with', async () => {
+    const { h } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    h.scripted.reviews.push(noChange('Decided: EARLIER-RECORD.\nOpen: nothing.\nLast: told.'));
+    await h.strategy.triggerMemoryReview();
+    // A row that the agent was sent after that Review began, as a turn beside it leaves one.
+    h.cm.presentRows([h.cm.addMessage('User', text('THREE: said beside it.'))]);
+    h.scripted.reviews.push(noChange(RECORD));
+    expect(await command(h, '/newtopic')).toContain('The old topic is in memory.');
+    const review = said(h.requests('review')[1]!);
+    expect(review).toMatch(/An earlier Review read the first part of this same window.*<earlier_record>.*EARLIER-RECORD.*<\/earlier_record>/u);
+    expect(review).not.toContain('what the record before it holds of the topic');
+    await h.turn('FOUR: something else.');
+    expect(last(h)).toContain('RECORD-OLD');
+    expect(last(h)).not.toContain('THREE: ');
+  });
+
+  test('a stop in the middle of the Review, then more talk: the last turns are kept as after any Review', async () => {
+    const { h, reopen } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    const slow = held(noChange(RECORD));
+    h.scripted.reviews.push(slow.reply);
+    const answer = command(h, '/newtopic');
+    await until(slow.asked, 'the Review was not sent');
+    const opening = reopen(h);
+    await answer;
+    const again = await opening;
+    expect(again.state().v1NewTopic).toBeNumber();
+    await topic(again, 'THREE');
+    expect(again.state().v1NewTopic).toBeUndefined();
+  });
+
+  test('a branch move while the command waits is told as one', async () => {
+    const { h } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    const back = h.cm.getAllMessages().filter((m) => m.participant === 'PilotAgent')[0]!;
+    const open = h.coordinator.privateMainRoundOpener!;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => {
+      await h.fw.rollbackToMessage('PilotAgent', { messageId: back.id });
+      return open(...args);
+    } });
+    const answer = await command(h, '/newtopic WORDS');
+    expect(answer).toContain('the conversation moved to another branch meanwhile.\nNothing is lost: your words stay on the branch where they were written. Run /newtopic again on this branch');
+    expect(answer).not.toContain('same window');
+    expect(h.requests('review')).toHaveLength(0);
+  });
+
+  test('a last step that is not complete is named', async () => {
+    const { h } = await scene();
+    await topic(h, 'ONE');
+    h.cm.presentRows([h.cm.addMessage('PilotAgent', [{ type: 'tool_use', id: 'toolu_open', name: 'memory--okfy_query', input: {} }])]);
+    expect(await command(h, '/newtopic')).toContain('the last step of the conversation is not complete');
+  });
+
+  test('a full window whose Review fails takes the topic out first: told as a topic without a record', async () => {
+    const { h } = await scene({ nativeReview: { v1CarryTurnsPercent: undefined } });
+    await topic(h, 'ALPHA', 'BETA');
+    const inner = h.strategy as unknown as { state: Record<string, unknown>; endingTopic: unknown };
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    const open = h.coordinator.privateMainRoundOpener!;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => {
+      // As a pressure episode leaves it: a gap through the topic, and the window after it.
+      h.cm.addMessage('User', text('NEW: a long message.'));
+      const first = h.cm.getAllMessages()[0]!.sequence;
+      inner.state = { ...inner.state, anchor: h.row('NEW: ')!.sequence,
+        v1Gaps: [{ fromSequence: first, throughSequence: through, at: '2027-01-01T00:00:00.000Z', reason: 'review-failed', cause: 'x', attempts: 3 }] };
+      return open(...args);
+    } });
+    const answer = await command(h, '/newtopic');
+    expect(answer).toContain('not written into memory: the window was full first');
+    expect(answer).toContain('Nothing is lost: its messages stay in the history.');
+    expect(answer).not.toContain('there is nothing to write');
+  });
+
   test('words cut for the Review are never cut within a character', () => {
     const lines = newTopicLines({ words: 'a'.repeat(1_999) + '\u{1F33F}' + 'b'.repeat(10) }, false, DEFAULT_REVIEW_PROMPTS).join('');
     expect(lines).toContain('a [...]');

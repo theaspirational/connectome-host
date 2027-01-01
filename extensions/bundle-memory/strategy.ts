@@ -91,7 +91,7 @@ import {
 } from './types.js';
 import { pastHardLimit, pauseStart, softLimitUnder } from './context-limits.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
-import { isTopicWords, notStartedText, topicEndedLines, topicStaysLines, topicWordsOf, validNewTopic, type ReviewedTopic } from './new-topic.js';
+import { isTopicWords, notStartedText, topicEndedLines, topicGapLines, topicMovedLines, topicStaysLines, topicWordsOf, validNewTopic, type ReviewedTopic } from './new-topic.js';
 import type { EndedTopic, TopicEnd } from './host-api.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
@@ -175,10 +175,10 @@ import { RECORD_OVER_CEILING, RECORD_SOURCE_UNREAD, recordOnlyOpening, recordOnl
 
 type ReviewMode = 'overflow' | 'native' | 'late';
 
-/** `/newtopic`: the pause before its Review asks again, and how often it does: while a turn is alive, while an assessment of the Host's
- *  own holds the slot, and after a start that came to nothing. */
+/** `/newtopic`: the pause before its Review asks again; how long it waits for turns that are alive; and how often it asks while an
+ *  assessment of the Host's own holds the slot, and after a start that came to nothing. */
 const TOPIC_START_POLL_MS = 50;
-const TOPIC_TURN_TRIES = 36_000;
+const TOPIC_TURN_WAIT_MS = 600_000;
 const TOPIC_START_TRIES = 600;
 const TOPIC_DECLINED_TRIES = 3;
 /** gitPublication: a Review's writes went out and no answer came. The Host settles them (releasePublications), and credits the Review they prove. */
@@ -4198,7 +4198,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const pressureView = pressureThrough !== undefined;
     if (pressureView) {
       view = this.planV1PressureView(ctx, gate, pressureThrough);
-      if (!view) return { due: false };
+      if (!view) {
+        if (this.endingTopic) record({ due: false, reason: 'not-eligible' });
+        return { due: false };
+      }
     }
 
     // v1 window: pin the version of the span the ordinary request is about to
@@ -7491,11 +7494,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
     let stored = false;
     const stays = (failed: string, unsettled = false): TopicEnd =>
       ({ failed: failed.slice(0, 400).replace(/[.\s]+$/, '') + '.', lines: besideSummaries ? [] : topicStaysLines(words === undefined ? null : stored, unsettled) });
-    if (this.endingTopic) return stays('another /newtopic is still at work');
+    if (this.endingTopic) {
+      const end = stays('another /newtopic is still at work');
+      return besideSummaries ? { ...end, lines: [`The topic was not reset${words !== undefined ? ', and your words were not stored' : ''}.`] } : end;
+    }
     const refusal = this.topicRefusal();
     if (refusal !== null && !besideSummaries) return stays(refusal);
     try {
       const { branch } = this;
+      const { anchor } = this.state;
       const last = this.v1TopicEnd(besideSummaries);
       const { through } = last;
       this.endingTopic = { through };
@@ -7505,6 +7512,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       } else {
         if (words !== undefined && topic.store) {
           topic.store();
+          stored = true;
           // On the disk before the Review, which can take minutes.
           this.store!.sync();
         }
@@ -7516,25 +7524,39 @@ export class BundleMemoryStrategy implements ContextStrategy {
         return { lines: besideSummaries ? lines.slice(0, 1) : lines };
       };
       const pause = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, TOPIC_START_POLL_MS));
-      for (let turns = 0, starts = 0, declined = 0; ;) {
+      let waited: number | undefined;
+      for (let starts = 0, declined = 0, looked = false; ;) {
         while (this.activeReviewPromise) await this.activeReviewPromise;
-        // What already stands against a write stops it here, before a Review is paid for.
-        if (this.coordinator.publications) await this.releasePublications();
-        if (this.activeReviewPromise) continue;
-        if (this.detached || this.branch !== branch) return stays('the host is stopping, or the conversation moved to another branch');
+        if (this.detached) return stays('the host is stopping');
+        if (this.branch !== branch) {
+          return { ...stays('the conversation moved to another branch meanwhile'),
+            lines: besideSummaries ? [] : topicMovedLines(words !== undefined) };
+        }
         const ctx = this.lastStrategyCtx;
         const refused = this.topicRefusal();
         if (refused !== null || !ctx) return stays(refused ?? notStartedText(undefined));
         // A message that came before the Review holds the turns is answered in the old window, or its turn waits for a full one's Review.
         if (this.coordinator.isTurnActiveOrParked() || this.admissionPressure) {
-          if (++turns > TOPIC_TURN_TRIES) return stays('the agent has been at work the whole time since. Run the command once it has ended');
+          waited ??= performance.now();
+          if (performance.now() - waited > TOPIC_TURN_WAIT_MS) return stays('the agent has been at work the whole time since. Run the command once it has ended');
           await pause();
           continue;
         }
+        waited = undefined;
+        // What already stands against a write stops it here, before a Review is paid for. After that the Host looks in its own time.
+        if (this.coordinator.publications && (!looked || this.publicationLookDue())) {
+          if (looked) await pause();
+          looked = true;
+          await this.releasePublications();
+          continue;
+        }
         const settled = this.v1LetKeptTurnsGo(ctx, through);
+        if (settled?.what === 'moved-on' && (this.state.v1Gaps ?? []).some((gap) => gap.throughSequence >= anchor && gap.fromSequence <= through)) {
+          return { failed: 'the window was full first, and the Memory Review that makes room did not succeed.', lines: besideSummaries ? [] : topicGapLines() };
+        }
         if (settled) return ended(settled.what, settled.record);
         const halted = this.coordinator.getUnreconciledWrite();
-        if (halted) return this.coordinator.publications ? stays(TOPIC_WRITES_UNSETTLED, true) : stays(`writes to the memory are stopped: ${this.reviewStopText(halted)}`);
+        if (halted) return stays(this.coordinator.publications ? TOPIC_WRITES_UNSETTLED : `writes to the memory are stopped: ${this.reviewStopText(halted)}`);
         const assessed = this.lastNativeAssessment;
         let begun = false;
         const native = await this.startNativeReview(ctx, true, false, 'manual', { ...(words !== undefined ? { words } : {}), begun: () => { begun = true; } });
@@ -7551,7 +7573,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         const outcome = await native.started;
         if (!outcome.ok && outcome.writeOutcome === 'unknown') return this.coordinator.publications ? stays(TOPIC_WRITES_UNSETTLED, true) : stays(outcome.reason);
         if (!outcome.ok) {
-          // One that a stop or a hold of the Host's ended was not refused: where nothing new is said, the Review after the restart still ends the topic.
+          // One that a stop ended was not refused: where nobody writes before the next Review, that one still ends the topic (select).
           if (outcome.withdrawn !== true) this.v1TopicGoesOn();
           return stays(begun ? outcome.reason : `a Memory Review cannot start now: ${outcome.reason}`);
         }
@@ -7614,7 +7636,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
         throw err;
       }
     }
-    return { ...pass, needWake: false, newTopic: { ...(words !== undefined ? { words } : {}) } };
+    // A Review of this same window went before, and its record still waits to open the next one: this one's opens it instead.
+    const { v1WindowMove: owed, anchor } = this.state;
+    const earlier = owed && owed.throughSequence >= anchor ? owed.handoff : undefined;
+    return { ...pass, needWake: false, newTopic: { ...(words !== undefined ? { words } : {}), ...(earlier !== undefined ? { earlier } : {}) } };
   }
 
   /** The Review of the topic failed and wrote nothing that can still arrive: a later one that ends at the same row keeps turns as ever. */
@@ -7644,7 +7669,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * next window was to keep, or that this one opened with, are let go, and the record that covers them opens the next one. Rows after
    * it stay, also where a Review has read them meanwhile. Null: there is something to review.
    */
-  private v1LetKeptTurnsGo(ctx: StrategyContext, through: Sequence): { what: 'kept-turns' | 'nothing-new'; record: boolean } | null {
+  private v1LetKeptTurnsGo(ctx: StrategyContext, through: Sequence): { what: 'kept-turns' | 'nothing-new' | 'moved-on'; record: boolean } | null {
     const { rows, units, kind } = this.v1TurnUnits(ctx.messageStore);
     const prev = this.state;
     if (units.some((unit, i) => unit.endSeq > prev.reviewedThroughSequence && unit.startSeq <= through && kind(i) !== 'aside' &&
@@ -7652,7 +7677,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const { v1WindowMove: owed, v1Handoff: opening, v1CarriedThrough: kept } = prev;
     const opened = opening != null && opening.anchor === prev.anchor ? opening : undefined;
     // The window has moved past the topic meanwhile.
-    if (prev.anchor > through) return { what: opened ? 'kept-turns' : 'nothing-new', record: opened !== undefined };
+    if (prev.anchor > through) return { what: through > 0 ? 'moved-on' : 'nothing-new', record: opened !== undefined };
     let move: PersistedV1WindowMove;
     if (owed && owed.throughSequence >= prev.anchor) {
       move = owed;
@@ -9614,6 +9639,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!dryRun) {
       this.lastUsableBudget = usableBudget;
       this.lastActivityAt = this.now();
+      // The conversation goes on after a /newtopic that ended nothing. Unless its writes may have arrived: then their credit ends the topic.
+      if (this.state.v1NewTopic !== undefined && !this.endingTopic && !this.activeReviewPromise && !this.coordinator.hasUnreconciledWrite()) {
+        this.state = { ...this.state, v1NewTopic: undefined };
+      }
     }
     const limitNow = this.v1PastState() === 'going' ? this.admissionPressure?.limit ?? this.coordinator.getConfiguredContextLimitTokens() : null;
     const past = limitNow === null ? null : pastHardLimit(this.coordinator.contextLimits, limitNow);

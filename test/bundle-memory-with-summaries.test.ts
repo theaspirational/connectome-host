@@ -333,7 +333,8 @@ describe('an agent that must go on', () => {
     Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => { await gate; return open(...args); } });
     const first = handleCommand('/newtopic The harbor next.', app).asyncWork!;
     const second = (await handleCommand('/newtopic Something else.', app).asyncWork!).lines.map((l) => l.text);
-    expect(second).toEqual(['The old topic was not written into memory: another /newtopic is still at work.']);
+    expect(second).toEqual(['The old topic was not written into memory: another /newtopic is still at work.',
+      'The topic was not reset, and your words were not stored.']);
     const asked = said(await h.turn('MEANWHILE?', false));
     expect(asked).toContain('The harbor next.');
     release();

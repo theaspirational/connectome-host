@@ -3,7 +3,7 @@
   `nativeReview.v1CarryTurnsPercent`; the Host asks for no wake after it. Until now the command refused, as only
   context-manager's own strategy could reset its window.
 - **bundle-memory:** `/newtopic <text>`: the text is stored at once as the first row of the new topic and opens the new window;
-  the Review is told it too (new texts `prompts.newTopic`, `prompts.newTopicRecord` and `prompts.newTopicWords`). What is
+  the Review is told it too (new texts `prompts.newTopic` and those whose names begin so). What is
   written while the Review runs or before it starts stays in the new window. A Review that fails cuts nothing: the window goes
   on whole, and the command given again ends the same topic, with the same text. A Review that runs already is waited for,
   and where nothing new was said since the last one, no Review is made and the kept turns are let go.

@@ -65,7 +65,7 @@ test('while writes are stopped it says so and pays for no Review; afterwards it 
   const end = await h.coordinator.endTopic!(words(h, 'WORDS of the command'));
   expect(end.failed).toStartWith('it is not known yet whether the last writes');
   expect(end.lines[0]).toContain('and your words are in it');
-  expect(end.lines[1]).toContain('the topic ends by itself');
+  expect(end.lines[1]).toStartWith('Run /newtopic again');
   expect(h.adapter.reviews).toBe(rounds);
   await settles(h);
   await quiet(h);
@@ -74,4 +74,23 @@ test('while writes are stopped it says so and pays for no Review; afterwards it 
   expect((await h.coordinator.endTopic!({})).failed).toBeUndefined();
   await h.say('FOUR: something else.');
   expect([last(h).includes('RECORD-TWO'), last(h).includes('THREE: ')]).toEqual([true, false]);
+}, 60_000);
+
+test('while a turn is alive it only waits: the memory is not looked at again and again', async () => {
+  const h = await boot(FILES);
+  await talk(h);
+  let alive = true;
+  let looks = 0;
+  const { isTurnActiveOrParked } = h.coordinator;
+  h.coordinator.isTurnActiveOrParked = () => alive || isTurnActiveOrParked.call(h.coordinator);
+  const inner = h.strategy as unknown as { releasePublications(): Promise<void> };
+  const release = inner.releasePublications.bind(h.strategy);
+  inner.releasePublications = () => { looks++; return release(); };
+  writes(h, 'RECORD-ONE', 'notes/a');
+  const end = h.coordinator.endTopic!({});
+  await Bun.sleep(400);
+  expect(looks).toBe(0);
+  alive = false;
+  expect((await end).failed).toBeUndefined();
+  expect(looks).toBeLessThan(5);
 }, 60_000);

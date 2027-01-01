@@ -16,6 +16,8 @@ import type { ReviewPrompts } from './review-prompts.js';
 /** The topic that a Review ends (NativeReviewPassOptions.newTopic). */
 export interface ReviewedTopic {
   words?: string;
+  /** The record that an earlier Review of the same window left, which has opened no window yet. */
+  earlier?: string;
 }
 
 /** What of the words a Review's opening message holds. The whole of them opens the next window. */
@@ -25,7 +27,8 @@ const MAX_REVIEW_WORDS = 2_000;
 export function newTopicLines(topic: ReviewedTopic, record: boolean, p: ReviewPrompts): string[] {
   const words = topic.words?.trim();
   return [
-    p.text('newTopic', { record: record ? p.text('newTopicRecord') : '' }),
+    p.text('newTopic', { record: !record ? '' : p.text('newTopicRecord') + (topic.earlier === undefined ? p.text('newTopicBefore') : '') }),
+    ...(record && topic.earlier !== undefined ? [p.text('newTopicEarlier', { record: topic.earlier })] : []),
     // A cut never leaves half of a character.
     ...(words ? [p.text('newTopicWords', { words: words.length > MAX_REVIEW_WORDS
       ? `${words.slice(0, MAX_REVIEW_WORDS).replace(/[\uD800-\uDBFF]$/, '')} [...]` : words })] : []),
@@ -54,7 +57,8 @@ export function notStartedText(code: string | undefined): string {
 }
 
 /** What the operator is told once the topic has ended. `opens`: what stands at the start of the next window. */
-export function topicEndedLines(what: 'reviewed' | 'kept-turns' | 'nothing-new', opens: { record: boolean; words: boolean }, writes = ''): string[] {
+export function topicEndedLines(what: 'reviewed' | 'kept-turns' | 'nothing-new' | 'moved-on', opens: { record: boolean; words: boolean }, writes = ''): string[] {
+  if (what === 'moved-on') return ['The old topic is in memory already, and the window has moved on from it.'];
   const start = [...(opens.record ? ['the Timeline record of the old topic'] : []), ...(opens.words ? ['your words'] : [])];
   return [
     what === 'reviewed' ? `The old topic is in memory${writes ? ` (${writes})` : ''}.`
@@ -77,6 +81,13 @@ export function topicStaysLines(stored: boolean | null, unsettled = false): stri
       : `${again}: a later Memory Review covers all of it.`,
   ];
 }
+
+/** Said where the window moved past the old topic as a recorded gap. */
+export const topicGapLines = (): string[] => ['Nothing is lost: its messages stay in the history. The new window has begun after them, without a record of them.'];
+
+/** Said where the conversation moved to another branch meanwhile. */
+export const topicMovedLines = (words: boolean): string[] =>
+  [`Nothing is lost${words ? ': your words stay on the branch where they were written' : ''}. Run /newtopic again on this branch to end its topic.`];
 
 /** The state's `v1NewTopic`: the last row of a topic that `/newtopic` ended. */
 export const validNewTopic = (value: unknown, currentSequence: Sequence): boolean =>
