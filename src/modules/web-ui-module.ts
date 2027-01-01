@@ -451,6 +451,8 @@ interface SharedServerState {
   treeAggregator: FleetTreeAggregator | null;
   fleetEventDetacher: (() => void) | null;
   messageListenerDetacher: (() => void) | null;
+  /** Sends the long message whose shards that listener is holding, if any. */
+  flushHeldRun: (() => void) | null;
   childRecipeCache: Map<string, { name: string; description?: string; version?: string; agentModel?: string }>;
   autoStartRecords: Promise<void> | null;
   bindGeneration: number;
@@ -562,6 +564,7 @@ export class WebUiModule implements Module {
       treeAggregator: null,
       fleetEventDetacher: null,
       messageListenerDetacher: null,
+      flushHeldRun: null,
     };
     const observers = state.observers;
     observers?.start(() => {
@@ -690,21 +693,56 @@ export class WebUiModule implements Module {
     // pushes follow the message store, which hears every message.
     const cm0 = app.framework.getAllAgents()[0]?.getContextManager() as unknown as WindowCapableCm | undefined;
     if (cm0 && typeof cm0.onMessage === 'function' && typeof cm0.getMessageCount === 'function') {
-      ss.messageListenerDetacher = cm0.onMessage((ev) => {
-        if (ev.type !== 'add' || !ev.message) return;
+      const pushEntry = (entry: WelcomeMessageEntry, totalCount: number): void => {
+        const push: WebUiServerMessage = { type: 'message-appended', entry, totalCount };
+        for (const c of ss.clients.values()) {
+          if (!c.welcomed) continue;
+          if (c.scopes === null) { this.send(c, push); continue; }
+          const filtered = filterEntryForScopes(entry, c.scopes);
+          if (filtered) this.send(c, { ...push, entry: filtered });
+        }
+      };
+      // context-manager appends a long message's shards in one synchronous loop.
+      let run: { messages: MessageLike[]; startIndex: number } | null = null;
+      const flushRun = (): void => {
+        const held = run;
+        run = null;
+        if (!held) return;
         try {
-          const entry = toWireEntry(ev.message as MessageLike, cm0.getMessageCount() - 1);
-          const push: WebUiServerMessage = { type: 'message-appended', entry };
-          for (const c of ss.clients.values()) {
-            if (!c.welcomed) continue;
-            if (c.scopes === null) { this.send(c, push); continue; }
-            const filtered = filterEntryForScopes(entry, c.scopes);
-            if (filtered) this.send(c, { type: 'message-appended', entry: filtered });
+          const entries = coalesceAndFlatten(held.messages, held.startIndex);
+          const end = held.startIndex + held.messages.length;
+          for (const [i, entry] of entries.entries()) pushEntry(entry, entries[i + 1]?.index ?? end);
+        } catch (err) {
+          console.error('[webui] message-appended projection failed:', err);
+        }
+      };
+      const detach = cm0.onMessage((ev) => {
+        if (ev.type !== 'add' || !ev.message) return;
+        // Never let a viewer-side projection error break the store's
+        // listener chain (ContextManager subscribes on the same path).
+        try {
+          const message = ev.message as MessageLike;
+          const index = cm0.getMessageCount() - 1;
+          if (message.bodyGroupId) {
+            if (run) {
+              run.messages.push(message);
+            } else {
+              run = { messages: [message], startIndex: index };
+              queueMicrotask(flushRun);
+            }
+            return;
           }
+          flushRun();
+          pushEntry(toWireEntry(message, index), index + 1);
         } catch (err) {
           console.error('[webui] message-appended projection failed:', err);
         }
       });
+      ss.flushHeldRun = flushRun;
+      ss.messageListenerDetacher = () => {
+        detach();
+        flushRun();
+      };
     }
 
     ss.latestPerAgentCost = this.collectPerAgentCost();
@@ -3291,6 +3329,7 @@ export class WebUiModule implements Module {
   }
 
   private send(client: ClientState, msg: WebUiServerMessage): void {
+    sharedServer?.flushHeldRun?.();
     try {
       client.ws.send(JSON.stringify(msg));
     } catch {

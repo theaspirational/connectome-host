@@ -100,11 +100,12 @@ export function createChat(
     if (row.participant !== 'user') arrived();
   };
 
-  const store = (entry: WelcomeMessageEntry): void => {
+  /** `end`: how many the record holds with `entry` in it. */
+  const store = (entry: WelcomeMessageEntry, end = entry.index + 1): void => {
     if (entry.id && known.has(entry.id)) return;
     if (entry.id) known.add(entry.id);
     change((list) => rules.settle(list, entryToMessage(entry)));
-    setHistory((prev) => prev ? { ...prev, totalCount: Math.max(prev.totalCount, entry.index + 1) } : prev);
+    setHistory((prev) => prev ? { ...prev, totalCount: Math.max(prev.totalCount, end) } : prev);
     if (!hostNote(entry)) arrived();
   };
 

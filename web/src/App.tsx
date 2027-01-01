@@ -1575,7 +1575,7 @@ function streamHint(src: StreamSource): string | undefined {
 
 interface HandlerHooks {
   applyWelcome: (w: WelcomeMessage) => void;
-  applyAppended: (entry: WelcomeMessageEntry) => void;
+  applyAppended: (entry: WelcomeMessageEntry, totalCount: number | undefined) => void;
   applyHistoryPage: (msg: HistoryPageMessage) => void;
   appendMessage: (msg: Omit<Message, 'id'>) => void;
   setUsage: (u: TokenUsage) => void;
@@ -1653,7 +1653,7 @@ function handleServerMessage(
       hooks.setOperatorLog(msg.entries, msg.path);
       return;
     case 'message-appended':
-      hooks.applyAppended(msg.entry);
+      hooks.applyAppended(msg.entry, msg.totalCount);
       return;
     case 'history-page':
       hooks.applyHistoryPage(msg);

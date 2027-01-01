@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createChat, createChildChat, type Chat, type ChildChat } from '../web/src/chat.js';
 import { commandRow, entryToMessage, takeWelcome } from '../web/src/transcript.js';
+import { toWireEntry } from '../src/web/history.js';
 import type { FleetChildWire, WelcomeMessageEntry } from '../src/web/protocol.js';
 
 type Sent = Record<string, any>;
@@ -626,6 +627,38 @@ describe("the parent's chat, whose rows go by the base's rules", () => {
     parent.live.appendStreamToken('In short');
     parent.store(row(2, 'assistant', 'In short: yes'));
     expect(texts(parent)).toEqual(['user: ONE', 'assistant: I', 'user: TWO', 'assistant: In short: yes']);
+  });
+
+  describe('a message that the host sends back cut (#345)', () => {
+    const storedAs = (index: number, text: string): WelcomeMessageEntry =>
+      toWireEntry({ id: `r${index}`, participant: 'user', content: [{ type: 'text', text }] }, index);
+
+    test.each([0, 1, 2, 3])('takes the place of the row it was sent as, with %i bytes of an emoji before the cut', (bytes) => {
+      const text = `${'c'.repeat(64 * 1024 - bytes)}😀 and on`;
+      const parent = parentWith(row(0, 'user', 'q'));
+      parent.append({ participant: 'user', text });
+      parent.store(storedAs(1, text));
+      expect(parent.rows.map((m) => m.storeId)).toEqual(['r0', 'r1']);
+      expect(parent.rows[1]!.text).toBe('c'.repeat(64 * 1024 - bytes));
+    });
+
+    test('sent again after an error, takes the place of the later row', () => {
+      const text = 'c'.repeat(70_000);
+      const parent = parentWith();
+      parent.append({ participant: 'user', text });
+      parent.append({ participant: 'system', text: 'Error: not sent' });
+      parent.append({ participant: 'user', text });
+      parent.store(storedAs(0, text));
+      expect(parent.rows.map((m) => m.storeId)).toEqual([undefined, undefined, 'r0']);
+    });
+
+    test("doesn't take the place of a row that says something else, nor does one sent whole of a longer row", () => {
+      const parent = parentWith();
+      parent.append({ participant: 'user', text: 'hello there' });
+      parent.store(storedAs(0, 'c'.repeat(70_000)));
+      parent.store(storedAs(1, 'hello'));
+      expect(parent.rows.map((m) => m.storeId)).toEqual([undefined, 'r0', 'r1']);
+    });
   });
 
   test('the note of a message to a child stands above a reply under way, which goes on', () => {

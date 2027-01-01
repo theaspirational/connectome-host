@@ -124,9 +124,12 @@ export const parentRules: RowRules = {
       return;
     }
     if (incoming.participant === 'user') {
+      // The host cuts a long text, so what was sent starts with it.
+      const cut = incoming.blocks?.some((b) => b.kind === 'text' && b.truncated);
       for (let i = rows.length - 1; i >= Math.max(0, rows.length - 3); i--) {
         const m = rows[i]!;
-        if (m.participant === 'user' && m.storeId === undefined && m.text === incoming.text) {
+        if (m.participant === 'user' && m.storeId === undefined
+          && (m.text === incoming.text || (cut && m.text.startsWith(incoming.text)))) {
           rows[i] = incoming;
           return;
         }

@@ -40,6 +40,9 @@ export interface MessageLike {
   shardIndex?: number;
 }
 
+/** Where a block is stored: its message, and its index in that one's content. */
+interface BlockOrigin { id: string | undefined; index: number }
+
 const TEXT_CAP = 64 * 1024;
 const THINKING_CAP = 32 * 1024;
 const TOOL_INPUT_CAP = 16 * 1024;
@@ -53,16 +56,21 @@ function capText(s: string, cap: number): { text: string; truncated?: boolean } 
 export function toWireEntry(
   msg: MessageLike,
   index: number,
-  opts: { storedBlockIndices?: boolean } = {},
+  /** For a coalesced shard run: where each merged block is stored, since
+   *  its index in the merged content names no stored message. */
+  opts: { origin?: (blockIndex: number) => BlockOrigin | undefined } = {},
 ): WelcomeMessageEntry {
   const blocks: MessageBlock[] = [];
   const textParts: string[] = [];
   let toolResults = 0;
   let conversational = 0;
-  const mediaRef = (blockPath: string, mediaType: string): string | undefined =>
-    opts.storedBlockIndices !== false && typeof msg.id === 'string' && msg.id.length > 0 && mediaType.startsWith('image/')
-      ? `${encodeURIComponent(msg.id)}/${blockPath}`
+  const mediaRef = (bi: number, inner: string, mediaType: string): string | undefined => {
+    if (!mediaType.startsWith('image/')) return undefined;
+    const at: BlockOrigin | undefined = opts.origin ? opts.origin(bi) : { id: msg.id, index: bi };
+    return at && typeof at.id === 'string' && at.id.length > 0
+      ? `${encodeURIComponent(at.id)}/${at.index}${inner}`
       : undefined;
+  };
 
   for (const [bi, block] of msg.content.entries()) {
     const b = block as {
@@ -126,7 +134,7 @@ export function toWireEntry(
                 : ib?.type === 'blob_ref' && typeof ib.ref?.mediaType === 'string' ? ib.ref.mediaType
                 : null;
               if (!mt || !mt.startsWith('image/')) continue;
-              const ref = mediaRef(`${bi}.${ii}`, mt);
+              const ref = mediaRef(bi, `.${ii}`, mt);
               blocks.push({ kind: 'media', mediaType: mt, ...(ref ? { ref } : {}), toolUseId: b.toolUseId });
             }
           }
@@ -140,13 +148,13 @@ export function toWireEntry(
           typeof b.source?.mediaType === 'string' ? b.source.mediaType
           : typeof b.mediaType === 'string' ? b.mediaType
           : b.type;
-        const ref = b.type === 'image' ? mediaRef(String(bi), mediaType) : undefined;
+        const ref = b.type === 'image' ? mediaRef(bi, '', mediaType) : undefined;
         blocks.push({ kind: 'media', mediaType, ...(ref ? { ref } : {}) });
         break;
       }
       case 'blob_ref': {
         const mediaType = typeof b.ref?.mediaType === 'string' ? b.ref.mediaType : 'blob';
-        const ref = mediaRef(String(bi), mediaType);
+        const ref = mediaRef(bi, '', mediaType);
         blocks.push({ kind: 'media', mediaType, ...(ref ? { ref } : {}) });
         break;
       }
@@ -215,18 +223,22 @@ export function coalesceAndFlatten(messages: readonly MessageLike[], startIndex:
     // context-manager's shards are substrings of one body that join back with
     // no separator, so their text is merged without one.
     const mergedContent: unknown[] = [];
-    for (const blk of shards.flatMap((s) => [...s.content])) {
-      const prev = mergedContent[mergedContent.length - 1] as { type?: string; text?: string } | undefined;
-      const cur = blk as { type?: string; text?: unknown };
-      if (prev?.type === 'text' && cur.type === 'text'
-          && typeof prev.text === 'string' && typeof cur.text === 'string') {
-        mergedContent[mergedContent.length - 1] = { type: 'text', text: prev.text + cur.text };
-      } else {
-        mergedContent.push(blk);
+    const origins: BlockOrigin[] = [];
+    for (const shard of shards) {
+      for (const [si, blk] of shard.content.entries()) {
+        const prev = mergedContent[mergedContent.length - 1] as { type?: string; text?: string } | undefined;
+        const cur = blk as { type?: string; text?: unknown };
+        if (prev?.type === 'text' && cur.type === 'text'
+            && typeof prev.text === 'string' && typeof cur.text === 'string') {
+          mergedContent[mergedContent.length - 1] = { type: 'text', text: prev.text + cur.text };
+        } else {
+          mergedContent.push(blk);
+          origins.push({ id: shard.id, index: si });
+        }
       }
     }
     const merged: MessageLike = { ...shards[0]!, content: mergedContent };
-    out.push(toWireEntry(merged, startIndex + runStart, { storedBlockIndices: false }));
+    out.push(toWireEntry(merged, startIndex + runStart, { origin: (bi) => origins[bi] }));
   }
   return out;
 }

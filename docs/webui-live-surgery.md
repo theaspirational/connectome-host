@@ -75,8 +75,8 @@ for an image nested in a tool result (read_image, cameras, screenshots).
 The endpoint resolves that one message's blobs and streams bytes
 (`image/*` only, `nosniff`, sandboxed CSP; observer sessions need the
 `messages` scope; `?agent=<name>` picks a non-root agent; `?scope=<child>`
-proxies to a fleet child via the `media` panel op). Coalesced shard runs carry
-no refs (their block indices are synthetic) and keep the type chip.
+proxies to a fleet child via the `media` panel op). In a coalesced
+shard run, each ref names the shard that holds the image.
 
 The Context document already receives the compiled request with base64
 inline (it *is* what the model sees), so it renders those directly; the

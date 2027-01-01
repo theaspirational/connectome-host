@@ -733,6 +733,9 @@ export interface HistoryPageMessage {
 export interface MessageAppendedMessage {
   type: 'message-appended';
   entry: WelcomeMessageEntry;
+  /** Store size with the message in it. A long message can take several
+   *  slots, of which `entry.index` is the first. Absent on older hosts. */
+  totalCount?: number;
 }
 
 /** Server-side error response. Non-fatal; the client stays connected,
