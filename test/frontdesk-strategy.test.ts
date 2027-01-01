@@ -1,10 +1,19 @@
 import { describe, test, expect } from 'bun:test';
 import type {
+  ContextStrategy,
   MessageStoreView,
   StoredMessage,
   ContextEntry,
 } from '@animalabs/context-manager';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContextManager } from '@animalabs/context-manager';
+import type { ModuleContext, Module } from '@animalabs/agent-framework';
+import { buildFrameworkStrategy } from '../src/framework-strategy.js';
+import { validateRecipe } from '../src/recipe.js';
 import { FrontdeskStrategy } from '../src/strategies/frontdesk-strategy.js';
+import { bootPresentedHost, modelOf, until } from './presented-host.js';
 
 let idCounter = 0;
 function msg(
@@ -176,6 +185,92 @@ describe('provenance wrapping', () => {
     const given = structuredClone(entry);
     expect(s.pub_wrapProvenance(entry, store)).toEqual(given);
   });
+});
+
+describe('a message injected mid-turn (renderAsNewest)', () => {
+  const zulip = {
+    serverId: 'zulip', channelId: 'zulip:general', topic: 'deploys',
+    author: { name: 'Ada' }, messageId: '123', timestamp: '2026-04-17T21:00:00Z',
+  };
+  const HEADER = '[zulip · #general · topic "deploys" · @Ada · 21:00 · msg 123]\n';
+  const strategyOf = (strategy: Record<string, unknown> = {}) => buildFrameworkStrategy(
+    validateRecipe({ name: 'desk', agent: { name: 'desk', systemPrompt: 's', strategy: { type: 'frontdesk', ...strategy } } }),
+    modelOf('desk'), 'UTC',
+  );
+  const text = (value: string) => ({ type: 'text', text: value });
+  const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'iVBORw0KGgo=' } };
+  const long = Array.from({ length: 1500 }, (_, i) => `line ${i} of the log.`).join('\n');
+
+  async function withManager(strategy: ContextStrategy, run: (manager: ContextManager) => unknown): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), 'frontdesk-render-'));
+    try {
+      const manager = await ContextManager.open({ path: join(dir, 'store'), strategy });
+      try { await run(manager); } finally { manager.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+
+  for (const adaptiveResolution of [true, false]) {
+    test(`renders as the next compile sends it, adaptive resolution ${adaptiveResolution ? 'on' : 'off'}`, async () => {
+      await withManager(strategyOf({ adaptiveResolution }), async (manager) => {
+        const bodies: Array<[content: unknown[], metadata: Record<string, unknown>, starts: string]> = [
+          [[text('the deploy is done')], zulip, `${HEADER}the deploy is done`],
+          [[image], zulip, HEADER],
+          [[text(long)], zulip, `${HEADER}line 0 `],
+          [[text('[Ada] already named')], { ...zulip, attributed: true }, '[Ada] already named'],
+          [[text('typed here')], {}, 'typed here'],
+        ];
+        const ids = bodies.map(([content, metadata]) => manager.addMessage('User', content as never, metadata));
+        // Only a body stored in shards has more rows than messages.
+        expect(manager.getAllMessages().length > bodies.length).toBe(adaptiveResolution);
+
+        const rendered = manager.renderAsNewest(ids)!;
+        bodies.forEach(([, , starts], i) => {
+          expect((rendered[i]![0] as { text: string }).text).toStartWith(starts);
+        });
+        const compiled = await manager.compile({ maxTokens: 200_000, reserveForResponse: 0 });
+        expect(rendered).toEqual(compiled.messages.map((m) => m.content));
+      });
+    });
+  }
+
+  test('an id the view leaves out stays null', async () => {
+    const s = makeStrategy();
+    const shown = msg('User', 'hello', zulip);
+    const hidden = msg('User', 'left out', zulip);
+    const store: MessageStoreView = { ...makeStore([shown]), get: (id) => [shown, hidden].find((m) => m.id === id) ?? null };
+    await withManager(s, () => {
+      expect(s.renderAsNewest(store, [hidden.id, shown.id])).toEqual([null, [{ type: 'text', text: `${HEADER}hello` }]]);
+    });
+  });
+
+  test('the live stream carries the header, as the next turn\'s request does', async () => {
+    let ctx!: ModuleContext;
+    const inbox: Module = {
+      name: 'inbox',
+      start: async (context) => { ctx = context; },
+      stop: async () => {},
+      getTools: () => [],
+      handleToolCall: async () => ({ success: false, isError: true, error: 'no tools' }),
+      onProcess: async () => ({}),
+    };
+    const h = await bootPresentedHost({ agents: ['desk'], modules: [inbox], agentConfig: () => ({ strategy: strategyOf() }) });
+    try {
+      h.adapter.script('desk', { wait: 'g' }, { text: 'seen' });
+      expect(h.framework.nudgeAgent('desk', 'test').ok).toBe(true);
+      await until(() => h.gates.entered.has('g'), 'the gate call');
+      ctx.addMessage('User', [{ type: 'text', text: 'the deploy is done' }], zulip);
+      h.gates.release('g');
+      await until(() => h.adapter.callsFor('desk') === 2, 'the round after the tool call');
+      await h.settled('desk');
+      await h.turn('desk');
+
+      const [, live, next] = h.adapter.requests.map(({ request }) =>
+        (request.messages as Array<{ content: Array<{ text?: string }> }>)
+          .flatMap((m) => m.content).filter((b) => b.text?.includes('the deploy is done')));
+      expect(live).toEqual([{ type: 'text', text: `User: ${HEADER}the deploy is done` }] as never);
+      expect(next).toEqual(live!);
+    } finally { await h.cleanup(); }
+  }, 20_000);
 });
 
 describe('server-attributed messages (zulip-mcp `attributed` stamp)', () => {

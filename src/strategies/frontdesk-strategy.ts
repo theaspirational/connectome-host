@@ -39,6 +39,23 @@ export class FrontdeskStrategy extends AutobiographicalStrategy {
     return entries.map((e) => this.wrapProvenance(e, store));
   }
 
+  /**
+   * With the header `select` adds, so a message injected mid-turn goes out as
+   * the next compile sends it. Salience is left alone: a render changes
+   * nothing a later compile reads.
+   */
+  override renderAsNewest(
+    store: MessageStoreView,
+    ids: Parameters<AutobiographicalStrategy['renderAsNewest']>[1],
+  ): Array<ContentBlock[] | null> {
+    return super.renderAsNewest(store, ids).map((content, index) => {
+      if (content === null) return null;
+      const sourceMessageId = ids[index]!;
+      const participant = store.get(sourceMessageId)?.participant ?? '';
+      return this.wrapProvenance({ index, sourceMessageId, sourceRelation: 'copy', participant, content }, store).content;
+    });
+  }
+
   protected wrapProvenance(entry: ContextEntry, store: MessageStoreView): ContextEntry {
     if (!entry.sourceMessageId || entry.sourceRelation !== 'copy') return entry;
     const msg = store.get(entry.sourceMessageId);
