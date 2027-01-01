@@ -1,10 +1,11 @@
-import { readdirSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   INSTALL_ROOT_ENV, appendJournal, connectedWhenMarked, installPaths, installRootFromEnv, moveCurrent, readCurrent,
   readMark, syncDir,
 } from './contract.js';
+import { RELEASE_HOST_FILE, releaseHostDir } from './launcher.js';
 import { disarmTrialLog } from './trial-log.js';
 
 export const HOST_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -42,7 +43,12 @@ export function releaseHere(
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw unreadable(`the entry ${entry} of ${releases}`, error);
     }
-    return host === path || host.startsWith(path + sep);
+    if (host === path || host.startsWith(path + sep)) return true;
+    try {
+      return existsSync(join(path, RELEASE_HOST_FILE)) && host === realpathSync(releaseHostDir(root, entry));
+    } catch {
+      return false;
+    }
   }).sort();
   if (holding.length === 1) return { root, release: holding[0]! };
   throw new StartRefusal(holding.length === 0

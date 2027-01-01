@@ -50,6 +50,7 @@ import { VIEWER_SHOWS_MOUNTS, namesOutsideMounts } from './workspace-mounts.js';
 import { SELF_RESTART_EXIT_CODE, selfRestart } from './self-restart.js';
 import { RESTART_EXIT_CODE } from './update/contract.js';
 import { hostUpdate } from './update/update.js';
+import { noteProperEnd } from './own-code/runs.js';
 import { traceFollower } from './piped-turns.js';
 import { createReviewWaits } from './review-wait.js';
 import { corrIdOf, providerWaitIpc } from './provider-wait-ipc.js';
@@ -1248,6 +1249,7 @@ export async function runHeadless(
     const exitCode = failure === null ? 0 : 1;
     closeHostSockets();
     selfRestart.recordExit('stop-if-idle', exitCode);
+    noteProperEnd();
     await app.codexAdapter?.close();
     await endHeadlessLog();
     const identity = { pid: process.pid, boot: selfRestart.bootId, session };
@@ -1354,6 +1356,7 @@ export async function runHeadless(
     }
     closeIpc();
     selfRestart.recordExit(reason, exitCode);
+    noteProperEnd();
 
     await app.codexAdapter?.close();
     void endHeadlessLog().then(() => process.exit(exitCode));
