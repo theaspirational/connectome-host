@@ -139,8 +139,12 @@ export interface WelcomeMessage {
   hostMode?: HostModeSnapshot;
   /** Each of this process's agents' phase now, by name (see AgentPhaseMessage). Left out for a client without `health`. */
   agentPhases?: Record<string, AgentPhaseState>;
-  /** Cumulative session-wide token usage at connect time. */
+  /** Cumulative session-wide token usage at connect time. All zeros, and not
+   *  a measurement, when `usageWithheld` is set. */
   usage: TokenUsage;
+  /** The client's grant leaves out `health`, so the host kept its usage back.
+   *  Absent otherwise, and on older hosts, which send the zeros alone. */
+  usageWithheld?: true;
   /** Per-agent cost breakdown for the parent process, present when the
    *  framework's usage tracker has data. Empty during cold start. */
   perAgentCost?: PerAgentCost[];

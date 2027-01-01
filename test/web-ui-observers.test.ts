@@ -885,7 +885,7 @@ describe('scope filters', () => {
     expect(welcome.session.name).toBe('Debugging the bridge');
   });
 
-  test('scopeWelcome without health strips callLedger/perAgentCost/hostMode and zeroes usage, and with health alone empties the ledger strings LEDGER_STRINGS does not name', () => {
+  test('scopeWelcome without health strips callLedger/perAgentCost/hostMode, zeroes usage and says it is withheld, and with health alone empties the ledger strings LEDGER_STRINGS does not name', () => {
     const welcome = {
       type: 'welcome', protocolVersion: WEB_PROTOCOL_VERSION,
       messages: [entry],
@@ -907,6 +907,7 @@ describe('scope filters', () => {
     expect(w.perAgentCost).toBeUndefined();
     expect(w.hostMode).toBeUndefined();
     expect(w.usage).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    expect(w.usageWithheld).toBe(true);
     expect(w.messages.length).toBe(1);
     expect(JSON.stringify(w)).not.toContain('secret-model');
     expect(JSON.stringify(w)).not.toContain('raw provider error');
@@ -916,6 +917,7 @@ describe('scope filters', () => {
     expect(opsOnly.perAgentCost).toBeUndefined();
     expect(opsOnly.hostMode).toBeUndefined();
     expect(opsOnly.usage).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    expect(opsOnly.usageWithheld).toBe(true);
 
     const h = scopeWelcome(welcome, new Set<ObserverScope>(['health', 'ops']));
     expect(h.callLedger).toEqual(welcome.callLedger);
@@ -923,16 +925,26 @@ describe('scope filters', () => {
     expect(h.hostMode).toEqual(welcome.hostMode);
     expect(h.agents).toEqual(welcome.agents);
     expect(h.usage).toEqual(welcome.usage);
+    expect('usageWithheld' in h).toBe(false);
     const healthOnly = scopeWelcome(welcome, new Set<ObserverScope>(['health']));
     expect(JSON.parse(JSON.stringify(healthOnly.callLedger))).toEqual({ calls: [{ model: '', error: '', costUsd: 0.42 }] });
     expect(healthOnly.perAgentCost).toEqual(welcome.perAgentCost);
     expect(healthOnly.hostMode).toEqual(welcome.hostMode);
     expect(healthOnly.agents).toEqual(welcome.agents);
     expect(healthOnly.usage).toEqual(welcome.usage);
+    expect('usageWithheld' in healthOnly).toBe(false);
 
     expect(welcome.callLedger).toBeDefined();
     expect(welcome.hostMode).toBeDefined();
     expect(welcome.usage.input).toBe(1);
+  });
+
+  test('the page shows no session usage, in the header or the usage panel, before a welcome or when one says it is withheld', () => {
+    const page = readFileSync(new URL('../web/src/App.tsx', import.meta.url), 'utf8');
+    expect(page).toMatch(/\[usage, setUsage\] = createSignal<TokenUsage \| null>\(null\)/);
+    expect(page).toMatch(/hooks\.setUsage\(msg\.usageWithheld \? null : msg\.usage\)/);
+    expect(page).toMatch(/<Show when=\{props\.usage\}>\s*\{\(usage\) => \(\s*<>\s*\{fmt\(usage\(\)\.input\)\} in\s/);
+    expect(page).toMatch(/panelMode\(\) === 'usage' && usage\(\)\}>/);
   });
 
   test("keepNamedStrings empties each string its spec doesn't keep, and keeps numbers, flags, nulls, every key and each list's length", () => {

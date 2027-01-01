@@ -80,7 +80,9 @@ export function App() {
   /** The page's socket closed since the last welcome, so events were missed. */
   let socketLost = false;
   const [shownSession, setShownSession] = createSignal<string | null>(null);
-  const [usage, setUsage] = createSignal<TokenUsage>({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  /** Null until the first welcome, and when the host withheld it: the
+   *  observer's grant leaves out `health`. */
+  const [usage, setUsage] = createSignal<TokenUsage | null>(null);
   const quota = createQuotaPoll();
   const [perAgentCost, setPerAgentCost] = createSignal<PerAgentCost[]>([]);
   const [callLedger, setCallLedger] = createSignal<CallLedgerSnapshot | null>(null);
@@ -1394,11 +1396,11 @@ export function App() {
             );
           }}
         </Show>
-        <Show when={focusedNode() && panelMode() === 'usage'}>
-          {(_) => (
+        <Show when={focusedNode() && panelMode() === 'usage' && usage()}>
+          {(sessionUsage) => (
             <UsagePanel
               node={focusedNode()!}
-              sessionUsage={usage()}
+              sessionUsage={sessionUsage()}
               perAgentCost={perAgentCost()}
               callLedger={callLedger()}
               quota={usageQuotaScope() === null ? quota() : focusedQuota()}
@@ -1578,7 +1580,7 @@ interface HandlerHooks {
   applyAppended: (entry: WelcomeMessageEntry) => void;
   applyHistoryPage: (msg: HistoryPageMessage) => void;
   appendMessage: (msg: Omit<Message, 'id'>) => void;
-  setUsage: (u: TokenUsage) => void;
+  setUsage: (u: TokenUsage | null) => void;
   setPerAgentCost: (c: PerAgentCost[]) => void;
   setCallLedger: (ledger: CallLedgerSnapshot | null) => void;
   appendStreamToken: (token: string, blockType?: string) => void;
@@ -1637,7 +1639,7 @@ function handleServerMessage(
   switch (msg.type) {
     case 'welcome': {
       hooks.applyWelcome(msg);
-      hooks.setUsage(msg.usage);
+      hooks.setUsage(msg.usageWithheld ? null : msg.usage);
       hooks.setPerAgentCost(msg.perAgentCost ?? []);
       hooks.setCallLedger(msg.callLedger ?? null);
       hooks.setHostMode(msg.hostMode ?? null);
@@ -1752,7 +1754,7 @@ function handleServerMessage(
 
 function Header(props: {
   welcome: WelcomeMessage | null;
-  usage: TokenUsage;
+  usage: TokenUsage | null;
   quota: QuotaSnapshotData | null;
   status: string;
   branchPanelOpen: boolean;
@@ -1813,10 +1815,16 @@ function Header(props: {
         />
       </Show>
       <div class="ml-auto text-xs font-mono text-neutral-500">
-        {fmt(props.usage.input)} in
-        <span class="ml-2">{fmt(props.usage.output)} out</span>
-        <Show when={props.usage.cacheRead > 0}>
-          <span class="ml-2">{fmt(props.usage.cacheRead)} cache</span>
+        <Show when={props.usage}>
+          {(usage) => (
+            <>
+              {fmt(usage().input)} in
+              <span class="ml-2">{fmt(usage().output)} out</span>
+              <Show when={usage().cacheRead > 0}>
+                <span class="ml-2">{fmt(usage().cacheRead)} cache</span>
+              </Show>
+            </>
+          )}
         </Show>
         <Show when={props.quota?.subscription && props.quota.windows.length > 0}>
           <span class={`ml-3 ${quotaTone(props.quota!)}`} title={quotaTitle(props.quota!)}>
@@ -1828,12 +1836,12 @@ function Header(props: {
             quota: unreadable
           </span>
         </Show>
-        <Show when={!props.quota?.subscription && props.usage.cost && props.usage.cost.total > 0}>
+        <Show when={!props.quota?.subscription && props.usage?.cost && props.usage.cost.total > 0}>
           <span
             class="ml-3 text-emerald-300"
-            title={`Estimated cost (${props.usage.cost!.currency})`}
+            title={`Estimated cost (${props.usage!.cost!.currency})`}
           >
-            ${props.usage.cost!.total.toFixed(props.usage.cost!.total < 1 ? 4 : 2)}
+            ${props.usage!.cost!.total.toFixed(props.usage!.cost!.total < 1 ? 4 : 2)}
           </span>
         </Show>
       </div>

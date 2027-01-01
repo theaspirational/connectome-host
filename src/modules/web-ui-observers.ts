@@ -881,7 +881,9 @@ export function scopeWelcome(welcome: WelcomeMessage, scopes: Set<ObserverScope>
     delete scoped.perAgentCost;
     delete scoped.hostMode;
     delete scoped.agentPhases;
+    // A page from before `usageWithheld` reads the counts unconditionally.
     scoped.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    scoped.usageWithheld = true;
     scoped.agents = welcome.agents.map((agent) => ({ ...agent, model: '' }));
   } else if (!scopes.has('ops') && welcome.callLedger) {
     scoped.callLedger = keepNamedStrings(welcome.callLedger, LEDGER_STRINGS) as CallLedgerSnapshot;
