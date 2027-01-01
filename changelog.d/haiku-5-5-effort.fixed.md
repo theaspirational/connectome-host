@@ -1,0 +1,1 @@
+- The agent's effort setting now reaches Claude Haiku 5.5, which takes all five levels. It was left out, and the model ran at its own default, `medium`.

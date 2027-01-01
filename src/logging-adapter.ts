@@ -135,14 +135,15 @@ type EffortLevel = (typeof EFFORT_LEVELS)[number];
  *  effort is a 400 on every turn — and the agent would have no turn left to
  *  undo the setting with — so anything not known to accept it is dropped.
  *  Opus 4.5 takes low/medium/high only; the 4.6 pair adds max; xhigh arrived
- *  with Opus 4.7. Sonnet 4.5, Haiku 4.5 and older reject the parameter. A
+ *  with Opus 4.7. Haiku 5.5 takes all five; Sonnet 4.5, Haiku 4.5 and older
+ *  reject the parameter. A
  *  level outside the known set (a corrupt or outdated saved setting) is never
  *  sent, whatever the model. */
 export function modelAcceptsEffort(model: string, level: EffortLevel): boolean {
   if (!(EFFORT_LEVELS as readonly string[]).includes(level)) return false;
   if (/claude-opus-4-5/.test(model)) return level === 'low' || level === 'medium' || level === 'high';
   if (/claude-(opus|sonnet)-4-6/.test(model)) return level !== 'xhigh';
-  return /claude-(fable|mythos)-|claude-opus-(4-[7-9]|[5-9])|claude-sonnet-[5-9]/.test(model);
+  return /claude-(fable|mythos)-|claude-opus-(4-[7-9]|[5-9])|claude-sonnet-[5-9]|claude-haiku-5-5(?!\d|-\d{1,2}(?!\d))/.test(model);
 }
 /** Whether `model` accepts `thinking: { type: 'adaptive' }`. What Anthropic's
  *  Models API said of the model at start decides (model-facts: its thinking

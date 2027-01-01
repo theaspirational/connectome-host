@@ -118,6 +118,8 @@ describe('LoggingAnthropicAdapter.withEffort', () => {
     expect(withEffort('max', { ...baseRequest, model: 'claude-opus-4-5' }).extra).toBeUndefined();
     expect(withEffort('max', { ...baseRequest, model: 'claude-opus-4-6' }).extra).toBeDefined();
     expect(withEffort('xhigh', { ...baseRequest, model: 'claude-opus-5-5' }).extra).toBeDefined();
+    for (const level of ['low', 'medium', 'high', 'xhigh', 'max']) expect(withEffort(level, { ...baseRequest, model: 'claude-haiku-5-5' }).extra).toEqual({ output_config: { effort: level } });
+    expect(withEffort('high', { ...baseRequest, model: 'claude-haiku-5-6' }).extra).toBeUndefined();
   });
 
   test('never sends a level outside the known set, whatever the model', () => {
