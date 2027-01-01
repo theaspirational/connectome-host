@@ -1339,6 +1339,13 @@ release time — see [CONTRIBUTING.md](CONTRIBUTING.md#changelog).
     prompt again, once. An agent already on Fable 5.2 or Mythos 5.2 with
     kv-unified's standard block can pick another layout once after the
     upgrade, which rewrites its prompt cache once.
+  - **For the record, since the update notice says nothing of 0.25.0's cache
+    cost:** the rewrites under **Cache** above come once with an update from
+    0.24.0 or earlier. 0.24.1 already had that description and those prices,
+    so an update from 0.24.1 doesn't bring them. From either, a resident can
+    still write its prompt cache again once where context-manager 0.25.3
+    (under Changed) lays its context out differently, such as by keeping
+    images that were stripped by default before.
 
 - **A recipe can set what a change of layout costs kv-unified**
   (context-manager 0.25.3): `agent.strategy.kvUnified.policy.rewriteLambda`

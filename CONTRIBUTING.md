@@ -140,8 +140,11 @@ never do.
   what each resident's requests carry before its newest turn, so that each
   one's next request writes its prompt cache in full. Give it as
   `RELEASE_CACHE_WRITE=yes@<version>` or `no@<version>`, naming the version
-  being cut; any other value is refused, and a cut nobody measured leaves it
-  unset and records nothing of its cost. When the hook refuses, npm has
+  being cut; any other value is refused. A cut nobody measured leaves it
+  unset and records nothing of its cost, but the hook refuses that while an
+  entry since that last final release mentions a prompt-cache write or miss,
+  such as "writes its prompt cache once", and names where it's filed: answer
+  yes or no. When the hook refuses, npm has
   already written the new version into `package.json` and
   `package-lock.json` and leaves it there, so restore both
   (`git checkout package.json package-lock.json`) before running

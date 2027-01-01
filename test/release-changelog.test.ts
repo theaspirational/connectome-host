@@ -209,6 +209,37 @@ test("replaces an earlier release's fields, records no cost when RELEASE_CACHE_W
   assert.match(n.stdout, /records breaking false and cacheWrite false\./);
 });
 
+test("cuts with no@<version> or yes@<version> over an entry that mentions a prompt-cache write", async () => {
+  const fragments = { "f.fixed.md": "- After the update, each agent writes its prompt cache once.\n" };
+  const no = setup({ cacheWrite: "no@1.1.0", fragments });
+  const yes = setup({ cacheWrite: "yes@1.1.0", fragments });
+  const [n, y] = await Promise.all([run(no), run(yes)]);
+  assert.equal(n.status, 0, n.stderr);
+  assert.equal(n.stderr, "", "an answered cut says nothing of the entry");
+  assert.deepEqual(release(no), { breaking: false, cacheWrite: false });
+  assert.equal(y.status, 0, y.stderr);
+  assert.deepEqual(release(yes), { breaking: false, cacheWrite: true });
+});
+
+test("cuts with RELEASE_CACHE_WRITE unset over entries that mention caches in passing, or a write in an earlier final release", async () => {
+  const passing = setup({
+    fragments: {
+      "prices.added.md": "- Priced at $4 input, $5 and $8 for 5-minute and 1-hour cache writes, and $0.20 for a\n  cache read per million tokens.\n",
+      "reads.changed.md": "- The Usage panel shows the prompt cache's hit rate, and the keepalive reads the prompt\n  cache before it expires.\n",
+      "page.fixed.md": "- `index.html` is served with `cache-control: no-store`, not a cached page, and the host\n  writes its model list to a cache file.\n",
+    },
+  });
+  const earlier = setup({
+    changelog: BASE_CHANGELOG.replace("- Old entry.", "- Each agent writes its prompt cache once."),
+    fragments: { "f.fixed.md": "- Fixed thing.\n" },
+  });
+  const [p, e] = await Promise.all([run(passing), run(earlier)]);
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(release(passing), { breaking: false });
+  assert.equal(e.status, 0, e.stderr);
+  assert.deepEqual(release(earlier), { breaking: false });
+});
+
 test("reads a Breaking subsection as the bump check does: prose under a qualified heading counts, an empty heading doesn't", async () => {
   const prose = setup({
     changelog: BASE_CHANGELOG.replace("## Unreleased\n", "## Unreleased\n\n### Breaking (recipe authors only)\n\nRecipe authors rename `x` to `y`.\n"),
@@ -302,6 +333,20 @@ test("reads a pending breaking entry as release-bump.mjs does", async () => {
 
 const literal = (text: string) => new RegExp(text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
 
+// Wordings from earlier releases' notes and a pending fragment, and two close to them.
+const cacheWriteWordings: Array<[string, string]> = [
+  ["- The first request after upgrading writes its whole cached\n  prompt again, once.\n", "writes its whole cached prompt"],
+  ["- It can pick another layout, which rewrites its prompt\n  cache once.\n", "rewrites its prompt cache once"],
+  ["- It may get another layout once, and so write its prompt\n    cache once more.\n", "write its prompt cache once"],
+  ["- Each agent's first request writes its cache in full.\n", "writes its cache in full"],
+  ["- The prompt cache is written again from there.\n", "prompt cache is written"],
+  ["- Each agent has its whole cached prompt written again.\n", "cached prompt written"],
+  ["- The **prompt cache** will be written again.\n", "prompt cache will be written"],
+  ["- The first request after the upgrade misses the cache\n  from its tool block on.\n", "misses the cache from"],
+  ["- Every resident that has that tool misses its prompt cache once.\n", "misses its prompt cache once"],
+  ["- A layout change: one full prompt-cache rewrite.\n", "prompt-cache rewrite"],
+];
+
 const refusals: Array<[string, Fixture, RegExp]> = [
   ["nothing to release", {}, /nothing to release as 1\.1\.0/],
   ["duplicate version section", { version: "1.0.0", fragments: { "a.fixed.md": "- x\n" } }, /'## 1\.0\.0' section already exists/],
@@ -330,6 +375,29 @@ const refusals: Array<[string, Fixture, RegExp]> = [
     literal(`RELEASE_CACHE_WRITE is ${JSON.stringify(value)}: give yes@1.1.0 if`),
   ]),
   ["a RELEASE_CACHE_WRITE naming another version", { cacheWrite: "yes@1.0.0", fragments: { "a.fixed.md": "- x\n" } }, /RELEASE_CACHE_WRITE is "yes@1\.0\.0", which names 1\.0\.0, but this cut is 1\.1\.0: give yes@1\.1\.0 or no@1\.1\.0 for this release/],
+  ...cacheWriteWordings.map(([body, words]): [string, Fixture, RegExp] => [
+    `an unset RELEASE_CACHE_WRITE over a fragment that says "${words}"`,
+    { fragments: { "a.fixed.md": "- x\n", "models.added.md": body } },
+    literal(`mention a prompt-cache write:\n  changelog.d/models.added.md: "${words}"\nGive RELEASE_CACHE_WRITE=yes@1.1.0 if`),
+  ]),
+  [
+    "an unset RELEASE_CACHE_WRITE, naming each mention in a fragment,",
+    { fragments: { "a.fixed.md": "- One that opted in misses its prompt cache once.\n- Each resident writes its prompt cache in full.\n" } },
+    literal('\n  changelog.d/a.fixed.md: "misses its prompt cache once"\n  changelog.d/a.fixed.md: "writes its prompt cache in full"\n'),
+  ],
+  [
+    "an unset RELEASE_CACHE_WRITE over such an entry filed under Unreleased",
+    { changelog: BASE_CHANGELOG.replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n- It writes its prompt cache once.\n") },
+    /\n  CHANGELOG\.md, '## Unreleased': "writes its prompt cache once"\n.*, or RELEASE_CACHE_WRITE=no@1\.1\.0 if it doesn't\./,
+  ],
+  [
+    "an unset RELEASE_CACHE_WRITE over such an entry in a prerelease since the last final release",
+    {
+      changelog: BASE_CHANGELOG.replace("## 1.0.0 —", "## 1.1.0-0 — 2026-02-01\n\n### Fixed\n\n- It writes its prompt cache once.\n\n## 1.0.0 —"),
+      fragments: { "a.fixed.md": "- x\n" },
+    },
+    /\n  CHANGELOG\.md, '## 1\.1\.0-0 — 2026-02-01': "writes its prompt cache once"\n/,
+  ],
 ];
 
 for (const [name, fixture, message] of refusals) {

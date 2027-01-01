@@ -19,7 +19,8 @@
 //   each resident's requests carry before its newest turn, so that each one's
 //   next request writes its prompt cache in full, from RELEASE_CACHE_WRITE
 //   (`yes@<version>` or `no@<version>`, naming the version being cut); left
-//   out when it's unset.
+//   out when it's unset, which is refused while an entry since that release
+//   mentions a prompt-cache write.
 import {
   existsSync,
   readdirSync,
@@ -166,6 +167,27 @@ function sectionsSinceFinal(rest: string): string[] {
   return sections;
 }
 
+// A prompt-cache write, or a miss, which costs the same, as entries word one:
+// "writes its whole cached prompt again", "its prompt cache is written again",
+// "misses the cache from its tool block on", "one full prompt-cache rewrite".
+// A price ("1-hour cache writes") or a cache read doesn't match. It can't tell
+// a write that this release costs from one an entry mentions otherwise, which
+// RELEASE_CACHE_WRITE=no@<version> answers.
+const TO_THE_CACHE = String.raw`(?:(?:its|their|the|a|each|every|one|whole|entire|full|own|prompt|to|\S+['’]s?) )*`;
+const CACHE_WRITE = new RegExp(
+  [
+    String.raw`\b(?:(?:re)?writ(?:e|es|ing|ten)|miss|misses) ${TO_THE_CACHE}` +
+      String.raw`(?:prompt[- ]caches?|cached prompts?|caches? (?:once|again|in full|from))\b`,
+    String.raw`\b(?:prompt[- ]caches?|cached prompts?) (?:(?:is|are|gets?|(?:will|can|must|has to|have to) be) )?(?:\w+ )?(?:re)?written\b`,
+    String.raw`\b(?:prompt[- ]cache|full cache)[- ](?:(?:re)?writes?|miss(?:es)?)\b`,
+  ].join("|"),
+  "gi",
+);
+
+/** Each place in `text` that mentions a prompt-cache write, in its words. */
+const cacheWriteMentions = (text: string): string[] =>
+  text.replace(/\*/g, "").replace(/\s+/g, " ").match(CACHE_WRITE) ?? [];
+
 /** RELEASE_CACHE_WRITE as the release's `cacheWrite`: `yes@<version>` or
  *  `no@<version>`, naming the version being cut (another version is refused);
  *  nothing recorded when it's unset. */
@@ -176,13 +198,15 @@ function cacheWriteOf(value: string | undefined, version: string): boolean | und
     return fail(
       `RELEASE_CACHE_WRITE is ${JSON.stringify(value)}: give yes@${version} if this release changes what each ` +
         `resident's requests carry before its newest turn, so that each one's next request writes its prompt ` +
-        `cache in full, or no@${version} if it doesn't, or leave it unset to record nothing of its cost.`,
+        `cache in full, or no@${version} if it doesn't, or, where no entry mentions a prompt-cache write, leave ` +
+        `it unset to record nothing of its cost.`,
     );
   }
   if (m[2] !== version) {
     return fail(
       `RELEASE_CACHE_WRITE is ${JSON.stringify(value)}, which names ${m[2]}, but this cut is ${version}: give ` +
-        `yes@${version} or no@${version} for this release, or leave it unset to record nothing of its cost.`,
+        `yes@${version} or no@${version} for this release, or, where no entry mentions a prompt-cache write, ` +
+        `leave it unset to record nothing of its cost.`,
     );
   }
   return m[1] === "yes";
@@ -229,7 +253,25 @@ function main(): void {
     );
   }
 
-  const breaking = [merged, ...sectionsSinceFinal(rest)].some(hasBreaking);
+  const sinceFinal = sectionsSinceFinal(rest);
+  if (cacheWrite === undefined) {
+    const mentions = [
+      ...fragments.map((f) => ({ place: `${FRAGMENT_DIR}/${f.name}`, text: f.body })),
+      { place: `${CHANGELOG}, '## Unreleased'`, text: oldBody },
+      ...sinceFinal.map((s) => ({ place: `${CHANGELOG}, '${s.split("\n", 1)[0]!.trim()}'`, text: s })),
+    ].flatMap(({ place, text }) => cacheWriteMentions(text).map((words) => `  ${place}: "${words}"\n`));
+    if (mentions.length > 0) {
+      fail(
+        "RELEASE_CACHE_WRITE is unset, but these entries since the last final release mention a prompt-cache write:\n" +
+          mentions.join("") +
+          `Give RELEASE_CACHE_WRITE=yes@${version} if an update from that release changes what each resident's ` +
+          "requests carry before its newest turn, so that each one's next request writes its prompt cache in full, " +
+          `or RELEASE_CACHE_WRITE=no@${version} if it doesn't.`,
+      );
+    }
+  }
+
+  const breaking = [merged, ...sinceFinal].some(hasBreaking);
   pkg.connectomeRelease = { breaking, cacheWrite };
   writeFileSync("package.json", `${JSON.stringify(pkg, null, 2)}\n`);
 
