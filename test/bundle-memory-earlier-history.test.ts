@@ -5,7 +5,7 @@ import { program, KILLED } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { MessageStore } from '@animalabs/context-manager';
 import { Place } from './fixtures/reselect-host.js';
@@ -21,7 +21,7 @@ type Row = [participant: string, content: Parameters<MessageStore['append']>[1]]
 /** The old store in a directory of its own, with `rows` stored after its last turn. */
 function oldStore(...rows: Row[]): string {
   const dir = mkdtempSync(join(process.cwd(), 'tmp-v1-host-'));
-  const tar = spawnSync('tar', ['-xzf', 'autobiographical-chronicle-0.5.1.tgz', '-C', dir], { cwd: join(import.meta.dir, 'fixtures'), encoding: 'utf8' });
+  const tar = spawnSync('tar', ['-xzf', 'autobiographical-chronicle-0.5.1.tgz', '-C', relative(join(import.meta.dir, 'fixtures'), dir).replaceAll('\\', '/')], { cwd: join(import.meta.dir, 'fixtures'), encoding: 'utf8' });
   expect([tar.status, tar.stderr]).toEqual([0, '']);
   if (rows.length > 0) {
     withStore(dir, (chronicle) => {
