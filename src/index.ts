@@ -80,7 +80,7 @@ import { WebUiModule, stopWebUiServer } from './modules/web-ui-module.js';
 import { ObserversModule } from './modules/observers-module.js';
 import { IdentityModule, identityHomesOf, identityHomesForStartCheck, accessHomeFault } from './modules/identity-module.js';
 import { McplAdminModule } from './modules/mcpl-admin-module.js';
-import { LifecycleModule } from './modules/lifecycle-module.js';
+import { LifecycleModule, readHostVersion } from './modules/lifecycle-module.js';
 import { REFUSED_TURN, SETUP_MODULE, SetupModule, openingMessage, showsItself, type SecretAsker } from './modules/setup-module.js';
 import { askHidden } from './setup/terminal-secret.js';
 import { speakerOf } from './speaker.js';
@@ -977,6 +977,7 @@ async function main() {
     process.exit(await auditStoresFromEntry(process.argv.slice(3)));
   }
   startedWith = readHostVersions();
+  readHostVersion();
   const child = process.env[FLEET_CHILD_ENV] === '1' || process.env[FLEET_BEGIN_ENV] !== undefined;
   await waitToBeListed();
   installHere = releaseHere();

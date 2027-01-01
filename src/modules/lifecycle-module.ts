@@ -41,11 +41,12 @@ export interface LifecycleModuleConfig {
   installCommand?: string;
 }
 
-// Kept from the first read, as the host starts: a session switch builds a new
-// module, and by then package.json may name code that isn't running.
+// Kept from the first read, which main() makes as the host starts: a module is
+// built later, and again on a session switch, and by then package.json may name
+// code that isn't running.
 let startedVersion: string | undefined;
 
-function readHostVersion(): string | undefined {
+export function readHostVersion(): string | undefined {
   if (startedVersion !== undefined) return startedVersion;
   try {
     const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: unknown };

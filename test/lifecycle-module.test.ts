@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import type { ModuleContext, ToolCall } from '@animalabs/agent-framework';
 import { LifecycleModule } from '../src/modules/lifecycle-module.js';
 import {
@@ -10,6 +11,7 @@ import {
   SelfRestartState,
   type SelfRestartRequest,
 } from '../src/self-restart.js';
+import { connectWhenAccepting } from './ipc-connect.js';
 
 const T0 = new Date('2026-10-20T12:00:00.000Z');
 
@@ -38,6 +40,16 @@ function setup(opts: { headless?: boolean; cooldownMinutes?: number; now?: () =>
 const call = (input: Record<string, unknown>, callerAgentName: string | null = 'main'): ToolCall =>
   ({ id: 'c1', name: 'restart', input, ...(callerAgentName === null ? {} : { callerAgentName }) } as ToolCall);
 const marker = (dataDir: string) => JSON.parse(readFileSync(join(dataDir, SELF_RESTART_FILE), 'utf-8')) as SelfRestartRequest;
+
+/** A copy of the source at version 1.0.0, so that its package.json can be moved. */
+function hostCopy() {
+  const root = mkdtempSync(join(tmpdir(), 'lifecycle-version-'));
+  cpSync(join(import.meta.dir, '..', 'src'), join(root, 'src'), { recursive: true });
+  symlinkSync(join(import.meta.dir, '..', 'node_modules'), join(root, 'node_modules'));
+  const release = (version: string) => writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version }));
+  release('1.0.0');
+  return { root, release };
+}
 
 describe('LifecycleModule', () => {
   test('offers one tool, lifecycle--restart, whose schema requires nothing, so a cancel needs no reason', () => {
@@ -235,13 +247,8 @@ describe('LifecycleModule', () => {
   });
 
   test('the recorded version is the one the host started with, though package.json has moved since', async () => {
-    // A copy of the source, so that its package.json can be moved.
-    const root = mkdtempSync(join(tmpdir(), 'lifecycle-version-'));
+    const { root, release } = hostCopy();
     try {
-      cpSync(join(import.meta.dir, '..', 'src'), join(root, 'src'), { recursive: true });
-      symlinkSync(join(import.meta.dir, '..', 'node_modules'), join(root, 'node_modules'));
-      const release = (version: string) => writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version }));
-      release('1.0.0');
       const copy = await import(join(root, 'src', 'modules', 'lifecycle-module.ts')) as typeof import('../src/modules/lifecycle-module.js');
       const state = new SelfRestartState('boot-a');
       state.attachHeadless();
@@ -255,6 +262,50 @@ describe('LifecycleModule', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('a real host keeps the version it started with, though package.json moves while it boots', async () => {
+    const { root, release } = hostCopy();
+    // The recipe is fetched after the host starts and before its modules are built.
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => {
+        release('1.1.0');
+        return Response.json({
+          name: 'Version Test',
+          agent: { name: 'scribe', systemPrompt: 'x', provider: 'mock' },
+          modules: { selfRestart: true, subagents: false, lessons: false, retrieval: false, wake: false, workspace: false },
+        });
+      },
+    });
+    writeFileSync(join(root, SELF_RESTART_FILE), JSON.stringify({
+      requestedAt: T0.toISOString(), reason: 'new code', hostVersion: '1.0.0', bootId: 'boot-a',
+    }));
+    const host = Bun.spawn([process.execPath, join(root, 'src', 'index.ts'), `${server.url}recipe.json`, '--headless'], {
+      cwd: root, env: { ...process.env, DATA_DIR: root }, stdout: 'ignore', stderr: 'ignore',
+    });
+    try {
+      const socket = await connectWhenAccepting(join(root, 'ipc.sock'), { timeoutMs: 20_000 });
+      try {
+        socket.write(`${JSON.stringify({ type: 'panel-request', op: 'history', corrId: 'h' })}\n`);
+        let note: string | undefined;
+        for await (const line of createInterface({ input: socket })) {
+          const event = JSON.parse(line) as { corrId?: string; data?: { entries: Array<{ text: string }> } };
+          if (event.corrId !== 'h') continue;
+          note = event.data!.entries.find((entry) => entry.text.startsWith('[self-restart]'))?.text;
+          break;
+        }
+        expect(note).toEndWith(', on 1.0.0.');
+      } finally {
+        socket.destroy();
+      }
+    } finally {
+      host.kill('SIGKILL');
+      await host.exited;
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 40_000);
 
   test("start leaves this process's own pending request alone (session switch)", async () => {
     const { module, ctx, added, dataDir, state } = setup();
