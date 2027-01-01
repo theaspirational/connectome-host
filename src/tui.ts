@@ -38,6 +38,7 @@ import { bunFloorNotice } from './bun-floor-check.js';
 import { hostUpdate } from './update/update.js';
 import type { Speaker } from './speaker.js';
 import { stopFramework } from './stop-framework.js';
+import { stopBeacon } from './beacon.js';
 
 import { fmtTokens } from './format-tokens.js';
 export { fmtTokens };
@@ -226,6 +227,8 @@ export function formatWireEvent(evt: WireEvent): { text: string; color: string }
     case 'inference:content_block':
     case 'inference:usage':
     case 'usage:updated':
+    case 'record:appended':
+    case 'record:changed':
       return null;
     case 'ops:alert': {
       const kind = typeof get('kind') === 'string' ? get('kind') as string : 'unknown';
@@ -3169,13 +3172,16 @@ export async function runTui(context: AppContext | AttachedTerminal, following?:
     // agent-framework's stop() gives a later call the stop under way, or the
     // one that finished, and after a failed stop whose storage is still open it
     // starts the teardown again.
+    const told = stopBeacon();
     Promise.resolve().then(() => {
       if (app?.selectionFailure) throw app.selectionFailure; // Already stopped by the switch.
       return app ? stopFramework(app.framework) : terminal?.detach();
     }).then(async () => {
+      await told;
       await settled();
       resolveExit?.();
     }, async (error) => {
+      await told;
       await settled();
       rejectExit?.(error);
     });

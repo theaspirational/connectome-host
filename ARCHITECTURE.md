@@ -100,8 +100,8 @@ three, and in practice is how headless residents are operated.
    logs, and the chosen runtime.
 
 **Switching sessions** (`/session switch`) stops the framework and runs
-`createFramework()` again against the new store, which loads the recipe's
-extensions again once the framework before has stopped, reusing the same Membrane,
+`createFramework()` again against the new store, with the recipe's extensions
+loaded again once the framework before has stopped, reusing the same Membrane,
 adapter, settings, ledger, quota meter and agent name. The WebUI's HTTP/WS
 server is a process-level singleton and survives the switch.
 
@@ -145,7 +145,9 @@ A recipe is JSON; the full key set is typed and validated by one schema in
   runtime paths (data dirs, workspace mounts) resolve against the CWD.
 - **Extensions.** `extensions` maps names to local modules that register
   extra context strategies or framework modules; they run in-process against
-  the host's own `@animalabs/*` copies.
+  the host's own `@animalabs/*` copies. Each can report its own work, for
+  `connectome stop-if-idle` and for an agent's armed restart or update, which
+  wait for it (docs/fleet-protocol.md §1.3).
 
 ## Providers
 
@@ -318,7 +320,8 @@ without the traces it comes from.
   quota, and the worst active ops alert.
 - **WebUI** — a Solid SPA (`web/`, built to `dist/web`) served by the host on
   port 7340, over one WebSocket (`/ws`) plus HTTP endpoints. Panels: chat
-  with full interiority, agent/fleet tree, lessons, MCPL, workspace files,
+  with full interiority and a tab for each fleet child, agent/fleet tree,
+  lessons, MCPL, workspace files,
   context makeup and document view, Settings with dry runs, Pins, Health
   (alerts, call ledger, compression debt), usage/quota, branch lineage, and
   live surgery (roll back to a message, suppress messages, quiesce) with an

@@ -118,6 +118,41 @@ async function connect(): Promise<{ send: (msg: object) => void; next: (what: st
 }
 
 describe("the web UI's own entry during a session switch", () => {
+  test('a command begun before the switch counts as under way for the module the switched-to framework has', async () => {
+    let settle!: () => void;
+    const app = { ...hostApp({}, false), switchSession: () => new Promise<void>((resolve) => { settle = resolve; }) };
+    Object.assign(app.sessionManager, { createSession: () => ({ id: 's3', name: 'third' }) });
+    webUiModule.setApp(app as never);
+    const client = await connect();
+    try {
+      const next = new WebUiModule({ port: 0, host: '127.0.0.1' });
+      await next.start({} as ModuleContext);
+      expect(next.clientWorkUnderWay()).toBe(0);
+      client.send({ type: 'command', command: '/session new', corrId: 'switch' });
+      await client.next('the command\'s answer', (r) => r.corrId === 'switch');
+      expect(next.clientWorkUnderWay()).toBe(1);
+      settle();
+      await Bun.sleep(20);
+      expect(next.clientWorkUnderWay()).toBe(0);
+    } finally {
+      client.close();
+    }
+  }, TEST_MS);
+
+  test('a stop latched on the server lasts past the module\'s own stop, and ends once a process that went on binds its next app', async () => {
+    const page = () => fetch(`http://127.0.0.1:${port}/`, { headers: { authorization: `Basic ${Buffer.from(`${USER}:${PASS}`).toString('base64')}` } });
+    webUiModule.setApp(hostApp({}, false) as never);
+    expect((await page()).status).toBe(200);
+    webUiModule.refuseFromNowOn();
+    expect((await page()).status).toBe(503);
+    await webUiModule.stop();
+    expect((await page()).status).toBe(503);
+    const next = new WebUiModule({ port: 0, host: '127.0.0.1', basicAuth: { username: USER, password: PASS }, staticDir: dir });
+    await next.start({} as ModuleContext);
+    next.setApp(hostApp({}, false) as never);
+    expect((await page()).status).toBe(200);
+  }, TEST_MS);
+
   test("a rollback is refused in its own reply form while the server holds the switching app, gets the not-ready answer once the old module has stopped, and reaches no framework", async () => {
     const rollbacks: unknown[] = [];
     const app = hostApp({ rollbackToMessage: async (...args: unknown[]) => { rollbacks.push(args); return {}; } }, true);
@@ -135,6 +170,45 @@ describe("the web UI's own entry during a session switch", () => {
       expect(rollbacks).toEqual([]);
     } finally {
       client.close();
+    }
+  }, TEST_MS);
+
+  test('a stopping module tells a full page it is detached before a send is refused, also a page whose next welcome is still to come, and the new app welcomes it on the same connection', async () => {
+    webUiModule.setApp(hostApp({}, false) as never);
+    const client = await connect();
+    try {
+      await client.next('the welcome', (r) => r.type === 'welcome');
+      // Welcomes the page again, but the stop comes first.
+      webUiModule.setApp(hostApp({}, false) as never);
+      await webUiModule.stop();
+      client.send({ type: 'user-message', content: 'hello' });
+      const first = await client.next('the detach or the refusal', (r) => r.type === 'host-detached' || r.type === 'error');
+      expect(first).toEqual({ type: 'host-detached' });
+      await client.next('the refusal', (r) => r.type === 'error');
+      webUiModule.setApp(hostApp({}, false, [], { open: 's2' }) as never);
+      expect((await client.next("the new session's welcome", (r) => r.type === 'welcome' && (r.session as { id: string }).id === 's2')).type).toBe('welcome');
+    } finally {
+      client.close();
+    }
+  }, TEST_MS);
+
+  test('once an app is set, a page is welcomed, however the one before it was let go: a switch whose old module never stopped, one that failed after the stop, or a module stopped and started with no switch', async () => {
+    const ways: Array<[string, () => Promise<void>]> = [
+      ['announced only', async () => { webUiModule.announceDetached(); }],
+      ['announced, stopped', async () => { webUiModule.announceDetached(); await webUiModule.stop(); }],
+      ['stopped, started', async () => { await webUiModule.stop(); await webUiModule.start({} as ModuleContext); }],
+    ];
+    for (const [i, [way, letGo]] of ways.entries()) {
+      webUiModule.setApp(hostApp({}, false) as never);
+      await letGo();
+      webUiModule.setApp(hostApp({}, false, [], { open: `after-${i}` }) as never);
+      const client = await connect();
+      try {
+        const welcome = await client.next(`the welcome (${way})`, (r) => r.type === 'welcome');
+        expect((welcome.session as { id: string }).id).toBe(`after-${i}`);
+      } finally {
+        client.close();
+      }
     }
   }, TEST_MS);
 

@@ -124,6 +124,7 @@ export const everySetting = {
     instructions: { path: 'instructions/AGENTS.md', header: 'h', maxBytes: 32768, position: 'system' },
     activity: { channels: ['zulip:x'] },
     notices: { statusChannels: ['c'], reply: { in: ['*'], not: ['x'] }, kinds: { 'auth-*': 'reply' }, quietMs: 60000, renotifyMs: 1800000 },
+    beacon: { url: 'https://watch.example/beacon', token: 't', everyMs: 30000, instance: 'blue', failOn: ['hard-down'], stallMs: 0 },
     mcplAdmin: { surface: 'tools' },
     history: {
       semantic: {
@@ -133,7 +134,7 @@ export const everySetting = {
     },
     identity: { home: 'id.example', homes: ['id.other.example'], audience: 'a' },
     fleet: {
-      children: [{ name: 'c', recipe: './child.json', dataDir: './data/c', env: { K: 'v' }, subscription: ['lifecycle'], autoStart: false, autoRestart: false }],
+      children: [{ name: 'c', recipe: './child.json', dataDir: './data/c', env: { K: 'v' }, subscription: ['lifecycle'], autoStart: false, autoRestart: false, noteDirectMessages: true }],
       allowedRecipes: ['recipes/*'], defaultSubscription: ['lifecycle'], socketWaitTimeoutMs: 15000, readyTimeoutMs: 10000,
       gracefulShutdownMs: 10000, sigtermEscalationMs: 5000,
     },

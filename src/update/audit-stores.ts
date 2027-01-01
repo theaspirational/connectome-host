@@ -979,7 +979,7 @@ async function residentOf(dataDir: string, read: RecipeRead, loaded?: ExtensionR
   // A store opens over its own session's memory, never over the one of the framework that runs.
   const registries = new Map<string | undefined, ExtensionRegistry>(loaded ? [[active?.memory, loaded]] : []);
   for (const memory of [active?.memory, ...Object.values(index.sessions).map(meta => meta.memory)]) {
-    if (!registries.has(memory)) registries.set(memory, await loadExtensions(recipe, memory));
+    if (!registries.has(memory)) registries.set(memory, await loadExtensions(recipe, undefined, memory));
   }
   const model = recipeModel(recipe, process.env.MODEL);
   const timeZone = resolveTimeZone(recipe.agent.timezone);

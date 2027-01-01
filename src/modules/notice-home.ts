@@ -35,7 +35,7 @@ const ALERT_KINDS = [
   'hard-down', 'quota-spent', 'auth-expired', 'auth-rejected', 'auth-login-required',
   'provider-hold', 'context-refusal', 'mcpl-down', 'quota-unreadable', 'auth-expiring',
   'credential-unsaved', 'refusal-offpath', 'context-maintenance-failed', 'compression-quarantine',
-  'instructions-unavailable', 'instructions-truncated', 'refusal', 'context-reinit-failed', 'deferred-import',
+  'instructions-unavailable', 'instructions-truncated', 'beacon-refused', 'refusal', 'context-reinit-failed', 'deferred-import',
   'discord-awareness-unresolved', 'presentation-legacy', 'provider-wait', 'recovery-sync',
   'store-held-long', 'store-held-lost', 'stream-cancel-failed', 'thinking-binding-loss',
   'unknown-alert-kind',
@@ -186,6 +186,12 @@ const anchorsIncident = (r: HomeRecord, a: ActiveIncident): boolean =>
   r.incidentId === a.id && r.phase === 'incident' && r.kind === a.kind && r.incidentKey === a.key;
 /** An existing journal that could not be archived must not be replaced. */
 class JournalStuck extends Error {}
+
+let aHomeFailed = false;
+/** Whether any home of this process has disabled itself. No home reads this,
+ *  and nothing takes it back: the notices it skipped stay unsent.
+ *  All test files of one `bun test` run share this record. */
+export const noticeHomeFailedInThisProcess = (): boolean => aHomeFailed;
 
 const missing = (error: unknown) => {
   const code = (error as NodeJS.ErrnoException).code;
@@ -406,6 +412,7 @@ export class NoticeHome {
       'No fallback/replay. ' +
       (this.shutdownDeadline === null ? 'Agent core continues.' : 'Framework teardown continues.'));
     this.disabled ??= reason;
+    aHomeFailed = true;
   }
   private enqueue(work: () => Promise<void>): void {
     if (this.shutdownDeadline !== null || this.disabled) return;

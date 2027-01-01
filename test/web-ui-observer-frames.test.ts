@@ -1135,4 +1135,34 @@ describe('what each client is sent', () => {
     await host.fence([c]);
     expect(c.framesOf('trace').map((f) => (f.event as { messageId: string }).messageId)).toEqual(['after']);
   });
+
+  test('an observer that signs in once the host has begun to stop is refused and closed, not as one denied, so that its page tries again', async () => {
+    const c = await host.waitingForHello('dashboard');
+    const closed = new Promise<number>((done) => c.ws.addEventListener('close', (event) => done(event.code)));
+    try {
+      host.module.refuseFromNowOn();
+      c.hello();
+      expect(await closed).toBe(1012);
+      expect(c.frames.map((f) => f.type)).toEqual(['observer-auth-required', 'error']);
+      expect(c.frames[1]).toEqual({ type: 'error', message: 'the host is stopping, so nothing was done; try again once it is back' });
+    } finally {
+      c.ws.close();
+      host.rebind();
+    }
+  }, 10_000);
+});
+
+test('a stopping host tells full clients that it is detached, and no observer', async () => {
+  const host = await startObservedHost({ grants: { all: ['messages', 'thinking', 'tools', 'health', 'ops', 'debug'] } });
+  try {
+    const [operator, observer] = [await host.operator(), await host.observer('all')];
+    await host.module.stop();
+    await operator.until('host-detached');
+    host.rebind();
+    await host.fence([operator, observer]);
+    expect(operator.framesOf('host-detached')).toHaveLength(1);
+    expect(observer.framesOf('host-detached')).toEqual([]);
+  } finally {
+    await host.stop();
+  }
 });

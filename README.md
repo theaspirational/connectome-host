@@ -162,7 +162,7 @@ the agent's own model, and summaries voiced as the agent itself
 context-manager's default label unless a recipe sets its own
 (`summaryContextLabel`). The sizes come in two sets, and the model picks one
 (`src/memory-defaults.ts`). A model that binds a reply's thinking to its
-request (Fable 5.1 and 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, the Mythos
+request (Fable 5.1 and 5.2, Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, the Mythos
 models, and a Claude model the host doesn't list) loses the thinking behind
 every reply after a fold's first change, on an account that enforces the
 binding. So its set folds seldom, and far each
@@ -904,6 +904,10 @@ unknown-key warning, like those at the other levels.
   and incident notices without a model turn. Fixed operator-attested binding,
   bounded private journal and no retry of ambiguous delivery; see
   [trust limits and later-pilot preconditions](docs/agent-service-home.md).
+- **Liveness beacon** (`modules.beacon`, opt-in) — on a timer, tells a
+  watcher outside the machine that the host is alive and able to work, so a
+  host that dies, loses its network or wedges is noticed by its silence; see
+  [Being noticed when the host goes quiet](docs/DEPLOYMENTS.md#being-noticed-when-the-host-goes-quiet).
 - **Autobiographical memory** — context-manager folds older history into
   memories the agent writes in its own voice by default (see
   [compression instructions](docs/compression-instructions.md)). The memories
@@ -1019,14 +1023,16 @@ unknown-key warning, like those at the other levels.
   (`modules.ttsRelay`) for voice clients
 - **Extensions** (top-level `extensions`) — local modules that register
   custom context strategies, framework modules, or Web UI routes and page
-  scripts for the operator
+  scripts for the operator. One that reports its own work
+  lets `connectome stop-if-idle` stop its host
+  ([`docs/fleet-protocol.md`](docs/fleet-protocol.md) §1.3)
 
 **Looking after it**
 
 - **Web UI** (`modules.webui`) — browser operator console, below
 - **TUI, readline and batch modes** — OpenTUI interactive terminal, `--no-tui` for a plain prompt, or piped stdin for a one-shot batch run
 - **Headless mode** — `--headless`: no terminal, JSONL over a Unix socket; how residents run under a supervisor
-- **Self-restart** (opt-in, `modules.selfRestart`) — `lifecycle--restart`: the agent restarts its own host, for an edited recipe or rebuilt code. It happens once the asking turn has ended; the host exits with code 75 for its supervisor to start it again, so enable it only under one that does (launchd `KeepAlive`, systemd `Restart=on-failure`, a fleet parent's `autoRestart`, which is off unless the child's entry sets it, and which counts a self-restart toward its cap of 3 restarts in 60 s). A fleet parent's own self-restart stops its children as any shutdown does, and the restarted parent starts again only its `autoStart` children. `cooldownMinutes` (default 10) spaces restarts out
+- **Self-restart** (opt-in, `modules.selfRestart`) — `lifecycle--restart`: the agent restarts its own host, for an edited recipe or rebuilt code. It happens once the asking turn has ended and nothing is in flight, work that an extension reports included; the host exits with code 75 for its supervisor to start it again, so enable it only under one that does (launchd `KeepAlive`, systemd `Restart=on-failure`, a fleet parent's `autoRestart`, which is off unless the child's entry sets it, and which counts a self-restart toward its cap of 3 restarts in 60 s). A fleet parent's own self-restart stops its children as any shutdown does, and the restarted parent starts again only its `autoStart` children. `cooldownMinutes` (default 10) spaces restarts out
 - **Own code** (opt-in, `modules.ownCode: { on, alone? }`) — `own-code--change`: the agent changes a copy of the host, agent-framework
   and context-manager, and the host restarts into it once a person has said yes. See [docs/own-code.md](docs/own-code.md)
 - **Self-update** (opt-in, `modules.selfUpdate`) — `lifecycle--update`: the agent's own `/update`. It checks what's out, installs a release beside the running one, and arms a restart onto it for the host's first quiet moment. A restart arms only on a headless host that started with `CONNECTOME_SUPERVISED=1`. `connectome service install` sets that only for a service that restarts the host when it exits with 75 and when it exits with 1. Anywhere else, the restart refuses and says why. The changelog's entry has the rest

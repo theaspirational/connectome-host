@@ -39,12 +39,14 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { types } from 'node:util';
 import { inRunningApp } from './own-code/store.js';
 import { HOST_ROOT } from './update/host.js';
 import type { AutobiographicalConfig, ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
 import type { Recipe, RecipeExtension, RecipeStrategy } from './recipe.js';
+import type { ExtensionHold } from './web/update-text.js';
 import type { ProviderRoute, ProviderRouteSpec } from './provider-route.js';
 import type { WebNoticeRenderer } from './web/ops-alert-notices.js';
 import {
@@ -383,6 +385,24 @@ export interface ExtensionApi {
    *  claim is told as an alert of an unknown kind. Each kind is classed by
    *  one extension; the home's own kinds are not classed. */
   registerNoticeHomeClass(kind: string, homeClass: NoticeHomeClass): void;
+  /** Tell the host how much work the extension has under way, over all its
+   *  instances; what to count is in docs/fleet-protocol.md §1.3. While it is
+   *  above 0, `connectome stop-if-idle` is refused as busy, and a restart or an
+   *  update that an agent armed, and `--exit-when-idle`, wait, with no time
+   *  limit. No other stop, no restart a person asks for and no session switch
+   *  waits for this work. A function that throws or returns no count refuses
+   *  stop-if-idle, but holds none of those that wait: the host logs it and goes
+   *  ahead. Call it before `register()` returns or, if it returns a Promise, as
+   *  an async one does, before that settles. It throws once `register()` has
+   *  returned anything else, another thenable included, or once the host has
+   *  seen the Promise settle, which can be a few microtasks later. Absent on
+   *  older hosts, so call `api.reportWork?.(…)`. */
+  reportWork(count: () => number): void;
+  /** True once a stop that heeds `reportWork` has begun, which is before any
+   *  module's `stop()` runs: start no work from then on. Those are stop-if-idle,
+   *  a restart or an update that an agent armed, and `--exit-when-idle`. Any
+   *  other stop leaves it false. Read it from `api` each time. */
+  readonly stopClaimed: boolean;
 }
 
 export type WebRouteHandler = (req: Request) => Response | Promise<Response>;
@@ -423,6 +443,109 @@ export interface ExtensionRegistry {
 }
 
 const WEB_ROUTE_PATH = /^(?!scripts\/)[\w-][\w.-]*(\/[\w-][\w.-]*)*$/;
+export interface LoadedExtension {
+  extensionName: string;
+  reporters: Array<() => unknown>;
+}
+
+export interface ExtensionWork {
+  loaded: LoadedExtension[];
+  stopClaimed: boolean;
+}
+
+export function newExtensionWork(): ExtensionWork {
+  return { loaded: [], stopClaimed: false };
+}
+
+export function extensionsWithoutReport(declared: string[], work: ExtensionWork): string[] {
+  const loaded = new Set(work.loaded.map((each) => each.extensionName));
+  const silent = work.loaded.filter((each) => each.reporters.length === 0).map((each) => each.extensionName);
+  return [...new Set([...declared.filter((name) => !loaded.has(name)), ...silent])];
+}
+
+export function extensionAtWork(work: ExtensionWork): string | null {
+  let atWork: string | null = null;
+  for (const { extensionName, reporters } of work.loaded) {
+    for (const report of reporters) {
+      if (readReport(extensionName, report) > 0) atWork ??= extensionName;
+    }
+  }
+  return atWork;
+}
+
+export interface ExtensionReports {
+  atWork: string[];
+  unreadable: Array<{ extensionName: string; why: string }>;
+}
+
+export function readExtensionReports(work: ExtensionWork): ExtensionReports {
+  const atWork = new Set<string>();
+  const unreadable: ExtensionReports['unreadable'] = [];
+  for (const { extensionName, reporters } of work.loaded) {
+    for (const report of reporters) {
+      try {
+        if (readReport(extensionName, report) > 0) atWork.add(extensionName);
+      } catch (err) {
+        unreadable.push({ extensionName, why: err instanceof Error ? err.message : 'its reportWork function failed' });
+      }
+    }
+  }
+  return { atWork: [...atWork], unreadable };
+}
+
+export const EXTENSION_QUIET_MS = 500;
+
+export class ExtensionHolds {
+  private request: string | null = null;
+  private readonly held = new Map<string, { since: string; seenAt: number; idleAt: number | null }>();
+  private readonly unreadableNamed = new Set<string>();
+
+  constructor(private readonly work: ExtensionWork, private readonly monotonic: () => number = () => performance.now()) {}
+
+  look(request: string): ExtensionReports & { holds: ExtensionHold[] } {
+    if (request !== this.request) {
+      this.held.clear();
+      this.unreadableNamed.clear();
+    }
+    this.request = request;
+    const reports = readExtensionReports(this.work);
+    const now = this.monotonic();
+    for (const name of reports.atWork) {
+      this.held.set(name, { since: this.held.get(name)?.since ?? new Date().toISOString(), seenAt: now, idleAt: null });
+    }
+    const notIdle = new Set([...reports.atWork, ...reports.unreadable.map((each) => each.extensionName)]);
+    for (const [name, hold] of this.held) {
+      if (notIdle.has(name)) continue;
+      hold.idleAt ??= now;
+      if (now - hold.idleAt >= EXTENSION_QUIET_MS) this.held.delete(name);
+    }
+    const holding = [...this.held].filter(([, { seenAt }]) => now - seenAt < EXTENSION_QUIET_MS);
+    return { ...reports, holds: holding.map(([extension, { since }]) => ({ extension, since })) };
+  }
+
+  firstUnreadable(extensionName: string): boolean {
+    if (this.unreadableNamed.has(extensionName)) return false;
+    this.unreadableNamed.add(extensionName);
+    return true;
+  }
+}
+
+function readReport(extensionName: string, report: () => unknown): number {
+  let count: unknown;
+  try {
+    count = report();
+  } catch (err) {
+    throw new Error(
+      `extension "${extensionName}": its reportWork function threw: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (typeof count === 'number' && Number.isInteger(count) && count >= 0) return count;
+  if (count instanceof Promise) count.catch(() => {});
+  throw new Error(
+    `extension "${extensionName}": its reportWork function returned ${typeof count === 'number' ? count : `a value of type ${typeof count}`}, not a count`,
+  );
+}
 
 export const BUILTIN_STRATEGY_TYPES = ['autobiographical', 'passthrough', 'frontdesk'] as const;
 
@@ -467,10 +590,10 @@ export function requestGuardHooks(current: () => readonly RequestGuard[]): { hoo
 }
 
 /** `memory`: what the entry of the session they are loaded for names (SessionMeta.memory). */
-export async function loadExtensions(recipe: Recipe, memory?: string): Promise<ExtensionRegistry> {
+export async function loadExtensions(recipe: Recipe, work: ExtensionWork = newExtensionWork(), memory?: string): Promise<ExtensionRegistry> {
   const registry = emptyExtensionRegistry();
   for (const [name, ext] of Object.entries(recipe.extensions ?? {})) {
-    await loadOneExtension(name, ext, registry, memory);
+    await loadOneExtension(name, ext, registry, work, memory);
   }
   return registry;
 }
@@ -479,6 +602,7 @@ async function loadOneExtension(
   name: string,
   ext: RecipeExtension,
   registry: ExtensionRegistry,
+  work: ExtensionWork,
   memory: string | undefined,
 ): Promise<void> {
   if (!isAbsolute(ext.path)) {
@@ -509,6 +633,8 @@ async function loadOneExtension(
   }
 
   const config = ext.config ?? {};
+  const loaded: LoadedExtension = { extensionName: name, reporters: [] };
+  let registering = true;
   const api: ExtensionApi = {
     ...(memory !== undefined ? { sessionMemory: memory } : {}),
     registerSessionMemory(sessionMemory) {
@@ -635,16 +761,33 @@ async function loadOneExtension(
       }
       registry.noticeHomeClasses.set(kind, homeClass);
     },
+    reportWork(count) {
+      if (!registering) {
+        throw new Error(`extension "${name}": reportWork was called after register() had finished; call it from register(), once for all instances`);
+      }
+      if (typeof count !== 'function') {
+        throw new Error(`extension "${name}": reportWork requires a function that returns a count`);
+      }
+      loaded.reporters.push(count);
+    },
+    get stopClaimed() {
+      return work.stopClaimed;
+    },
   };
 
+  work.loaded.push(loaded);
   try {
-    await Promise.resolve((register as (api: ExtensionApi, config: Record<string, unknown>) => unknown)(api, config));
+    const result = (register as (api: ExtensionApi, config: Record<string, unknown>) => unknown)(api, config);
+    registering = types.isPromise(result);
+    await Promise.resolve(result);
   } catch (err) {
     throw new Error(
       `extension "${name}" (${ext.path}): register() threw: ` +
       `${err instanceof Error ? err.message : String(err)}`,
       { cause: err },
     );
+  } finally {
+    registering = false;
   }
 }
 

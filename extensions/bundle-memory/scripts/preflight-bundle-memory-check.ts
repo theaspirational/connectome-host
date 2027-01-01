@@ -34,7 +34,7 @@ const { effectiveMaxTokens } = await hostModule('src/recipe-fit.ts') as {
   effectiveMaxTokens(recipe: Recipe, model: string): number;
 };
 const { isolateTools, loadExtensions } = await hostModule('src/extensions.ts') as {
-  loadExtensions(recipe: Recipe, memory?: string): Promise<{
+  loadExtensions(recipe: Recipe, work?: undefined, memory?: string): Promise<{
     toolIsolation?: unknown; storeChecks: readonly unknown[]; sessionMemory?: { madeFor(id: string): string | undefined };
   }>;
   isolateTools(registry: unknown, recipe: Recipe, servers: McplServerConfig[], storePath: string): ToolIsolationResult | undefined;
@@ -822,7 +822,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
     const lost = layout.soleStore ? soleStoreOf(dataDir) : undefined;
     const memory = lost === undefined ? selectedMemory(dataDir) : (await loadExtensions(recipe)).sessionMemory?.madeFor(lost);
     const bundlePath = sessionBundlePath(resolvedConfig.bundlePath, memory);
-    const extensions = await loadExtensions(recipe, memory);
+    const extensions = await loadExtensions(recipe, undefined, memory);
     if (!extensions.toolIsolation) {
       throw new Refusal('extension-no-tool-isolation', 'bundle-memory extension did not register toolIsolation');
     }

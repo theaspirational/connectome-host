@@ -76,6 +76,7 @@ import { FLEET_BEGIN_ENV, FLEET_CHILD_ENV, waitToBeListed } from './fleet-begin.
 import { FleetModule, type FleetModuleConfig } from './modules/fleet-module.js';
 import { ActivityModule } from './modules/activity-module.js';
 import { NoticesModule } from './modules/notices-module.js';
+import { beaconFor, beaconSessionStarted, detachBeacon, stopBeacon } from './beacon.js';
 import { noticeHomeDirectory } from './modules/notice-home.js';
 import { randomUUID } from 'node:crypto';
 import { SubscriptionGcModule } from './modules/subscription-gc-module.js';
@@ -154,7 +155,7 @@ import { quarantineAlarm, type QuarantineStatus } from './web/quarantine-alert.j
 import { wireLoadRepairAlert } from './web/load-repair-alert.js';
 import { logKeepaliveEvent } from './cache-keepalive-log.js';
 import {
-  freshStrategies, isolateTools, loadExtensions, requestGuardHooks, withToolIsolation, type BranchMemory, type ExtensionRegistry, type RequestGuard, type SessionMemory, type TopicMemory,
+  freshStrategies, isolateTools, loadExtensions, newExtensionWork, requestGuardHooks, withToolIsolation, type BranchMemory, type ExtensionRegistry, type ExtensionWork, type RequestGuard, type SessionMemory, type TopicMemory,
 } from './extensions.js';
 import { extensionRecipeFault } from './extension-recipe-check.js';
 import { tokenCommandProvider } from './token-command.js';
@@ -220,6 +221,7 @@ interface AppContext {
    */
   bootTraces?: BootTraceHold;
   stopping?: boolean;
+  extensionWork?: ExtensionWork;
   switching?: boolean;
   switchSettled?: Promise<{ madeStopFailed: boolean }>;
   onFrameworkReplaced?: () => void;
@@ -341,18 +343,15 @@ async function createFramework(
   callLedger: CallLedger | null,
   quotaMeter: QuotaMeter | null,
   credentials: CredentialMonitor | null,
-  subscriptionUnmetered = false,
-  extensions?: ExtensionRegistry,
+  subscriptionUnmetered: boolean,
+  extensionRegistry: ExtensionRegistry,
   onCleanupStopFailed?: () => void,
   providerRoute?: (spec: ProviderRouteSpec) => ProviderRoute,
-  /** What the session's entry names as its memory, for the extensions loaded here. */
-  sessionMemory?: string,
 ): Promise<AgentFramework> {
   const model = resolveModel(recipe);
   const modules = recipe.modules ?? {};
   const timeZone = resolveTimeZone(recipe.agent.timezone);
 
-  const extensionRegistry = extensions ?? await loadExtensions(recipe, sessionMemory);
   activeRequestGuards = extensionRegistry.requestGuards;
   activeSessionMemory = extensionRegistry.sessionMemory;
   activeBranchMemory = extensionRegistry.branchMemory;
@@ -398,6 +397,7 @@ async function createFramework(
         if (c.env !== undefined) entry.env = envText(c.env);
         if (c.subscription !== undefined) entry.subscription = c.subscription;
         if (c.autoRestart !== undefined) entry.autoRestart = c.autoRestart;
+        if (c.noteDirectMessages !== undefined) entry.noteDirectMessages = c.noteDirectMessages;
         return entry;
       });
     }
@@ -760,6 +760,16 @@ agents: [withToolIsolation(agentConfig, isolated)],
       noticesModule.setKnownServers([...new Set([...operatorsFinal, ...connected].map((server) => server.id))]);
       noticesModule.setFramework(framework);
     }
+    // One beacon per process: a session switch points it at the new framework, and it goes on reporting.
+    const beacon = beaconFor(modules.beacon, (startedWith ??= readHostVersions()).host.version, {
+      agentName,
+      credential: () => {
+        const kind = credentials?.snapshot().kind;
+        return kind === undefined || kind === 'ok' ? null : kind;
+      },
+    });
+    beacon?.setFramework(framework);
+    beacon?.start();
     if (activityModule) {
       activityModule.setFramework(framework);
     }
@@ -794,6 +804,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     return framework;
   } catch (error) {
+    detachBeacon();
     await stopAfterFailedSetup(framework, onCleanupStopFailed);
     throw error;
   }
@@ -955,7 +966,9 @@ async function runPiped(app: AppContext) {
       await mkdir(dir, { recursive: true }).catch(() => {});
       await Promise.all(serverIds.map((id) => appendMcplLogLine(dir, id, now, BATCH_MCPL_LOG_NOTE)));
     }
-    await stopFramework(app.framework);
+    // The watcher is told while the framework stops: the report costs the stop no time.
+    const told = stopBeacon();
+    try { await stopFramework(app.framework); } finally { await told; }
     const webUiUrl = getWebUiModule(app.framework)?.listeningUrl();
     if (webUiUrl) console.log(batchWebUiNotice(webUiUrl));
     return;
@@ -1026,7 +1039,8 @@ async function runPiped(app: AppContext) {
     if (app.selectionFailure) throw app.selectionFailure;
     app.stopping = true;
     console.log('\nShutting down...');
-    await stopFramework(app.framework);
+    const told = stopBeacon();
+    try { await stopFramework(app.framework); } finally { await told; }
     if (restarting) {
       await stopWebUiServer().catch((error: unknown) => {
         terminal.say(`[webui] closing the Web UI's server for the restart failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1106,12 +1120,13 @@ async function main() {
   // its terminal first, so their boot lines go to its error log.
   if (noTui && !batch && operator.recipe.modules?.setup === true) earlyTerminal = openReadlineTerminal(config.dataDir, shownPrompt);
   // For the session that is selected now: its entry can name a memory of its own.
-  let extensions = await loadExtensions(operator.recipe, selectedMemory(config.dataDir));
+  const extensionWork = newExtensionWork();
+  let extensions = await loadExtensions(operator.recipe, extensionWork, selectedMemory(config.dataDir));
   const extensionFault = (recipe: Recipe, origin: RecipeOrigin): string | undefined => extensionRecipeFault(extensions, recipe, origin, resolveModel(recipe));
   const refusedByExtension = extensionFault(operator.recipe, operator.origin);
   if (refusedByExtension !== undefined) throw new StartRefusal(refusedByExtension);
   const settled = await extensionsWithOwnSettings(operator, config.dataDir, extensions,
-    (withOwn) => loadExtensions(withOwn, selectedMemory(config.dataDir)), extensions.recipeValidators.length > 0 ? extensionFault : undefined);
+    (withOwn) => loadExtensions(withOwn, extensionWork, selectedMemory(config.dataDir)), extensions.recipeValidators.length > 0 ? extensionFault : undefined);
   extensions = settled.extensions;
   const own = startOwnSettings(operator, config.dataDir, settled.more);
   let ownCheck = own.check;
@@ -1425,7 +1440,7 @@ async function main() {
   }
   const lost = soleStoreOf(config.dataDir);
   const memory = lost === undefined ? undefined : extensions.sessionMemory?.madeFor(lost);
-  if (memory !== undefined) extensions = await loadExtensions(recipe, memory);
+  if (memory !== undefined) extensions = await loadExtensions(recipe, extensionWork, memory);
   const reselected = await reselectSoleStore(config.dataDir, {
     trialOver,
     agentName: (sidecar) => resolveAgentName({ explicit: recipe.agent.name, sidecar, default: 'agent' }).name,
@@ -1583,12 +1598,15 @@ async function main() {
     quotaMeter,
     credentials,
     subscriptionUnmetered: !!codexGate,
+    extensionWork,
 
     switchSession(id: string) {
       const newStorePath = sessionManager.getStorePath(id);
       return switchSessionSteps(this, {
         stopOld: async () => {
           handleExport(this);
+          // Between the two sessions the beacon follows neither; a switch that fails leaves it saying so.
+          detachBeacon();
           await stopForSessionSwitch(this.framework, id);
         },
         select: () => {
@@ -1604,15 +1622,22 @@ async function main() {
             throw error;
           }
         },
-        make: (onCleanupStopFailed) => {
+        make: async (onCleanupStopFailed) => {
+          const reloaded = await loadExtensions(recipe, extensionWork, sessionManager.memoryOf(id));
           return createFramework(membrane, newStorePath, recipe, this.agentName, settingsModule, callLedger, quotaMeter,
-            credentials, !!codexGate, undefined, onCleanupStopFailed, providerRoute, sessionManager.memoryOf(id));
+            credentials, !!codexGate, reloaded, onCleanupStopFailed, providerRoute);
         },
         install: async (next) => {
           this.framework = next;
           this.frameworkSessionId = id;
           this.onFrameworkReplaced?.();
-          await startFramework(next, null);
+          try {
+            await startFramework(next, null);
+          } catch (error) {
+            detachBeacon();
+            throw error;
+          }
+          beaconSessionStarted();
           this.userMessageCount = 0;
           resetBranchState(this.branchState);
           nameSessionFromMessages(this, requestsGuarded);
@@ -1641,6 +1666,7 @@ async function main() {
     extensions,
     places: () => placesForTrial ?? (installHere === null ? null : trialPlaces(installHere.root)),
   });
+  beaconSessionStarted();
   if (backupLayout) {
     try {
       recordLayout({

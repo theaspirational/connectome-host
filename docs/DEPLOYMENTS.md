@@ -178,7 +178,8 @@ turn or its retry, a text or command it is still reading or handling, an event
 it is processing, a queued, gated or parked wake, a wake the wake gate holds on
 a timer such as a debounced batch or a `skip_reply` self-wake, a background
 script, a subagent, a session switch, an operator's work, a quarantine release,
-an update or an armed restart, a notice being posted, context maintenance, or
+an update or an armed restart, a notice being posted, a command or read from
+the Web UI, a recipe extension's own work, context maintenance, or
 less than 500 ms of quiet), it answers `busy` with the first
 thing it found and keeps serving: nothing is armed for later. Otherwise it
 starts its ordinary stop in the same step, refuses texts and commands from
@@ -190,10 +191,17 @@ the host answered `closed` and its process has gone, 3 when the host was busy,
 and 1 otherwise. It waits at most 180 s, never retries and never kills.
 Exit 1 after the request was sent can still mean the host is stopping: ask its
 supervisor. The host refuses this path when it runs with `--exit-when-idle`,
-a fleet, the Web UI, a notices home, recipe extensions or `conversations`;
-stop those the ordinary way. A host whose wake rules include a `judge` rule, or that runs an
-MCPL heartbeat server, always answers `busy` (docs/fleet-protocol.md §1.2). A
-host whose framework, while it was created, emitted more traces than it keeps
+a fleet, `conversations` or a recipe extension that doesn't report its work
+(`extensions`; `headless.log` names it), and when its notices home has
+failed (`notices-home-failed`: a notice it accepted may be missing from its
+journal, so look there first);
+stop those the ordinary way. A host whose wake rules include a `judge` rule
+always answers `busy` (docs/fleet-protocol.md §1.2). With heartbeat-mcpl, a
+reminder due while the host is down fires after the next start, but a tick is
+skipped and its interval starts over, so a job that runs more often than the
+interval keeps the heartbeat from ever ticking; `modules.heartbeat` keeps its
+next tick across stops (see "Moving a resident off heartbeat-mcpl" below). A host
+whose framework, while it was created, emitted more traces than it keeps
 for replay and queued events answers `busy` (`processing-unseen`) until the
 framework has completed an event that isn't an `external-message` and was
 queued after `create()` returned, so that the host saw its `process:received`
@@ -453,7 +461,7 @@ Two traps. First, any open of a store with a normal strategy configuration chunk
 
 **Signed thinking is bound to its model.** A transcript's signed thinking blocks replay only on the model that made them, and any other model refuses the request. The API also refuses a request that changes the shape of a turn around a thinking block that it keeps, such as by splitting the turn, reordering it or inserting something before the block: "thinking blocks cannot be modified".
 
-**On Fable 5.1 and 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5, and, by the host's table, the Mythos models, a block is bound to its request too:** to the conversation and the head (system text, tools, model) that it was minted under. Once those differ, as after a fold, an account that enforces the binding refuses a request that carries the block. context-manager leaves out the thinking that a fold invalidates (anima-research/context-manager#155). Through the Anthropic API, the host also sends the first five models the drop control on agent turns, so that the provider drops such a block rather than refusing the request. It also passes each model's window. With both, agent-framework doesn't break a turn's stream at `maxStreamTokens` (or the `/budget` command's value). The stream breaks mid-turn for its size only where its next request would pass the window, and a fresh compile carries the turn on.
+**On Fable 5.1 and 5.2, Opus 5.5 and 5.6, Sonnet 5.5 and 5.6 and Haiku 5.5, and, by the host's table, the Mythos models, a block is bound to its request too:** to the conversation and the head (system text, tools, model) that it was minted under. Once those differ, as after a fold, an account that enforces the binding refuses a request that carries the block. context-manager leaves out the thinking that a fold invalidates (anima-research/context-manager#155). Through the Anthropic API, the host also sends the first seven models the drop control on agent turns, so that the provider drops such a block rather than refusing the request. It also passes each model's window. With both, agent-framework doesn't break a turn's stream at `maxStreamTokens` (or the `/budget` command's value). The stream breaks mid-turn for its size only where its next request would pass the window, and a fresh compile carries the turn on.
 
 Not every account binds: some still show the model such a block. So at start, the host checks each such model that the recipe uses (the agent's model, and its subagents' default). It mints one block and replays it under a changed system text, in a few small requests that `[thinking-binding]` lines in its log report on. It skips the check when the recipe's `agent.formatter` is `anthropic-xml`, when the provider is the mock, and when `THINKING_BINDING_PROBE` is `off`, `0`, `false` or `no`. Where the account showed the block, the agent and its subagents send their thinking as stored. They send it without the drop control, since the control would have the block dropped. That holds only on the Anthropic route, for a model that takes the control. If a gateway later moves the agent to an account that refuses such a block, the first refusal turns the control on for the rest of the run, and the host sends the request again. Where the account refused or dropped the block, the agent and its subagents leave such thinking out, as above. A start at which the check can't tell uses what the check last found on the same route (`$DATA_DIR/thinking-binding.json`), or else leaves such thinking out. `THINKING_BINDING_PROBE=off` skips the check.
 
@@ -485,6 +493,135 @@ The host sends a `compression-quarantine` alert for the recipe's agent, and repe
 - `runtimeSettings`;
 - `loadRepair`: the newest load repair that the agent's strategy made, absent while it has made none;
 - `readFailures`: present only when one of those reads failed, with what it said. A read fails when it throws. The read of `compressionQuarantine` also fails when context-manager marks the status `unreadable`, and such an agent has no entry in that section.
+
+### Being noticed when the host goes quiet
+
+Outage notices (`modules.notices`) and `/healthz` cover a host that is up and
+can say what is wrong. A host that is dead, cut off from the network or wedged
+says nothing, and a resident left to its own work has nobody waiting on an
+answer who would notice. `modules.beacon` reports the other way round: on a
+timer the host tells a watcher on another machine that it is alive, and the
+watcher raises the alarm when the reports stop.
+
+```json
+"modules": {
+  "beacon": { "url": "https://gateway.example/gate/beacon", "token": "${ANTHROPIC_API_KEY}" }
+}
+```
+
+The host POSTs to four URLs:
+
+| URL | Says |
+|---|---|
+| `<url>` | Working. Sent every `everyMs` (default 60000, 10000 at least, a day at most) |
+| `<url>/fail` | Up, but unable to work: sent in place of the above while an alert that stops the host is open, a turn is stalled, or a session switch has left the host with no session |
+| `<url>/start` | The host started. Sent once per process, not per session |
+| `<url>/stop` | A clean shutdown: a stop signal, a quit from the console, an idle stop, or a batch run that finished |
+
+The state goes on the end of the URL's path. A slash at the end of the path is
+dropped (`https://w.example/ping/` reports to `/ping`, `/ping/fail` and so
+on), and a query stays after the state (`/ping/fail?k=v`). A URL with a
+username or password in it is refused; use `token`.
+
+Two kinds of watcher take these. An inference gateway that watches its agents
+takes them at its beacon address, with the agent's gateway token as `token`
+(the same one the host puts in its key slot); its operator guide says where
+its alerts go. A dead-man's-switch service with ping URLs of that shape works
+as well: give it the ping URL and no `token`, and set its period and grace to
+match `everyMs`. Such a service ignores the body and `/stop`, so it will count
+a deliberate stop as an outage.
+
+The watcher has to live on another machine: one on the same VM goes down with
+the host it watches.
+
+"Unable to work" means one of these is true:
+
+- An `ops:alert` of a kind in `failOn` is open. The default is the kinds
+  outage notices reply to: `hard-down`, `quota-spent`, `auth-expired`,
+  `auth-rejected`, `auth-login-required` (and `provider-hold`, which outage
+  notices list and the framework no longer emits). A warning such as
+  `auth-expiring`, or one MCPL server being down, does not count unless you add it:
+  `"failOn": ["hard-down", "mcpl-down", …]` replaces the list. The alerts
+  counted are those of the recipe's own agent, of its MCPL servers (an
+  `mcpl-down` closes when that server reconnects) and of the provider
+  credential. A subagent's alert is not counted: it is that subagent's
+  condition, and the host goes on working. The credential's condition belongs
+  to the process, so it is still reported after a session switch.
+- An agent has held a turn for `stallMs` (default 45 minutes) with nothing to
+  show the turn moving, reported as `stalled`. See "What `stalled` sees"
+  below. A resident with nothing to do is not stalled, however long it is
+  quiet. `0` turns the check off.
+- A session switch stopped the old session and no new one has been running
+  for a minute, reported as `no-session`: the switch failed, and the host is
+  up with nothing in it. Until the new session runs, the host goes on
+  reporting what it last reported, so a failing host is not announced as
+  recovered by its switch.
+
+`failOn` is for kinds that close: by a `-clear` alert, by a turn that
+completes, or (`mcpl-down`) by the server coming back. `provider-wait` has
+no such close and would hold the host in `/fail` until its next session.
+`credential-unsaved` does close, but it is forgotten at a session switch:
+what carries over is the credential's main condition, and this is a
+separate flag.
+
+A wedged event loop needs no check of its own: the timer stops with it.
+
+#### What `stalled` sees
+
+`stalled` is a heuristic, and the silence of a dead host is the signal to
+rely on. It catches a provider stream that hangs without a byte, a turn
+stuck while it is put together or while what it said is delivered, a tool
+call that never returns, and an event a module never finishes handling.
+
+Each agent's turn has its own clock, moved by that agent's own inference
+traces. Another agent's work does not move it, and neither do people writing
+to a stuck resident. An event not yet handled has a clock that moves only
+when an event completes. A turn kept waiting on purpose is not stalled: a
+retry's wait, a budget hold, or a provider hold or stated wait that keeps the
+agent's call from starting.
+
+What it does not see:
+
+- A tool that never returns, on a host where other agents are busy. An agent
+  waiting on a tool may be waiting on a subagent, so while it waits, tool
+  activity and other agents' inference count as its progress.
+- A module hung on a tool's result, until another event arrives.
+- A conversation fork hung while what it said is delivered, when a provider
+  wait or a parked wake is also held for it: a fork's calls are not scheduled
+  as its own, so such a hold always reads as holding it.
+
+What it may report falsely:
+
+- A single tool call that runs longer than `stallMs` in silence. Raise
+  `stallMs` for a resident that makes such calls.
+- A provider call that streams nothing visible for longer than `stallMs`
+  (tool input sent natively, thinking with no visible deltas). The framework
+  ends a call that says nothing after about 31 minutes at least, longer with
+  a large `maxTokens` (about 53 minutes at 262144) and never with
+  `inferenceBounds: false`. Keep `stallMs` above what applies to the
+  resident; the default clears only the 31 minutes.
+- A turn parked behind a summarizer call that itself runs longer than
+  `stallMs`.
+- A subagent run synchronously by an operator's command, which leaves the
+  parent holding a turn with no inference of its own.
+
+The body is JSON with `everyMs`, `version` (the host's), `instance` when the
+recipe sets one, and `alerts`, the kinds that make it unable to work. No alert
+text and nothing from the conversation is sent. `instance` tells two hosts
+that report for the same agent apart.
+
+A watcher that cannot be reached costs one log line per outage
+(`[beacon] the watcher at … did not take a report`) and nothing else: reports
+go on, and nothing the agent does waits for them. Reports go out one at a
+time, so a slow one is never overtaken by the next. The stop report is sent
+while the host shuts down and is given 2 seconds at most.
+
+A watcher that answers and refuses (a 4xx other than 408 and 429: a wrong
+token, a wrong path, an instance it will not enrol) is a different case. It may never have taken a
+report from this host, and a watcher that learns of a host from its first
+report would then tell nobody when the host goes down. The host raises its own
+`beacon-refused` alert, once, which outage notices carry to the status
+channels, and clears it when a report is taken.
 
 ---
 
@@ -660,6 +797,17 @@ again to a fleet child whose socket another client took, and a child's socket
 keeps one client. So a person connected to a fleet child's socket loses that
 connection at each try. That goes on until the restart goes ahead, or until the
 agent's `lifecycle--update cancel` or the person's own Restart ends the wait.
+The agent's restart also waits while a recipe extension, here or on a fleet
+child, reports work under way, and so does its plain `lifecycle--restart`, for
+this host's extensions. There is no time limit. While it waits, `/update`,
+`connectome status`, the Web UI's Health and the agent's own check name the
+extension and say since when; for a plain `lifecycle--restart`, only the agent's
+own tools do. `headless.log` names it too (`waits for work reported by extension
+"…"`), again once an hour. A fleet child's extension is named in the child's own
+`headless.log` instead. If the extension hangs, the agent can cancel, or
+you can stop the host the ordinary way. For an update, the person's own Restart
+also goes ahead: it doesn't wait for this work. An extension whose count can't be
+read is logged and holds neither (docs/fleet-protocol.md §1.3).
 
 **Updating.** Update, Restart (with its three ways on when turns don't end) and
 Go back are each an `/update` command, and in the Web UI a button. Restart's and
