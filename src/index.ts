@@ -1660,6 +1660,7 @@ async function main() {
   // dropped the traces create() replays; hold them from here (see
   // AppContext.bootTraces), before startFramework calls start().
   if (headless) app.bootTraces = holdBootTraces(framework);
+  if (headless) throw new Error('REHEARSAL: this build does not come up');
   await startFramework(framework, installHere, {
     dataDir: config.dataDir,
     activeStore: storePath,
