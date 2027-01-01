@@ -13,7 +13,8 @@ async function setUp() {
     },
   };
   const module = new ActivityModule({ initialChannels: ['zulip:general'] });
-  const ctx = { getState: () => null, setState: () => {}, getModule: () => undefined } as unknown as ModuleContext;
+  const workspace = { readFileFromDisk: async () => ({ bytes: Buffer.from('origin: zulip#general#from-a-file\n') }) };
+  const ctx = { getState: () => null, setState: () => {}, getModule: () => workspace } as unknown as ModuleContext;
   await module.start(ctx);
   module.setFramework(framework as never);
   /** The hint typing starts with on the next turn. */
@@ -27,14 +28,14 @@ async function setUp() {
       author: { id: '12', name: 'Ada' }, content: [{ type: 'text', text: 'hi' }], metadata,
       ...(threadId === undefined ? {} : { threadId }),
     } as never, {} as never);
-  return { nextHint, incoming };
+  return { module, nextHint, incoming };
 }
 
 // The metadata zulip_mcp gives each marker, less the keys no hint is read from.
 const markers: Array<[string, Record<string, unknown>]> = [
   ['a reaction', { reaction: true, action: 'add', emoji: 'tada', targetMessageId: '3', isDM: false }],
   ['an edit', { change: 'edit', targetMessageId: '3', topic: 'last week', isDM: false }],
-  ['a move', { change: 'move', targetMessageId: '3', topic: 'last week', previousTopic: 'older', isDM: false }],
+  ['a move', { change: 'move', targetMessageId: '3', targetMessageIds: ['3', '4'], topic: 'last week', previousTopic: 'older', isDM: false }],
   ['a deletion', { change: 'delete', targetMessageId: '3', topic: 'last week', isDM: false }],
   ['a system notice', { system: true, kind: 'reconnected' }],
 ];
@@ -60,4 +61,37 @@ test('a message after a marker moves typing to its own topic', async () => {
   await incoming({ change: 'edit', targetMessageId: '3', topic: 'last week' });
   await incoming({ topic: 'release', reaction: false, system: false }, 'release');
   expect(nextHint()).toEqual({ topic: 'release', threadId: 'release', reaction: false, system: false });
+});
+
+const moved = { change: 'move', targetMessageId: '6', targetMessageIds: ['6', '7'], topic: '✔ standup', previousTopic: 'standup' };
+
+test('moving the last message to another topic takes typing along', async () => {
+  const { nextHint, incoming } = await setUp();
+  await incoming({ topic: 'standup' }, 'standup');
+  await incoming(moved);
+  expect(nextHint()).toEqual({ topic: '✔ standup', threadId: '✔ standup' });
+});
+
+test('moving the last message to another channel leaves the hint alone', async () => {
+  const { nextHint, incoming } = await setUp();
+  await incoming({ topic: 'standup' }, 'standup');
+  await incoming({ ...moved, movedToChannelId: 'zulip:other' });
+  expect(nextHint()).toEqual({ topic: 'standup', threadId: 'standup' });
+});
+
+test('a topic named by a file stays when the last message is moved', async () => {
+  const { module, nextHint, incoming } = await setUp();
+  await incoming({ topic: 'standup' }, 'standup');
+  await module.onProcess({ type: 'workspace:created', paths: ['files/job.md'] } as never, {} as never);
+  await incoming(moved);
+  expect(nextHint()).toMatchObject({ topic: 'from-a-file' });
+});
+
+test('a topic named by an addressed push stays when the message before it is moved', async () => {
+  const { module, nextHint, incoming } = await setUp();
+  await incoming({ topic: 'standup' }, 'standup');
+  const origin = { mcplChannelId: 'zulip:general', topic: 'pushed' };
+  await module.onProcess({ type: 'mcpl:push-event', tags: ['chat:addressed', 'chat:from-human'], origin } as never, {} as never);
+  await incoming(moved);
+  expect(nextHint()).toEqual(origin);
 });

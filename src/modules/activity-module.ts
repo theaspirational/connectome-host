@@ -82,6 +82,9 @@ export class ActivityModule implements Module {
   private unsubscribeTrace: (() => void) | null = null;
 
   private lastMetadata = new Map<string, Record<string, unknown>>();
+  /** The message a channel's hint was taken from; none if it came from
+   *  elsewhere, and then no move changes it. */
+  private hintMessageId = new Map<string, string>();
 
   constructor(private readonly config: ActivityModuleConfig = {}) {}
 
@@ -211,25 +214,43 @@ export class ActivityModule implements Module {
     if (event.type === 'mcpl:channel-incoming') {
       const e = event as unknown as {
         channelId: string;
+        messageId: string;
         threadId?: string;
         metadata?: Record<string, unknown>;
       };
-      if (isMarker(e.metadata)) return {};
+      if (isMarker(e.metadata)) {
+        this.followMove(e.channelId, e.metadata ?? {});
+        return {};
+      }
       const merged: Record<string, unknown> = { ...(e.metadata ?? {}) };
       if (e.threadId !== undefined && merged.threadId === undefined) {
         merged.threadId = e.threadId;
       }
       this.lastMetadata.set(e.channelId, merged);
+      this.hintMessageId.set(e.channelId, e.messageId);
     }
     else if (event.type === 'mcpl:push-event') {
       const pushed = addressedPush(event);
-      if (pushed) this.lastMetadata.set(pushed.channelId, { ...pushed.origin });
+      if (pushed) {
+        this.lastMetadata.set(pushed.channelId, { ...pushed.origin });
+        this.hintMessageId.delete(pushed.channelId);
+      }
     }
     else if (event.type === 'workspace:created' || event.type === 'workspace:modified') {
       const e = event as unknown as { paths: string[] };
       await this.extractOriginFromFiles(e.paths);
     }
     return {};
+  }
+
+  /** Takes the hint to the new topic if the marker tells of a move, within the
+   *  channel, of the message the hint was taken from. */
+  private followMove(channelId: string, marker: Record<string, unknown>): void {
+    const { topic, previousTopic, targetMessageIds, movedToChannelId } = marker;
+    if (typeof topic !== 'string' || typeof previousTopic !== 'string' || movedToChannelId !== undefined) return;
+    const messageId = this.hintMessageId.get(channelId);
+    if (!Array.isArray(targetMessageIds) || !targetMessageIds.includes(messageId)) return;
+    this.lastMetadata.set(channelId, { ...this.lastMetadata.get(channelId), topic, threadId: topic || undefined });
   }
 
   private async extractOriginFromFiles(mountPaths: string[]): Promise<void> {
@@ -243,6 +264,7 @@ export class ActivityModule implements Module {
         if (origin && this.channels.has(origin.channelId)) {
           const prior = this.lastMetadata.get(origin.channelId) ?? {};
           this.lastMetadata.set(origin.channelId, { ...prior, topic: origin.topic });
+          this.hintMessageId.delete(origin.channelId);
         }
       } catch {
       }
