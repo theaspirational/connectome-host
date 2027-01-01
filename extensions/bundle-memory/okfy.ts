@@ -1,3 +1,4 @@
+import { guideHidden } from './guides.js';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -192,7 +193,7 @@ export async function queryMemory(
       continue;
     }
     // Timeline records only when asked for, and then nothing else.
-    if (isTimelineRecord(item.id) !== timeline) continue;
+    if (isTimelineRecord(item.id) !== timeline || guideHidden(item.id, options?.facts)) continue;
     const hit: ReviewQueryHit = {
       id: item.id,
       type: typeof item.type === 'string' ? clampString(item.type, 64) : null,
@@ -231,7 +232,7 @@ export async function queryMemory(
         continue;
       }
       // OKFy's own filter chose it, and a timeline page is dropped from a search that did not ask for one.
-      if (!timeline && isTimelineRecord(id)) continue;
+      if ((!timeline && isTimelineRecord(id)) || guideHidden(id, options?.facts)) continue;
       omittedSet.add(id);
     }
   }

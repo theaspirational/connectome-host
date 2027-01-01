@@ -4,6 +4,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allFacts, factsPage, FACTS_PREFIX, FACTS_TYPE, inFactsFolder, type Facts, type FactsPage } from './facts.js';
 import { factsAnswer, reviewedThrough, type FactsOption } from './facts-read.js';
+import { guideHidden } from './guides.js';
 import { inRulesFolder, RULES_TYPE } from './rules-language.js';
 import { rulesAnswer } from './rules-read.js';
 import { declaresType } from './timeline-file.js';
@@ -328,9 +329,11 @@ export const factsOnDisk = (root: string, kept: FactsKept): Facts => kept.of(dis
 
 /** Undefined means forward one checked single-note show to pinned OKFy: its batch form can fetch out-of-scope
  * neighbour descriptions. */
-export function scopedRead(root: string, name: unknown, input: Record<string, unknown>, facts = false): object | undefined {
+export function scopedRead(root: string, name: unknown, input: Record<string, unknown>, facts: FactsAsked = false): object | undefined {
   if (name === 'okfy_show') {
-    checkNoteFile(root, shownNoteId(input, ['max_chars', 'max_tokens', 'section', 'outline']));
+    const id = shownNoteId(input, ['max_chars', 'max_tokens', 'section', 'outline']);
+    if (guideHidden(id, facts)) refuse('this page is for facts and rules, and the setting for them is off');
+    checkNoteFile(root, id);
     return undefined;
   }
   return notesAnswer(diskNotes(root), name, input, facts);
@@ -341,11 +344,15 @@ export function scopedSearch(root: string, input: Record<string, unknown>, okfy:
   return searchNotes(diskNotes(root), input, okfy, timelineTool, facts);
 }
 
+/** Whether the `facts` option is on, or the option itself: the page on facts and rules is listed with `rules` alone (guides.ts). */
+export type FactsAsked = boolean | Pick<FactsOption, 'rules'>;
+const withoutGuide = <T extends { pages: Array<{ id: string }> }>(listed: T, facts: FactsAsked): T => ({ ...listed, pages: listed.pages.filter(({ id }) => !guideHidden(id, facts)) });
+
 /**
  * The list or tree of an ordinary turn (okfy_overview) over the pages of `source`. `facts` (the option of that name): the Host's folder of
  * facts, a page for each subject, is left out unless it is asked for, as the timeline is.
  */
-export function notesAnswer(source: NoteSource, name: unknown, input: Record<string, unknown>, facts = false): object {
+export function notesAnswer(source: NoteSource, name: unknown, input: Record<string, unknown>, facts: FactsAsked = false): object {
   const leftOut = facts && source.folder(FACTS_PREFIX) === 'folder' ? `Facts (${FACTS_PREFIX}/, a page for each subject) are left out; prefix ${FACTS_PREFIX} lists them.` : undefined;
   if (name === 'okfy_overview') {
     only(input, ['listing', 'max_items', 'offset', 'prefix', 'depth']);
@@ -359,7 +366,7 @@ export function notesAnswer(source: NoteSource, name: unknown, input: Record<str
       const offset = boundedInt(input.offset, 0, 0, 2 * MAX_SCAN_ENTRIES);
       const timeline = prefix === TIMELINE_PREFIX || prefix.startsWith(TIMELINE_PREFIX + '/');
       const ofFacts = prefix === FACTS_PREFIX || inFactsFolder(prefix);
-      const listed = notePages(source, timeline ? 'only' : 'exclude', facts && !ofFacts ? FACTS_PREFIX : undefined);
+      const listed = withoutGuide(notePages(source, timeline ? 'only' : 'exclude', facts && !ofFacts ? FACTS_PREFIX : undefined), facts);
       const tree = noteTree(listed.pages, prefix, depth);
       const more = offset + limit < tree.entries.length;
       return {
@@ -373,7 +380,7 @@ export function notesAnswer(source: NoteSource, name: unknown, input: Record<str
     }
     const limit = boundedInt(input.max_items, 50, 1, 200);
     const offset = boundedInt(input.offset, 0, 0, MAX_SCAN_ENTRIES);
-    const listed = notePages(source, 'exclude', facts ? FACTS_PREFIX : undefined);
+    const listed = withoutGuide(notePages(source, 'exclude', facts ? FACTS_PREFIX : undefined), facts);
     const ids = listed.pages.map(page => page.id);
     const notice = [
       ...(listed.incomplete ? [`The notes/ folder has more than ${MAX_SCAN_ENTRIES} entries: this list holds only the pages read.`] : []),
@@ -401,7 +408,7 @@ export class SearchFailedError extends Error {
 }
 
 /** What a search of the notes asks OKFy, for an ordinary turn and for a Review alike: the same words find the same pages. `facts`: their pages are no hits, nor are those of rules with that option on. */
-export function notesQuery(timeline: boolean, facts: boolean | Pick<FactsOption, 'rules'> = false): Record<string, unknown> {
+export function notesQuery(timeline: boolean, facts: FactsAsked = false): Record<string, unknown> {
   return {
     prefix: timeline ? `${TIMELINE_PREFIX}/` : 'notes/', whole_words: true, expand: false,
     ...(timeline ? {} : { exclude_prefix: `${TIMELINE_PREFIX}/`, ...(facts ? { exclude_type: [FACTS_TYPE, ...(typeof facts === 'object' && facts.rules ? [RULES_TYPE] : [])] } : {}) }),
@@ -457,7 +464,7 @@ export async function searchNotes(source: NoteSource, input: Record<string, unkn
     }
     if (!Array.isArray(answer.results)) throw new SearchFailedError('OKFy gave no results list');
     const hits = answer.results as Array<{ id: string; title?: unknown; score: unknown; excerpt?: string; verified_at?: unknown; expires?: unknown }>;
-    const shown = hits.filter(({ id }) => noteId.test(id) && id.startsWith(`${TIMELINE_PREFIX}/`) === timeline && !(asked && facts.has(id)) && source.has(id));
+    const shown = hits.filter(({ id }) => noteId.test(id) && id.startsWith(`${TIMELINE_PREFIX}/`) === timeline && !(asked && facts.has(id)) && !guideHidden(id, facts?.option) && source.has(id));
     if (shown.length < limit && hits.length === n) continue;
     results.push(...shown.slice(0, limit).map(({ id, title, score, excerpt, verified_at, expires }) =>
       ({ id, ...(typeof title === 'string' && title !== '' ? { title } : {}), score, ...pageDay('verified_at', verified_at), ...pageDay('expires', expires),

@@ -3378,7 +3378,7 @@ export async function idleFoldTaskPlan(
       cursor,
       core: {
         active: { tag: active.tag, bytes: coordinator.activeCoreTextBytes() },
-        ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(current) } } : {}),
+        ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(coordinator.shownCore(current)) } } : {}),
       },
       ...(coordinator.facts ? { kept: (id: string) => coordinator.isFactsPage(id) } : {}),
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
@@ -3989,7 +3989,7 @@ async function runReadBeforeWriteReview(params: {
         maxSafeSequence,
         ...(native.timelineContext !== undefined ? { timelineContext: native.timelineContext } : {}),
         // Step 2 follows a pass that often changed no core: the active core is in the request already.
-        ...(pending && !(tidy && currentCore.sha256 === coordinator.getActiveGeneration().coreSha256) ? { pendingCoreText: currentCore.text } : {}),
+        ...(pending && !(tidy && currentCore.sha256 === coordinator.getActiveGeneration().coreSha256) ? { pendingCoreText: coordinator.shownCore(currentCore).text } : {}),
         prompts: p,
       })
     : late
@@ -4002,13 +4002,13 @@ async function runReadBeforeWriteReview(params: {
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
           ...(pending && currentCore.sha256 !== coordinator.getActiveGeneration().coreSha256
-            ? [p.text('pendingCore', { core: currentCore.text })] : []),
+            ? [p.text('pendingCore', { core: coordinator.shownCore(currentCore).text })] : []),
           late.transcript,
         ].join('\n\n')
       : [
         ...protocolLines,
         '',
-        ...(pending ? [p.text('pendingCore', { core: currentCore.text })] : []),
+        ...(pending ? [p.text('pendingCore', { core: coordinator.shownCore(currentCore).text })] : []),
         p.text('transcriptHeader'),
         transcriptLines.join('\n'),
       ].join('\n\n');

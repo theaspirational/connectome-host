@@ -124,7 +124,7 @@ export class MainReads {
     }
     if (asked !== undefined && asked !== commit) return restart('commit-not-current', epoch);
     if (asked === undefined && nextPage) return restart('commit-missing', epoch);
-    const bound = bindConfirmedReads(this.bundle, { commit, tree }, this.facts !== undefined);
+    const bound = bindConfirmedReads(this.bundle, { commit, tree }, this.facts?.option);
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
     if ((tool === FACTS_TOOL_NAME || (tool === RULES_TOOL_NAME && this.facts?.option.rules)) && this.facts) {
       const facts = bound.reads.facts(this.facts);

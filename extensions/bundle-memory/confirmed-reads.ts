@@ -65,6 +65,7 @@
  *    reconciliation (strategy.ts), which have their own checks.
  *  - The timeline tool (timeline-read.ts), which reads Chronicle, not the bundle.
  */
+import { guideHidden } from './guides.js';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import type { BundleStore } from './bundle-store.js';
@@ -74,7 +75,7 @@ import type { Facts } from './facts.js';
 import type { InitialBaseline } from './initial-baseline.js';
 import { linkedConceptIds } from './notes-structure.js';
 import {
-  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, pageSections, refuse, searchNotes, shownNoteId, shownPart, type FactsKept, type NoteSource, type OkfyQuery,
+  MAX_FILE_BYTES, noteId, notesAnswer, NotesReadRefusedError, pageSections, refuse, searchNotes, shownNoteId, shownPart, type FactsAsked, type FactsKept, type NoteSource, type OkfyQuery,
 } from './notes-scope.js';
 
 /** Why there is no answer. */
@@ -122,8 +123,8 @@ class Unavailable extends Error {}
 export function bindConfirmedReads(
   bundle: BundleStore,
   version: Pick<InitialBaseline, 'commit' | 'tree'>,
-  /** Whether the `facts` option is on, for a list. */
-  facts = false,
+  /** The `facts` option, for a list and a read. */
+  facts: FactsAsked = false,
 ): { status: 'bound'; reads: ConfirmedReads } | NoConfirmedAnswer {
   const { commit, tree } = version;
   let ended = false;
@@ -142,6 +143,7 @@ export function bindConfirmedReads(
             if (ended) refuse('the request these reads were bound for has ended');
             if (tool !== 'okfy_show') return { status: 'answered', answer: notesAnswer(notes, tool, input, facts) };
             const id = shownNoteId(input, ['max_chars', 'section', 'outline']);
+            if (guideHidden(id, facts)) return { status: 'absent', id };
             const answer = notes.show(id, input.max_chars, shownPart(input));
             return answer ? { status: 'answered', answer } : { status: 'absent', id };
           } catch (err) {

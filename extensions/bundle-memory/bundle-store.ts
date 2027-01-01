@@ -143,6 +143,12 @@ export function snapshot(files: CoreSnapshot['files']): CoreSnapshot {
   return { text, sha256, files };
 }
 
+/** The snapshot without the page `id`, to be shown; it is the same snapshot where there is none. */
+export const withoutCorePage = (core: CoreSnapshot, id: string): CoreSnapshot => {
+  const files = core.files.filter(({ relativePath }) => relativePath !== `${id}.md`);
+  return files.length === core.files.length ? core : { ...snapshot(files), sha256: core.sha256 };
+};
+
 /**
  * The size of a core snapshot's assembled text in UTF-8 bytes: what renderPack puts after the core heading, so each
  * file's `## core/...` heading and the separators count, and frontmatter, DNA and the pack's own headings do not. Not

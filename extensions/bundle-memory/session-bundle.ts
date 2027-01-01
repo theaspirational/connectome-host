@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { BundleStore } from './bundle-store.js';
+import { hostPageType, type guidePages } from './guides.js';
 import { readDnaManifest } from './dna-manifest.js';
 
 const PURPOSE = 'meta/purpose.md';
@@ -48,7 +49,7 @@ export function sessionBundles(recipePath: string): string[] {
 }
 
 /** Make the bundle of session `id` from the start set of `current`, the bundle in use. The name of its folder, or a throw with nothing left. */
-export function makeSessionBundle(recipePath: string, current: BundleStore, id: string): string {
+export function makeSessionBundle(recipePath: string, current: BundleStore, id: string, guides?: typeof guidePages): string {
   const name = `${basename(resolve(recipePath))}-${id}`;
   const final = sessionBundlePath(recipePath, name);
   const parent = dirname(final);
@@ -57,7 +58,7 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   fs.mkdirSync(stage, { mode: 0o700 });
   try {
     fs.chmodSync(stage, 0o700);
-    fill(current, stage);
+    fill(current, stage, guides);
     const { sha256 } = readDnaManifest(fs.realpathSync(stage));
     if (sha256 !== current.dnaSha256) throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
     syncTree(stage);
@@ -90,7 +91,8 @@ export function sessionBundleRefusal(path: string, current: BundleStore, types: 
   return `the memory in ${path} can't be opened (${dna.reason}). Put the folder itself there, not a link, with the dna/ that ${current.rootPath} has, committed, and switch again.`;
 }
 
-function fill(current: BundleStore, stage: string): void {
+/** `guides`: the pages on facts and rules, with that option on. As they are shipped, since what a Review wrote on them is of the old conversation; one that is gone from the bundle in use is not put into the new one. */
+function fill(current: BundleStore, stage: string, guides?: typeof guidePages): void {
   const ask = (args: string[]): string => {
     const { status, stdout } = current.gitAnswer(args);
     if (status !== 0) throw new Error(`git ${args[0]} failed in ${current.rootPath}`);
@@ -121,6 +123,13 @@ function fill(current: BundleStore, stage: string): void {
     // Not left to the service's umask: whoever compares the bundle compares the modes of its dna/, too.
     const there = fs.lstatSync(join(current.rootPath, path), { throwIfNoEntry: false });
     fs.chmodSync(file, there?.isFile() ? there.mode & 0o777 : mode === '100755' ? 0o755 : 0o644);
+  }
+
+  for (const { id, text } of guides?.(hostPageType(current.declaredConceptTypes(true))) ?? []) {
+    const path = `${id}.md`;
+    if (!ask(['ls-tree', '--name-only', '--full-tree', head, '--', path]).trim()) continue;
+    fs.mkdirSync(dirname(join(stage, path)), { recursive: true });
+    fs.writeFileSync(join(stage, path), text, { mode: 0o644 });
   }
 
   const run = (...args: string[]) => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Prepares a bundle for the `facts` option, with the agent stopped: declares the type `facts` in meta/extraction-plan.md (with --rules also
- * the type `rules`, for the option of that name), and brings the
+ * the type `rules`, for the option of that name, and adds the two pages that say how facts and rules are used, guides.ts), and brings the
  * tables of earlier trial builds (notes/facts/main, page-2, ..., of the type Memory, many subjects on each) to a page for each subject.
  *
  *   bun scripts/facts-by-subject.ts BUNDLE [--rules] [--write]
@@ -10,11 +10,13 @@
  * person changed more than rows stays where it is and only gets the type, as the page of names does; rows that cannot be read go to
  * notes/facts/unread, under the head they had. Run again, it finds nothing to do.
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { parseDeclaredConceptTypes } from '../bundle-store.js';
 import { cellOf, factRow, FACT_COLUMNS, FACTS_NAMES_PAGE, FACTS_PREFIX, FACTS_TYPE, frontmatterOf, isFactHead, tableRows } from '../facts.js';
 import { MAX_NAME_CHARS, writeFacts, type GivenFact } from '../facts-write.js';
+import { guidePages, hostPageType } from '../guides.js';
 import { RULES_TYPE } from '../rules-language.js';
 import { declaresType } from '../timeline-file.js';
 
@@ -118,12 +120,23 @@ if (import.meta.main) {
   const { writes, gone, kept, byHand, rows, double, unread } = bySubject(pages, id => lstatSync(file(id), { throwIfNoEntry: false }) !== undefined);
   console.log(`${flags.includes('--rules') ? 'types facts and rules' : 'type facts'}: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
     `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`);
+  // Once: a page that was there and was taken out stays out.
+  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  const guides = flags.includes('--rules') ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
+    .filter(({ id }) => !existsSync(file(id)) && git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`).stdout?.trim() === '') : [];
+  if (guides.length) console.log(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
   if (flags.includes('--write')) {
+    for (const { id, text } of guides) {
+      mkdirSync(dirname(file(id)), { recursive: true });
+      writeFileSync(file(id), text);
+      // So that "git commit -am" takes the new files as it takes the changed ones.
+      git('add', '--', `${id}.md`);
+    }
     mkdirSync(folder, { recursive: true });
     // Every row is on its new page before the old one goes.
     for (const { id, text } of writes) writeFileSync(file(id), text);
     for (const id of gone) unlinkSync(file(id));
     if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
-    console.log('written; look at it with git diff, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
+    console.log('written; look at it with git diff HEAD, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
   } else console.log('nothing was changed: --write does it');
 }

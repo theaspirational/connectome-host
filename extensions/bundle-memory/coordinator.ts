@@ -27,7 +27,8 @@ import type {
 } from './types.js';
 import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeReviewFailureCode } from './review-runner.js';
-import { BundleStore, coreTextBytes } from './bundle-store.js';
+import { BundleStore, coreTextBytes, withoutCorePage } from './bundle-store.js';
+import { GUIDE_CORE } from './guides.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
   REVIEW_PASS_FAILED_KIND,
@@ -886,6 +887,11 @@ export class BundleMemoryCoordinator {
     return result;
   }
 
+  /** The core as a request shows it: the page on facts and rules stays in Git while they are off, and out of the request (guides.ts). Its digest is that of all files. */
+  shownCore(core: CoreSnapshot): CoreSnapshot {
+    return this.config.rules ? core : withoutCorePage(core, GUIDE_CORE);
+  }
+
   pack(pending = false): string {
     const dna = this.dnaResult;
     if (!dna.ok) throw new Error('No verified DNA');
@@ -895,7 +901,7 @@ export class BundleMemoryCoordinator {
     if (dna.sha256 !== this.generationDnaSha ||
         core.sha256 !== generation.coreSha256)
       throw this.packError('Snapshot differs from memory generation');
-    return renderPack(dna.text, generation.tag, core.text, this.reviewPrompts);
+    return renderPack(dna.text, generation.tag, this.shownCore(core).text, this.reviewPrompts);
   }
 
   /**
@@ -958,7 +964,7 @@ export class BundleMemoryCoordinator {
   packForFork(): string | null {
     const dna = this.store.loadVerifiedDna();
     if (!dna.ok || dna.sha256 !== this.generationDnaSha || !this.activeGeneration || this.activeCore.sha256 !== this.activeGeneration.coreSha256) return null;
-    return renderPack(dna.text, this.activeGeneration.tag, this.activeCore.text, this.reviewPrompts);
+    return renderPack(dna.text, this.activeGeneration.tag, this.shownCore(this.activeCore).text, this.reviewPrompts);
   }
 
   /**
@@ -1110,7 +1116,7 @@ export class BundleMemoryCoordinator {
 
   /** The core text pack() renders for the active generation, in UTF-8 bytes (coreTextBytes); nothing is read. */
   activeCoreTextBytes(): number {
-    return coreTextBytes(this.activeCore);
+    return coreTextBytes(this.shownCore(this.activeCore));
   }
 
   getActiveGeneration(): BundleGenerationRecord {

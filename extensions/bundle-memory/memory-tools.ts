@@ -85,7 +85,7 @@ export class MemoryToolsModule implements Module {
       const answer = (name === RULES_TOOL_NAME ? askRules : askFacts)(factsOnDisk(root, this.facts), input, Date.now());
       return typeof answer === 'string' ? { text: `${name}: ${answer}`, isError: true } : { text: JSON.stringify(answer), isError: false };
     }
-    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined, this.facts) : scopedRead(root, name, input, this.facts !== undefined);
+    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined, this.facts) : scopedRead(root, name, input, this.facts?.option);
     if (answer !== undefined) return { text: JSON.stringify(answer), isError: false };
     const { section, outline, ...page } = input;
     const { isError, content } = await this.okfy.read('okfy_show', { ...page, ...shownPart({ section, outline }) });
