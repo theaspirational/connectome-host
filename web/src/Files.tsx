@@ -1,4 +1,5 @@
-import { createSignal, For, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, Show } from 'solid-js';
+import { nextPartStart, partRange } from './file-parts';
 
 export interface Mount {
   name: string;
@@ -18,6 +19,7 @@ export interface FileViewer {
   toLine: number;
   content: string;
   truncated: boolean;
+  lineCut?: boolean;
 }
 
 export function FilesPanel(props: {
@@ -199,8 +201,15 @@ function TreeRow(props: { node: TreeNode; depth: number; mountName: string; onOp
 export function FileViewerModal(props: {
   file: FileViewer | null;
   loading: boolean;
+  /** The next part was asked for and hasn't come; the shown one stays. */
+  partLoading: boolean;
+  /** The process answered a request for the next part with the first one again. */
+  partUnsupported: boolean;
+  onNextPart(offset: number): void;
   onClose(): void;
 }) {
+  let body: HTMLDivElement | undefined;
+  createEffect(on(() => props.file, () => { if (body) body.scrollTop = 0; }));
   return (
     <Show when={props.loading || props.file}>
       <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => props.onClose()}>
@@ -212,11 +221,29 @@ export function FileViewerModal(props: {
             </span>
             <Show when={props.file}>
               <span class="text-[10px] text-neutral-600">
-                lines {props.file!.fromLine}–{props.file!.toLine} of {props.file!.totalLines}
+                {partRange(props.file!)}
                 <Show when={props.file!.truncated}>
                   <span class="ml-2 text-amber-400">truncated</span>
                 </Show>
+                <Show when={props.file!.lineCut}>
+                  <span class="ml-2 text-amber-400">line {props.file!.toLine} is too long to show whole</span>
+                </Show>
               </span>
+              <Show when={props.partUnsupported} fallback={
+                <Show when={nextPartStart(props.file!)}>{(start) => (
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded text-xs whitespace-nowrap"
+                    onClick={() => props.onNextPart(start())}
+                  >
+                    {props.partLoading ? 'loading…' : 'next part'}
+                  </button>
+                )}</Show>
+              }>
+                <span class="text-[10px] text-amber-400">
+                  this process runs an older release, which shows only a file's first part
+                </span>
+              </Show>
             </Show>
             <button
               type="button"
@@ -226,7 +253,7 @@ export function FileViewerModal(props: {
               close
             </button>
           </div>
-          <div class="flex-1 overflow-auto px-3 py-2 font-mono text-[11px] whitespace-pre text-neutral-200 bg-neutral-950">
+          <div ref={body} class="flex-1 overflow-auto px-3 py-2 font-mono text-[11px] whitespace-pre text-neutral-200 bg-neutral-950">
             <Show when={props.loading}>
               <div class="text-neutral-600 italic">Loading…</div>
             </Show>

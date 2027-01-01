@@ -883,7 +883,7 @@ export async function runHeadless(
         }
         try {
           const result = await mod.handleToolCall({
-            name: 'read', input: { path: cmd.path, limit: LIMIT }, id: `headless-read-${Date.now()}`,
+            name: 'read', input: { path: cmd.path, offset: cmd.offset ?? 1, limit: LIMIT }, id: `headless-read-${Date.now()}`,
           });
           if (!result.success) {
             reply({ type: 'workspace-file-snapshot', corrId: cmd.corrId, path: cmd.path, totalLines: 0, fromLine: 1, toLine: 0, content: '', truncated: false, error: result.error ?? 'read failed' });
@@ -891,13 +891,15 @@ export async function runHeadless(
           }
           const data = workspaceReadFields(result);
           const totalLines = data.totalLines ?? 0;
-          const toLine = data.toLine ?? totalLines;
+          // A read that shows no line (an empty file, an offset past the end) names no range.
+          const fromLine = data.fromLine ?? cmd.offset ?? 1;
+          const toLine = data.toLine ?? fromLine - 1;
           reply({
             type: 'workspace-file-snapshot',
             corrId: cmd.corrId,
             path: data.path ?? cmd.path,
             totalLines,
-            fromLine: data.fromLine ?? 1,
+            fromLine,
             toLine,
             content: data.content ?? '',
             truncated: toLine < totalLines,

@@ -2367,9 +2367,9 @@ export class WebUiModule implements Module {
       case 'request-workspace-file': {
         if (parsed.scope && parsed.scope !== 'local') {
           this.routeFleetRequest(client, parsed.scope, 'workspace-file',
-            (corrId, fleet) => fleet.requestWorkspaceFile(parsed.scope!, parsed.path, corrId));
+            (corrId, fleet) => fleet.requestWorkspaceFile(parsed.scope!, parsed.path, corrId, parsed.offset));
         } else {
-          void this.underWay(this.sendWorkspaceFileRead(client, parsed.path));
+          void this.underWay(this.sendWorkspaceFileRead(client, parsed.path, parsed.offset));
         }
         return;
       }
@@ -2476,7 +2476,7 @@ export class WebUiModule implements Module {
     }
   }
 
-  private async sendWorkspaceFileRead(client: ClientState, path: string): Promise<void> {
+  private async sendWorkspaceFileRead(client: ClientState, path: string, offset = 1): Promise<void> {
     const mod = await this.workspaceMod();
     if (!mod) {
       this.send(client, { type: 'error', message: 'workspace module not loaded' });
@@ -2491,7 +2491,7 @@ export class WebUiModule implements Module {
     try {
       const result = await mod.handleToolCall({
         name: 'read',
-        input: { path, limit: LINE_LIMIT },
+        input: { path, offset, limit: LINE_LIMIT },
         id: `webui-read-${Date.now()}`,
       });
       if (!result.success) {
@@ -2500,15 +2500,17 @@ export class WebUiModule implements Module {
       }
       const data = workspaceReadFields(result);
       const totalLines = data.totalLines ?? 0;
-      const reportedToLine = data.toLine ?? totalLines;
+      const fromLine = data.fromLine ?? offset;
       let content = data.content ?? '';
-      let toLine = reportedToLine;
+      // A read that shows no line (an empty file, an offset past the end) names no range.
+      let toLine = data.toLine ?? fromLine - 1;
       let truncatedByBytes = false;
+      let lineCut = false;
       if (Buffer.byteLength(content, 'utf-8') > BYTE_LIMIT) {
         const truncated = sliceUtf8(content, BYTE_LIMIT);
         const lastNl = truncated.lastIndexOf('\n');
+        lineCut = lastNl < 0 && content[truncated.length] !== '\n';
         content = lastNl >= 0 ? truncated.slice(0, lastNl) : truncated;
-        const fromLine = data.fromLine ?? 1;
         toLine = fromLine + content.split('\n').length - 1;
         truncatedByBytes = true;
       }
@@ -2517,10 +2519,11 @@ export class WebUiModule implements Module {
         scope: 'local',
         path: data.path ?? path,
         totalLines,
-        fromLine: data.fromLine ?? 1,
+        fromLine,
         toLine,
         content,
         truncated: truncatedByBytes || toLine < totalLines,
+        ...(lineCut ? { lineCut } : {}),
       });
     } catch (err) {
       this.send(client, { type: 'error', message: `read ${path} failed: ${err instanceof Error ? err.message : String(err)}` });

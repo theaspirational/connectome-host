@@ -2486,10 +2486,10 @@ export class FleetModule implements Module {
     catch { return false; }
   }
 
-  requestWorkspaceFile(childName: string, path: string, corrId?: string): boolean {
+  requestWorkspaceFile(childName: string, path: string, corrId?: string, offset?: number): boolean {
     const child = this.children.get(childName);
     if (!child || !child.socket) return false;
-    try { this.sendToChild(child, { type: 'request-workspace-file', path, corrId }); return true; }
+    try { this.sendToChild(child, { type: 'request-workspace-file', path, offset, corrId }); return true; }
     catch { return false; }
   }
 

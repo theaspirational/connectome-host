@@ -536,9 +536,11 @@ export interface WorkspaceFileMessage {
   fromLine: number;
   toLine: number;
   content: string;
-  /** True if the response was capped at the line limit; the SPA can warn
-   *  that the file is larger than what's shown. */
+  /** True if the file goes on past `toLine`, or its last line here is cut.
+   *  The next part starts at `toLine + 1`. */
   truncated: boolean;
+  /** Set when line `toLine` alone is over the byte limit, so only its start is here. */
+  lineCut?: boolean;
 }
 
 /** MCPL server config snapshot — response to request-mcpl, mcpl-add, etc.
@@ -1271,12 +1273,16 @@ export interface RequestWorkspaceTreeMessage {
   scope?: string;
 }
 
-/** Read a workspace file, capped to N lines so the wire frame stays small.
- *  Response is `workspace-file`. */
+/** Read one part of a workspace file, capped in lines, and for the host's own
+ *  files in bytes too, so the wire frame stays small. Response is
+ *  `workspace-file`. */
 export interface RequestWorkspaceFileMessage {
   type: 'request-workspace-file';
   /** Mount-prefixed path (e.g. "tickets/2026-05-06-foo.md"). */
   path: string;
+  /** Line to start from, 1-based; the first when left out. A host or fleet
+   *  child of an older release ignores it: its answer's `fromLine` is 1. */
+  offset?: number;
   scope?: string;
 }
 
@@ -1549,6 +1555,7 @@ export function isClientMessage(value: unknown): value is WebUiClientMessage {
         && (v.scope === undefined || typeof v.scope === 'string');
     case 'request-workspace-file':
       return isNonEmptyString(v.path)
+        && (v.offset === undefined || (Number.isInteger(v.offset) && (v.offset as number) >= 1))
         && (v.scope === undefined || typeof v.scope === 'string');
     case 'request-history':
       return isNonEmptyString(v.corrId)

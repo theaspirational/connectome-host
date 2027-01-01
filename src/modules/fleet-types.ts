@@ -38,8 +38,10 @@ export type IncomingCommand =
   | { type: 'request-workspace-mounts'; corrId?: string }
   /** Pull a recursive listing of one mount in the child. Response is `workspace-tree-snapshot`. */
   | { type: 'request-workspace-tree'; mount: string; corrId?: string }
-  /** Read a workspace file from the child. Response is `workspace-file-snapshot`. */
-  | { type: 'request-workspace-file'; path: string; corrId?: string }
+  /** Read a workspace file from the child, from line `offset` (1-based, the
+   *  first when left out). Response is `workspace-file-snapshot`. A child of an
+   *  older release ignores `offset`: its answer's `fromLine` is 1. */
+  | { type: 'request-workspace-file'; path: string; offset?: number; corrId?: string }
   /** Cancel a specific in-process subagent by display name. Response is
    *  `cancel-subagent-result`. The child looks the agent up in its own
    *  SubagentModule, so this is the only way to stop a subagent that lives

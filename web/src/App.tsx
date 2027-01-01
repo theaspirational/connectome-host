@@ -17,6 +17,7 @@ import { SettingsPanel, type SettingsState } from './Settings';
 import { DryContext, type DryContextData } from './DryContext';
 import { PinsPanel, type PinsState } from './Pins';
 import { FilesPanel, FileViewerModal, type Mount, type FlatEntry, type FileViewer } from './Files';
+import { partAnswer } from './file-parts';
 import { ContextPanel } from './Context';
 import { ContextDocument } from './ContextDocument';
 import { ObserverGateScreen } from './ObserverGate';
@@ -701,6 +702,14 @@ export function App() {
   const [expandedMounts, setExpandedMounts] = createSignal<Set<string>>(new Set());
   const [openFile, setOpenFile] = createSignal<FileViewer | null>(null);
   const [fileLoading, setFileLoading] = createSignal(false);
+  const [partAsked, setPartAsked] = createSignal<number | null>(null);
+  const [partUnsupported, setPartUnsupported] = createSignal(false);
+  const closeFile = (): void => {
+    setOpenFile(null);
+    setFileLoading(false);
+    setPartAsked(null);
+    setPartUnsupported(false);
+  };
   const refreshMounts = (): void => {
     setMountsLoaded(false);
     setTreesByMount(new Map<string, FlatEntry[]>());
@@ -721,9 +730,14 @@ export function App() {
     });
   };
   const requestFile = (path: string): void => {
-    setOpenFile(null);
+    closeFile();
     setFileLoading(true);
     wire.send({ type: 'request-workspace-file', path, scope: panelScope() });
+  };
+  const requestFilePart = (offset: number): void => {
+    const file = openFile();
+    if (!file) return;
+    if (wire.send({ type: 'request-workspace-file', path: file.path, offset, scope: panelScope() })) setPartAsked(offset);
   };
 
   const changePanelScope = (scope: string): void => {
@@ -735,8 +749,7 @@ export function App() {
     setMounts([]);
     setTreesByMount(new Map<string, FlatEntry[]>());
     setExpandedMounts(new Set<string>());
-    setOpenFile(null);
-    setFileLoading(false);
+    closeFile();
     clearMcpl();
     setSettingsLoaded(false);
     setSettingsState(null);
@@ -1040,6 +1053,12 @@ export function App() {
           });
         },
         setOpenFile: (file) => {
+          const answer = partAnswer(openFile(), partAsked(), file);
+          if (answer === 'late') return;
+          // Still asked for: an earlier opening's late answer reads the same, and the part then comes.
+          setPartUnsupported(answer === 'offset-ignored');
+          if (answer === 'offset-ignored') return;
+          setPartAsked(null);
           setOpenFile(file);
           setFileLoading(false);
         },
@@ -1263,7 +1282,10 @@ export function App() {
       <FileViewerModal
         file={openFile()}
         loading={fileLoading()}
-        onClose={() => { setOpenFile(null); setFileLoading(false); }}
+        partLoading={partAsked() !== null}
+        partUnsupported={partUnsupported()}
+        onNextPart={requestFilePart}
+        onClose={closeFile}
       />
 
       <div class="md:hidden flex border-b border-neutral-800 bg-neutral-900 text-xs font-mono">
