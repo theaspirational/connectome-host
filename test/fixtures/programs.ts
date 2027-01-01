@@ -26,3 +26,10 @@ with zipfile.ZipFile(code, 'w') as archive: archive.writestr('__main__.py', sys.
 stub = Path(distlib.__file__).with_name('t64-arm.exe' if platform.machine() == 'ARM64' else 't64.exe').read_bytes()
 Path(sys.argv[1]).write_bytes(stub + b'#!"' + sys.executable.encode() + b'" -B\\n' + code.getvalue())`, `${path}.exe`, `import sys; sys.dont_write_bytecode = True; ${run}`], { stdio: ['ignore', 'inherit', 'inherit'] });
 }
+
+/** A program at `path` that is this JavaScript, run by the Bun of the tests. */
+export function script(path: string, source: string): void {
+  if (process.platform !== 'win32') return writeFileSync(path, `#!${process.execPath}\n${source}`, { mode: 0o700 });
+  writeFileSync(`${path}.mjs`, source);
+  program(path, process.execPath, `${path}.mjs`);
+}

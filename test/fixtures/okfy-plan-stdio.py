@@ -113,7 +113,7 @@ def pages(view):
 
 
 def live():
-    return {str(p.relative_to(root)): p.read_bytes() for d in ("core", "notes") for p in (root / d).rglob("*.md")}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for d in ("core", "notes") for p in (root / d).rglob("*.md")}
 
 
 class Plan:
