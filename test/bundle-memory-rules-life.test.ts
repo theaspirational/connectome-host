@@ -53,6 +53,11 @@ describe('medicines: what the person said, and when', () => {
     const still = memoryOf(MEDICINES.slice(0, 4), ZONE);
     expect(new Date(concludes(still, still.rules, at('2027-01-01T14:45:30+02:00')).until).toISOString()).toBe('2027-01-01T22:00:00.000Z');
   });
+  test('reminders are worked out again each minute only where they ask for "now" themselves, or rest on what does', () => {
+    const until = (more: string) => { const facts = memoryOf([...MEDICINES, rules('ще', more)], ZONE); const c = concludes(facts, facts.rules, at('2027-01-01T14:45:30+02:00')); return [c.until, c.remindersUntil].map(one => new Date(one).toISOString().slice(11, 16)); };
+    expect(until('b(T) :- late(T, _).')).toEqual(['12:46', '22:00']);
+    expect(until('b(T) :- late(T, _).\nremind(T) on time(today, 20:00) :- b(T).')).toEqual(['12:46', '12:46']);
+  });
   test('the search tells it, the tool lists what is to come, and a Review sees the rules by their topics', () => {
     const facts = memoryOf(MEDICINES, ZONE);
     const now = at('2027-01-01T14:45+02:00');

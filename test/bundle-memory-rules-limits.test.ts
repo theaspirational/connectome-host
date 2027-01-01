@@ -33,6 +33,13 @@ describe('nothing in the rows stops the Host', () => {
     expect(c.faults).toEqual([expect.objectContaining({ line: expect.stringContaining('pairs'), fault: expect.stringContaining('too long') })]);
     expect(said(c, 'z')).toEqual(['Harbor']);
   });
+  test('a state asked about for each of two thousand subjects is looked up, not searched for', () => {
+    const many = Array.from({ length: 2000 }, (_, i) => row('promised', `C${i}`, 'copy', '', '2026-12-10', '2026-12-12'));
+    const began = performance.now();
+    const c = work(world(many, 'starts waiting(W, X) on D :- promised(W, X) on D.\noverdue(W, X) :- promised(W, X, _, U), waiting(W, X), U < today.'));
+    expect([c.faults, c.found.get('overdue')!.length]).toEqual([[], 2000]);
+    expect(performance.now() - began).toBeLessThan(3000);
+  });
   test('the ground of a long chain is found once for each step', () => {
     const rules = 'n(W, 0) :- go(W).\nn(W, K) :- n(W, J), J < 40, K = J + 1.\nm(W, K) :- n(W, K), n(W, J), J <= K.';
     const began = performance.now();

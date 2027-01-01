@@ -119,7 +119,7 @@ type Env = Map<string, Value>;
  * that joins everything with everything stops here, and says so; the others are worked out all the same.
  */
 export const MAX_STEPS = 3_000_000;
-const MAX_FOUND = 20_000;
+const MAX_FOUND = 100_000;
 const MAX_MS = 2000;
 const MAX_MS_ALL = 5000;
 /** The fault of a rule that was not reached because others took the time. */
@@ -143,6 +143,8 @@ export interface Conclusions {
   /** When these conclusions were worked out, and the moment from which they may be others though no page changed. */
   at: number;
   until: number;
+  /** The same for `reminders` and `silent` alone, which seldom ask for `now`. */
+  remindersUntil: number;
   /** What `remind` and `alarm` say, each with its instant, the earliest first. */
   reminders: Array<{ tuple: Tuple; at: number; alarm: boolean }>;
   /** Reminders that cannot be worked out, so that none of them is ever told. */
@@ -339,6 +341,8 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   // ---- working out
   const derivedTuples = new Map<string, Tuple[]>();
   const stateTuples = new Map<string, Map<string, State>>();
+  /** The states of a name by their first value, as `narrowed` has it for tuples. */
+  const stateByFirst = new Map<string, Map<string, State[]>>();
   let steps = 0;
   let began = performance.now();
   let spent = 0;
@@ -468,7 +472,9 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     if (kind === 'state') {
       const day = on ? evaluate(on, env) : moment;
       if (day?.kind !== 'day') return;
-      for (const state of stateTuples.get(name)?.values() ?? []) {
+      const first = args[0] && evaluate(args[0], env);
+      const near = first && first.kind !== 'day' ? stateByFirst.get(name)?.get(plainKey(first)) : stateTuples.get(name)?.values();
+      for (const state of near ?? []) {
         step();
         // An end that no start goes with ends nothing.
         if (!state.starts.length) continue;
@@ -582,8 +588,16 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
             const of = stateTuples.get(tuple.name) ?? new Map<string, State>();
             stateTuples.set(tuple.name, of);
             const key = tuple.values.slice(0, -1).map(value => value.key).join('|');
-            const state = of.get(key) ?? { starts: [], ends: [] };
-            of.set(key, state);
+            const had = of.get(key);
+            const state = had ?? { starts: [], ends: [] };
+            if (!had) {
+              of.set(key, state);
+              const by = stateByFirst.get(tuple.name) ?? new Map<string, State[]>();
+              stateByFirst.set(tuple.name, by);
+              const first = tuple.values.length > 1 ? plainKey(tuple.values[0]!) : '';
+              const beside = by.get(first);
+              if (beside) beside.push(state); else by.set(first, [state]);
+            }
             state[tuple.rule!.head === 'ends' ? 'ends' : 'starts'].push(tuple);
           } else {
             const all = derivedTuples.get(tuple.name) ?? [];
@@ -652,13 +666,15 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     if (rule ? told(rule) && rule.head === 'rule' : /^(?:remind|alarm)\b/.test(line)) silent.push({ rule: rule ?? { page, text: line }, why: fault });
   }
   // Nothing here changes by itself before the day is over, a row with a time has its time, a state begins or ends, or, where a rule asks for `now`, the minute is over.
-  const usesNow = rules.some(rule => [...ofAtom(rule.atom), ...rule.body.flatMap(ofLiteral)].includes(NOW));
+  const asksNow = (rule: Rule): boolean => [...ofAtom(rule.atom), ...rule.body.flatMap(ofLiteral)].includes(NOW);
+  const minutely = new Set(rules.filter(asksNow).map(({ atom }) => atom.name));
+  for (let size = -1; size < minutely.size;) { size = minutely.size; for (const { atom, body } of rules) if (atomsOf(body).some(({ name }) => minutely.has(name))) minutely.add(atom.name); }
   const later = (times: Iterable<number>): number => { let least = Infinity; for (const at of times) if (at > now && at < least) least = at; return least; };
-  const until = usesNow ? minute + MINUTE : Math.min(atClock(today.day + 1, 0, zone),
+  const steady = Math.min(atClock(today.day + 1, 0, zone),
     later(facts.lines.flatMap(line => line.rows.flatMap(row => [row.at.start, ...(row.until ? [row.until.end] : [])]))),
     later([...stateTuples.values()].flatMap(of => [...of.values()].flatMap(({ starts, ends }) => [...starts, ...ends].flatMap(({ values }) => { const on = values.at(-1)!; return on.kind === 'day' && on.at !== undefined ? [on.at] : []; })))));
   return {
-    at: now, until, reminders, silent, names,
+    at: now, until: minutely.size ? Math.min(steady, minute + MINUTE) : steady, remindersUntil: REMINDERS.some(name => minutely.has(name)) ? Math.min(steady, minute + MINUTE) : steady, reminders, silent, names,
     rules, faults, withheld, found, contradictions, abouts: new Map(read.flatMap(page => page.abouts).map(about => [about.name, about])),
     events: new Map([...events].map(([name, all]) => [name, all.length])),
     hurried: hurried || faults.some(({ fault }) => fault === NOT_REACHED),

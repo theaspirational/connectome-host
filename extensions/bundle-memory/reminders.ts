@@ -68,7 +68,7 @@ export function lookAt(facts: Facts, before: ReminderState | null, now: number):
   const state: ReminderState = before ? { ...before, waiting: [...before.waiting], told: { ...before.told }, broken: { ...before.broken } } : { version: 1, seen: now, waiting: [], told: {}, broken: {} };
   // A clock that was put back shows some hours again: what was told in them is known by its key.
   const since = Math.max(Math.min(state.seen, now), now - MISSED_FOR);
-  const made = hasRules(facts) ? conclusionsOf(facts, now, true) : null;
+  const made = hasRules(facts) ? conclusionsOf(facts, now, 'reminders') : null;
   // A rule speaks of `today`, so what an earlier day had is worked out as of its end.
   const days = new Map<number, Map<string, Due>>();
   const ofDay = (day: number): Map<string, Due> => {
@@ -95,7 +95,7 @@ export function lookAt(facts: Facts, before: ReminderState | null, now: number):
   return {
     state, due: state.waiting.filter(({ alarm }) => alarm || !hushed),
     broken: hushed ? [] : [...silent].filter(([key]) => !(key in state.broken)).map(([key, { text }]) => ({ key, text })),
-    next: Math.min(made?.until ?? Infinity, ...coming, ...(hushed ? [day(quiet!.to)] : [])),
+    next: Math.min(made?.remindersUntil ?? Infinity, ...coming, ...(hushed ? [day(quiet!.to)] : [])),
   };
 }
 

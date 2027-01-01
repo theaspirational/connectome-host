@@ -88,11 +88,11 @@ const isState = (c: Conclusions, name: string): boolean => c.rules.some(({ head,
 /** Conclusions are kept with the facts they were worked out from: the same ones are asked for again and again. */
 const HURRIED_FOR = 600_000;
 const kept = new WeakMap<Facts, { made: Conclusions; again: number }>();
-/** `exact`: to the minute, for a question of its own that asks for `now`. */
-export function conclusionsOf(facts: Facts, now: number, exact = false): Conclusions {
+/** `need`: `minute` for a question of its own that asks for `now`; `reminders` where only these are looked at. */
+export function conclusionsOf(facts: Facts, now: number, need?: 'minute' | 'reminders'): Conclusions {
   const had = kept.get(facts);
   const minute = (at: number): number => Math.floor(at / MINUTE);
-  if (had && now >= had.made.at && now < had.made.until && had.again > performance.now() && (!exact || minute(now) === minute(had.made.at))) return had.made;
+  if (had && now >= had.made.at && now < (need === 'reminders' ? had.made.remindersUntil : had.made.until) && had.again > performance.now() && (need !== 'minute' || minute(now) === minute(had.made.at))) return had.made;
   const made = concludes(facts, facts.rules, now);
   // What took too long is tried again later.
   kept.set(facts, { made, again: made.hurried ? performance.now() + HURRIED_FOR : Infinity });
@@ -167,7 +167,7 @@ export function askRules(facts: Facts, input: Record<string, unknown>, now: numb
   }
   const text = input.conditions?.trim() ?? '';
   if (text.length > MAX_CONDITIONS) return `"conditions" is longer than ${MAX_CONDITIONS} characters`;
-  const c = at === now ? conclusionsOf(facts, now, /\bnow\b/.test(text)) : concludes(facts, facts.rules, at);
+  const c = at === now ? conclusionsOf(facts, now, /\bnow\b/.test(text) ? 'minute' : undefined) : concludes(facts, facts.rules, at);
   if (!text) {
     const uses = new Map<string, Set<string>>();
     for (const line of facts.lines) uses.set(line.property, (uses.get(line.property) ?? new Set()).add(line.subject));
