@@ -313,7 +313,9 @@ under the working directory):
   with either, the stage's time and stop can be that call's, and not the
   resident's. Other calls, such as the start-up thinking-binding probe and
   compression, are only counted. Their count shows in "no turn's model call
-  since the host last started", when there is no turn's call. A stage that the
+  since the host last started", when there is no turn's call. It says "since the
+  newest log file was begun" instead when the run may have begun in a full file
+  that the script doesn't read. A stage that the
   ladder can't see reads "can't be seen here", with the reason. The script sends
   `SIGUSR2` only to a host whose `/proc/PID/status` says that it catches the
   signal. A host that hasn't built its framework yet has no listener, and the

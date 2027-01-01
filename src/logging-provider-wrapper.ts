@@ -18,8 +18,8 @@
 //   - on a cancelled call only with LLM_CALLS_FULL_PAYLOADS=1, which keeps
 //     the request on every call.
 // On the OpenAI Responses path a request carries the whole compiled context,
-// so keeping it on every success put ~3 MB per call into the file whose last
-// ~64 MiB /bug reads on these hosts (#341); the call ledger reads the file
+// so keeping it on every success put ~3 MB per call into the log whose last
+// ~64 MiB /bug reads on these hosts (#341); the call ledger reads the log
 // only on an Anthropic host, so these rows reach it only if the data
 // directory is later served by one.
 //

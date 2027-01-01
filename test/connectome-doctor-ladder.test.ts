@@ -897,14 +897,17 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s inference stage', () => {
   test('nor is one from a stopped unit\'s run, since a host started by hand can have written the newest', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     systemctl(at, { active: 'inactive' });
-    callLog(at, [at.started + 1, [row(at.now - 40, 'stream')], true], [at.started + 45, [row(at.now - 5, 'complete')]]);
-    expect(ladder(at).out).toContain(`no turn's model call since the newest log file was begun at ${stamp(at.started + 45)}: 1 other model call(s)`);
+    // The newest file's row carries the time its call began, in the file before. The stand-in journal's failure is 20 s old.
+    callLog(at, [at.started + 1, [row(at.now - 40, 'stream')], true], [at.started + 45, [row(at.now - 25, 'complete')]]);
+    const { out } = ladder(at);
+    expect(out).toContain(`no turn's model call since the newest log file was begun at ${stamp(at.started + 45)}: 1 other model call(s)`);
+    expect(foundIn(out)).toContainEqual(expect.stringContaining(`whether a turn has succeeded since isn't known, since the call log read here starts at ${stamp(at.started + 45)}, after it`));
   });
 
   test.skipIf(process.getuid?.() === 0)('a full file of the run that can\'t be read leaves the stage not known, unless the newest file holds a turn\'s call', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
-    const newest = [at.started + 45, [row(at.now - 5, 'complete')]] as const;
-    callLog(at, [at.started + 1, [row(at.now - 25, 'stream')], true], [...newest]);
+    const newest = [at.started + 35, [row(at.now - 5, 'complete')]] as const;
+    callLog(at, [at.started + 1, [row(at.now - 27, 'stream')], true], [...newest]);
     const full = join(at.work, 'data', began(at.started + 1));
     chmodSync(full, 0o000);
     const { out } = ladder(at);
@@ -916,6 +919,10 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s inference stage', () => {
     expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^inference failures, the last 2\ds ago, with no successful turn found since/));
     appendFileSync(join(at.work, 'data', began(newest[0])), `${row(at.now - 4, 'stream')}\n`);
     expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 4)} .* stop=end_turn$`, 'm'));
+    // Begun after the failure, it doesn't cover it, though a call in flight over the change of file began before.
+    rmSync(join(at.work, 'data', began(newest[0])));
+    writeFileSync(join(at.work, 'data', began(at.started + 45)), `${row(at.now - 22, 'complete')}\n`);
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringContaining(`isn't known, since the call log read here starts at ${stamp(at.started + 45)}, after it`));
   });
 
   test('with no turn\'s call in the run\'s last 30 MB, it says so from the run\'s start, not from the newest file\'s', async () => {

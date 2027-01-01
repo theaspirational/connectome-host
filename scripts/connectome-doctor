@@ -660,6 +660,9 @@ for name, ts, detail in stages:
 NO_TURN = "NO turn was recorded after it"
 no_turn_after = turn_ts is None or (rec_ts is not None and turn_ts < rec_ts - 120)
 window_from = llm_window_from if llm_window_from is not None else llm_written_at
+if window_from is not None and llm_files and (start_unseen or earlier_unread is not None):
+    # A row can carry the time its call began, before its file was: the file before, not read, holds what ended then.
+    window_from = max(window_from, started_of(llm_files[-1]) or 0)
 turn_unknown = (bool(llm_files) or llm_unread is not None) and (llm_unsure or (turn_ts is None and (
     window_from is None or (rec_ts is not None and rec_ts < window_from))))
 if globals().get("_last_ingest_triggered") and rec_ts and no_turn_after and not turn_unknown:
