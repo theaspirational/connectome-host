@@ -22,7 +22,7 @@ type Store = Pick<BundleStore, 'rootPath' | 'declaredConceptTypes'>;
 /** The first line of such a commit. */
 export const TURNED_ON = /^Turn facts(?: and rules)? on$/;
 /** The commit that the files and the index have yet to follow. In .git, so never in a commit itself. */
-const UNDERWAY = 'connectome-turn-on.json';
+const UNDERWAY = 'connectome-turn-on.json', INDEX = 'connectome-turn-on.index';
 interface Underway { commit: string; files: Record<string, { was: string | null; text: string }> }
 /** What OKFy writes into git's index.lock while it publishes (core/src/okfy/publication.py): git puts an index there, never this. */
 const OKFY_LOCK = 'okfy publication\n';
@@ -154,7 +154,7 @@ function follow(root: string, { commit, files }: Underway): void {
 
 /** What an earlier start left to do. */
 function finish(root: string): void {
-  rmSync(join(root, '.git', `${UNDERWAY}.turn-on`), { force: true });
+  for (const rest of [`${UNDERWAY}.turn-on`, INDEX, `${INDEX}.lock`]) rmSync(join(root, '.git', rest), { force: true });
   const file = join(root, '.git', UNDERWAY);
   if (!existsSync(file)) return;
   let left: Underway | null = null;
@@ -171,7 +171,7 @@ function commit(root: string, types: readonly string[], { ref, head, files }: Re
   const own = (key: string): string => { try { return line(root, 'config', '--local', '--get', key); } catch { return ''; } };
   let [name, email] = [own('user.name'), own('user.email')];
   if (!name || !email) [name = '', email = ''] = line(root, 'log', '-1', '--format=%an%n%ae', head).split('\n');
-  const index = join(root, '.git', 'connectome-turn-on.index');
+  const index = join(root, '.git', INDEX);
   const env = { GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: name || 'Agent', GIT_AUTHOR_EMAIL: email || 'agent@localhost', GIT_COMMITTER_NAME: name || 'Agent', GIT_COMMITTER_EMAIL: email || 'agent@localhost' };
   const underway = join(root, '.git', UNDERWAY);
   const clear = () => { for (const file of [index, `${index}.lock`]) rmSync(file, { force: true }); };
