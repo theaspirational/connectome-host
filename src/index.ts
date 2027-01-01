@@ -350,8 +350,10 @@ async function createFramework(
     moduleInstances.push(fleetModule);
   }
 
+  let retrievalModule: RetrievalModule | null = null;
   if (modules.retrieval && lessonsModule) {
-    moduleInstances.push(new RetrievalModule(retrievalModuleConfig(membrane, recipe)));
+    retrievalModule = new RetrievalModule(retrievalModuleConfig(membrane, recipe));
+    moduleInstances.push(retrievalModule);
   }
 
   let historyModule: HistoryModule | null = null;
@@ -633,6 +635,7 @@ agents: [agentConfig],
     }
 
     aboutModule.setFramework(framework);
+    retrievalModule?.setFramework(framework);
 
     if (subagentModule) {
       subagentModule.setFramework(framework);

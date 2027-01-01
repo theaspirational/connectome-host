@@ -1,4 +1,5 @@
 import type {
+  AgentFramework,
   Module,
   ModuleContext,
   ProcessState,
@@ -174,6 +175,7 @@ export class RetrievalModule implements Module {
   readonly name = 'retrieval';
 
   private ctx: ModuleContext | null = null;
+  private framework: Pick<AgentFramework, 'getAgent'> | null = null;
   private config: RetrievalModuleConfig;
   private readonly turnBlocks = new Map<string, TurnBlock>();
   private starts = 0;
@@ -184,12 +186,19 @@ export class RetrievalModule implements Module {
     this.config = config;
   }
 
+  /** The framework whose agents' windows give the order the recent messages
+   *  are read in; without one they're read in the record's order. */
+  setFramework(framework: Pick<AgentFramework, 'getAgent'>): void {
+    this.framework = framework;
+  }
+
   async start(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
   }
 
   async stop(): Promise<void> {
     this.ctx = null;
+    this.framework = null;
   }
 
   getTools(): ToolDefinition[] {
@@ -525,9 +534,9 @@ export class RetrievalModule implements Module {
     // residents `heldFromResidents` (stamped `metadata.tuneOut`), and shows a
     // resident neither.
     const { messages } = this.ctx.queryMessages({}, { forAgent: agentName });
-    const shown = messages.filter(m =>
+    const shown = this.inWindowOrder(agentName, messages.filter(m =>
       m.held !== true && m.heldFromResidents !== true && !(m.metadata as { tuneOut?: unknown } | undefined)?.tuneOut
-      && storedInjectionMarkOf(m.metadata) === undefined);
+      && storedInjectionMarkOf(m.metadata) === undefined));
     if (shown.length === 0) return null;
 
     const recent = shown.slice(-10);
@@ -552,6 +561,21 @@ export class RetrievalModule implements Module {
     });
 
     return { text, messageCount: recent.length, messageIds, opening: openingMessageOf(shown, agentName) };
+  }
+
+  // queryMessages lists rows in the order they were stored. The agent reads
+  // its window's order, where a message that arrived during a turn comes after
+  // the rows the turn wrote before showing it.
+  private inWindowOrder<Row extends { id: string }>(agentName: string, rows: Row[]): Row[] {
+    const window = this.framework?.getAgent(agentName)?.getContextManager().getPresentedMessages();
+    if (!window) return rows;
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const ordered: Row[] = [];
+    for (const { id } of window) {
+      const row = byId.get(id);
+      if (row) ordered.push(row);
+    }
+    return ordered;
   }
 
   private safeLessonIds(lessons: Lesson[]): string[] {
