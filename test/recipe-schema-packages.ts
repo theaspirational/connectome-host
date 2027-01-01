@@ -4,6 +4,7 @@ import type {
 } from '@animalabs/agent-framework';
 import type { AutobiographicalOptions } from '@animalabs/context-manager';
 import type { MembraneConfig } from '@animalabs/membrane';
+import type { buildAutobiographicalOptions } from '../src/framework-strategy.js';
 import type {
   Recipe, RecipeAgent, RecipeAutoContinue, RecipeCodeExecution, RecipeDendrite, RecipeForkReader, RecipeHeartbeat,
   RecipeMcpServer, RecipePersistentReader, RecipeReplyJudge, RecipeSpeech, RecipeStrategy, RecipeToolLifecycle,
@@ -52,6 +53,9 @@ const heldToTheirPackages: [
   Holds<RecipeToolLifecycle, NonNullable<McplServerConfig['toolLifecycle']>>,
 ] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
 void heldToTheirPackages;
+
+const strategyOptionsKeepTheirType: Same<ReturnType<typeof buildAutobiographicalOptions>, AutobiographicalOptions> = true;
+void strategyOptionsKeepTheirType;
 
 const holdsSeesAPackagesChange: [
   Holds<{ a?: number }, { a?: number; added?: number }>,

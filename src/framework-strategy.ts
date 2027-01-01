@@ -15,6 +15,7 @@ import { defaultRecentWindowTokens, headWindowTokens } from './recipe-fit.js';
 import { FrontdeskStrategy } from './strategies/frontdesk-strategy.js';
 import { isBuiltinStrategyType, type ExtensionRegistry } from './extensions.js';
 import { PASSTHROUGH_KEYS, validateBuiltinStrategy } from './recipe-strategy.js';
+import type { AutobiographicalOptions } from '@animalabs/context-manager';
 
 /**
  * Cache prices are multiples of the model's base input price, as the
@@ -109,21 +110,45 @@ export function buildFrameworkStrategy(
       'Recipe compressionInstructions requires agent-framework and host to use the same @animalabs/context-manager; deduplicate @animalabs/context-manager.',
     );
   }
-  const autobiographicalOpts: Record<string, unknown> = {
+  const autobiographicalOpts = buildAutobiographicalOptions(recipe, model, agentName);
+  return strategyType === 'passthrough'
+    ? new PassthroughStrategy()
+    : strategyType === 'frontdesk'
+      ? new FrontdeskStrategy({ ...autobiographicalOpts, timeZone })
+      : new AutobiographicalStrategy(autobiographicalOpts);
+}
+
+function copyOption<K extends (typeof PASSTHROUGH_KEYS)[number]>(
+  to: AutobiographicalOptions,
+  from: RecipeStrategy,
+  key: K,
+): void {
+  const value = from[key];
+  if (value !== undefined) to[key] = value;
+}
+
+/**
+ * The options both context-manager-backed strategies take. TypeScript doesn't
+ * check a spread for unknown keys, so an optional one is assigned by name.
+ * The return type is left to inference for test/recipe-schema-packages.ts to
+ * check: a Record<string, unknown> would satisfy an annotation here.
+ */
+export function buildAutobiographicalOptions(recipe: Recipe, model: string, agentName?: string) {
+  const strategyConfig = recipe.agent.strategy;
+  const strategyType = strategyConfig?.type ?? 'autobiographical';
+  const autobiographicalOpts: AutobiographicalOptions = {
     headWindowTokens: headWindowTokens(recipe),
     recentWindowTokens: strategyConfig?.recentWindowTokens ?? defaultRecentWindowTokens(recipe, model),
     compressionModel: strategyConfig?.compressionModel ?? model,
-    ...(strategyConfig?.compressionMaxTokens !== undefined
-      ? { compressionMaxTokens: strategyConfig.compressionMaxTokens }
-      : {}),
     autoTickOnNewMessage: true,
     maxMessageTokens: strategyMessageCap(recipe),
-    ...(strategyType === 'frontdesk' ? { timeZone } : {}),
   };
+  if (strategyConfig?.compressionMaxTokens !== undefined) {
+    autobiographicalOpts.compressionMaxTokens = strategyConfig.compressionMaxTokens;
+  }
 
-  for (const key of PASSTHROUGH_KEYS) {
-    const value = strategyConfig?.[key];
-    if (value !== undefined) autobiographicalOpts[key] = value;
+  if (strategyConfig) {
+    for (const key of PASSTHROUGH_KEYS) copyOption(autobiographicalOpts, strategyConfig, key);
   }
 
   if (
@@ -160,11 +185,7 @@ export function buildFrameworkStrategy(
   // change to that wording reaches every resident's sense of its memory, so it
   // is decided with them, per recipe, not as a host default.
 
-  return strategyType === 'passthrough'
-    ? new PassthroughStrategy()
-    : strategyType === 'frontdesk'
-      ? new FrontdeskStrategy(autobiographicalOpts)
-      : new AutobiographicalStrategy(autobiographicalOpts);
+  return autobiographicalOpts;
 }
 
 /**

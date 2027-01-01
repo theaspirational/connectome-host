@@ -31,6 +31,13 @@ describe('standard-recipe memory defaults', () => {
     expect(config.summaryParticipant).toBe('Mira');
   });
 
+  test('frontdesk gets the time zone beside the shared options', () => {
+    const r = recipe({ strategy: { type: 'frontdesk', compressionMaxTokens: 1234, l1HoldbackChunks: 3 } });
+    const strategy = buildFrameworkStrategy(r, 'some-model', 'Asia/Tokyo');
+    expect((strategy as unknown as { timeZone: string }).timeZone).toBe('Asia/Tokyo');
+    expect(configView(strategy)).toMatchObject({ compressionMaxTokens: 1234, l1HoldbackChunks: 3 });
+  });
+
   test('the standard block prices the cache as the provider bills it', () => {
     const prices = (agent: Record<string, unknown>, model: string) => {
       const block = standardKvUnifiedConfig(recipe(agent), model);
