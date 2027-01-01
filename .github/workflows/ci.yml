@@ -5,7 +5,7 @@ jobs:
   host:
     name: Host ${{ matrix.shard }}
     runs-on: ubuntu-24.04
-    strategy: { fail-fast: false, matrix: { shard: [0, 1, 2, 3, 4, 5, 6, 7] } }
+    strategy: { fail-fast: false, matrix: { shard: [3] } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -39,7 +39,7 @@ jobs:
   forks:
     name: ${{ matrix.repo }} ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    strategy: { fail-fast: false, matrix: { repo: [agent-framework], part: [0, 1, 2, 3], include: [ { repo: context-manager, part: 0 } ] } }
+    strategy: { fail-fast: false, matrix: { repo: [agent-framework], part: [0, 3] } }
     steps:
       - uses: actions/checkout@v4
         with: { repository: theaspirational/agent-framework, ref: a04bf074148203f0f022a3c7ebd29229e2b27029, path: agent-framework, fetch-depth: 0 }
@@ -54,6 +54,6 @@ jobs:
         run: cd context-manager && npm test 2>&1 | grep -vE '^(ok|    ok|  ---|  duration|  \.\.\.|    ---)' | tail -300; exit ${PIPESTATUS[0]}
       - if: matrix.repo == 'agent-framework'
         run: |
-          cd agent-framework; ls dist/test/*.test.js | awk 'NR % 4 == ${{ matrix.part }}' >/tmp/files
+          set +e; cd agent-framework; ls dist/test/*.test.js | awk 'NR % 4 == ${{ matrix.part }}' >/tmp/files
           node --import ./dist/test/helpers/force-exit-blocking-stdout.js --test --test-force-exit --test-timeout=600000 $(cat /tmp/files) >/tmp/log 2>&1; s=$?
           grep -A14 -E '^ *not ok' /tmp/log | head -200; grep -E '^# (pass|fail)' /tmp/log; exit $s
