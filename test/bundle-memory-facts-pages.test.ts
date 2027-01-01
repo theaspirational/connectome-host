@@ -212,7 +212,7 @@ const NOTE = '---\ntype: Memory\ntitle: T\ndescription: d\n---\nText.\n';
 describe('the facts of a memory, kept as they were read', () => {
   test('every page of the type counts, wherever it stands; a page of another type in the folder does not', () => {
     const { root, write } = bundle({ 'notes/facts/harbor': harbor, 'notes/facts/old': harbor.replace('type: facts', 'type: Memory').replaceAll('Harbor', 'Old'), 'notes/a': NOTE });
-    const kept = new FactsKept('UTC');
+    const kept = new FactsKept({ timeZone: 'UTC' });
     const subjects = () => factsOnDisk(root, kept).lines.map(({ subject }) => subject);
     expect(subjects()).toEqual(['Harbor']);
     const before = factsOnDisk(root, kept);
@@ -336,7 +336,7 @@ describe('scripts/facts-by-subject.ts', () => {
     expect(run('--write')).toContain('4 rows to pages of their subjects (4 pages to write)');
     expect(status()).toBeGreaterThan(4);
     expect(readFileSync(join(root, 'meta/extraction-plan.md'), 'utf8')).toContain('types: [Memory, timeline, facts]');
-    expect(factsOnDisk(root, new FactsKept('UTC')).lines).toHaveLength(3);
+    expect(factsOnDisk(root, new FactsKept({ timeZone: 'UTC' })).lines).toHaveLength(3);
   });
 });
 

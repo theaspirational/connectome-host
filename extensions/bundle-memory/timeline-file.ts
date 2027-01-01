@@ -478,7 +478,7 @@ export function reservedTimelineUpdate(
   });
 }
 
-/** The declared concept types a Review may write: all but the Host's own (null: the Host could not read them). `also`: a further type that is the Host's. */
-export function reviewConceptTypes(declared: readonly string[] | null, also?: string): readonly string[] {
-  return (declared ?? []).filter((type) => type !== TIMELINE_CONCEPT_TYPE && type !== also);
+/** The declared concept types a Review may write: all but the Host's own (null: the Host could not read them). `own`: further types that are the Host's. */
+export function reviewConceptTypes(declared: readonly string[] | null, own: readonly string[] = []): readonly string[] {
+  return (declared ?? []).filter((type) => type !== TIMELINE_CONCEPT_TYPE && !own.includes(type));
 }

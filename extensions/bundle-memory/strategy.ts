@@ -35,6 +35,7 @@ import {
   isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineLead, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import { FACTS_TYPE } from './facts.js';
+import { ownTypes } from './rules-language.js';
 import { declaresType } from './timeline-file.js';
 import {
   LATE_SOURCE_TOTAL_CHARS, LATE_TRANSCRIPT_MAX_CHARS, LATE_TRANSCRIPT_UNCUT, LateSourceReader, buildLateTranscript, lateEntrySummary, lateShortened, lateSourceAllowance,
@@ -621,12 +622,12 @@ export class TimelineTypeUndeclaredError extends Error {
   }
 }
 
-/** The `facts` option at start: the bundle does not declare the type of the Host's pages of facts, so every one would be refused. */
+/** The `facts` and `rules` options at start: the bundle does not declare the type of the Host's pages of facts or rules, so every one would be refused. */
 export class FactsTypeUndeclaredError extends Error {
   readonly code = 'facts-type-undeclared';
-  constructor() {
-    super('bundle-memory facts requires the bundle to declare the concept type "facts" in a commit (types in meta/extraction-plan.md; ' +
-      'scripts/facts-by-subject.ts adds it, and the owner of the memory commits it); the Host does not start');
+  constructor(type: string = FACTS_TYPE) {
+    super(`bundle-memory ${type} requires the bundle to declare the concept type "${type}" in a commit (types in meta/extraction-plan.md; ` +
+      `scripts/facts-by-subject.ts${type === FACTS_TYPE ? '' : ` with --${type}`} adds it, and the owner of the memory commits it); the Host does not start`);
     this.name = 'FactsTypeUndeclaredError';
   }
 }
@@ -1462,7 +1463,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // A page is published from the last commit: a type that is only in the file would cost every row, and only a log would say so.
         let committed: string[] | null = null;
         try { committed = this.coordinator.store.declaredConceptTypes(true); } catch { /* as good as undeclared */ }
-        if (!committed?.includes(FACTS_TYPE)) throw new FactsTypeUndeclaredError();
+        for (const type of ownTypes(this.config)) if (!committed?.includes(type)) throw new FactsTypeUndeclaredError(type);
       }
       // Pages of an earlier trial build would be read by nothing, and nobody would know.
       let front: string | null = null;

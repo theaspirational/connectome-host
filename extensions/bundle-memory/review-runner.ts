@@ -44,9 +44,13 @@ import { noteId, noteTree } from './notes-scope.js';
 import { continuationCreate, linkedConceptIds, unlinkedCreate } from './notes-structure.js';
 import { noteBytes } from './note-size.js';
 import { noteSplitFault } from './note-split.js';
-import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder } from './facts.js';
+import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder, type Facts } from './facts.js';
+import { ownTypes } from './rules-language.js';
+import { rulesCatalog } from './rules-read.js';
+import { mendRules, parseGivenRules, refusedGiven, rulesFaultText, withWrites, writeRules, type GivenRules, type RulesWritten, withoutGiven } from './rules-write.js';
 import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
-import { faultsText, givenFaults, parseGivenFacts, refusedRow, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
+import { faultsText, givenFaults, parseGivenFacts, refusedLine, refusedRow, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
+import { guideHidden } from './guides.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
 import {
   IDLE_FOLD_SELECTION_LIMIT, MAX_IDLE_FOLD_CANDIDATES, selectIdleFolds, settleIdleFolds,
@@ -1483,7 +1487,7 @@ export function parseReadBeforeWriteStep(
   rawText: string,
   maxPlanUpdates = 1,
   options: { tolerant?: boolean; late?: boolean; needWake?: boolean; deletes?: boolean; moves?: boolean; tree?: boolean;
-    folds?: boolean; idleWork?: boolean; split?: boolean; forNotes?: boolean; facts?: boolean } = {},
+    folds?: boolean; idleWork?: boolean; split?: boolean; forNotes?: boolean; facts?: boolean; rules?: boolean } = {},
 ): ReadBeforeWriteStep {
   const tolerant = options.tolerant === true;
   const late = options.late === true;
@@ -1530,12 +1534,15 @@ export function parseReadBeforeWriteStep(
   };
   const withSplit = (keys: ReadonlySet<string>): ReadonlySet<string> =>
     (options.split === true || options.facts === true
-      ? new Set([...keys, ...(options.split === true ? ['split_skipped'] : []), ...(options.facts === true ? ['facts', 'names'] : [])]) : keys);
+      ? new Set([...keys, ...(options.split === true ? ['split_skipped'] : []), ...(options.facts === true ? ['facts', 'names'] : []), ...(options.rules === true ? ['events', 'rules'] : [])]) : keys);
   // The `facts` option: rows and names on any final decision. A pass not offered them does not read them.
   const givenOf = (raw: Record<string, unknown>): { given?: GivenFacts } => {
     if (options.facts !== true) return {};
     const given = parseGivenFacts(raw.facts, raw.names, late);
-    return typeof given === 'string' ? refuse('field-invalid', given, 'facts:type') : given ? { given } : {};
+    if (typeof given === 'string') return refuse('field-invalid', given, 'facts:type');
+    const rules = options.rules === true ? parseGivenRules(raw.events, raw.rules, late) : undefined;
+    if (typeof rules === 'string') return refuse('field-invalid', rules, 'rules:type');
+    return given || rules ? { given: { ...(given ?? { facts: [], names: [] }), ...(rules ? { rules } : {}) } } : {};
   };
   const parsed = locateDecisionObject(rawText, tolerant);
   /** The fields of the reply that its action does not take. */
@@ -3336,6 +3343,10 @@ export function buildIdleFoldTaskList(
   return planIdleFoldTasks(listing, frontmatterOf, maxNoteBytes, p).text;
 }
 
+/** The listing without the pages on a tool that is off (guides.ts). */
+const shownListing = (listing: ReviewListing, { facts }: BundleMemoryCoordinator): ReviewListing =>
+  listing.concepts.some(({ id }) => guideHidden(id, facts)) ? { ...listing, concepts: listing.concepts.filter(({ id }) => !guideHidden(id, facts)) } : listing;
+
 /**
  * v1IdleReview.fold: the task plan of step 2 of an Idle Review, or null if no listing or plan was available.
  * Heads and sizes come from the local bundle (BundleStore.conceptHead: at most a frontmatter's worth of bytes read;
@@ -3353,7 +3364,7 @@ export async function idleFoldTaskPlan(
   if (!memory?.list) return null;
   let listing: ReviewListing;
   try {
-    listing = await memory.list(coordinator.facts ? FACTS_TYPE : undefined);
+    listing = shownListing(await memory.list(coordinator.facts ? FACTS_TYPE : undefined), coordinator);
   } catch (err) {
     console.warn(`[bundle-memory] idle task list not built: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
     return null;
@@ -3375,7 +3386,7 @@ export async function idleFoldTaskPlan(
       cursor,
       core: {
         active: { tag: active.tag, bytes: coordinator.activeCoreTextBytes() },
-        ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(current) } } : {}),
+        ...(pending && current.sha256 !== active.coreSha256 ? { pending: { tag: pending.tag, bytes: coreTextBytes(coordinator.shownCore(current)) } } : {}),
       },
       ...(coordinator.facts ? { kept: (id: string) => coordinator.isFactsPage(id) } : {}),
       ...(maxNoteBytes !== undefined ? { sizeOf: (id: string) => coordinator.store.conceptNoteBytes(id, maxNoteBytes) } : {}),
@@ -3406,6 +3417,28 @@ function withFacts(result: ReviewQueryResult, coordinator: BundleMemoryCoordinat
   }
 }
 
+/** The `rules` option: how a Review gives events, the names there are, and (`tidy`) how rules are written, those there are and what is wrong with them. */
+function rulesLines(coordinator: BundleMemoryCoordinator, pass: 'record' | 'tidy' | 'late'): string[] {
+  const p = coordinator.reviewPrompts;
+  const how = [p.text('events'), ...(pass === 'tidy' ? [p.text('rules')] : pass === 'record' ? [p.text('eventsRecord')] : [])];
+  try {
+    const { events, waited, rules, faults, contradictions } = rulesCatalog(coordinator.diskFacts(), Date.now());
+    const list = (rows: readonly string[]): string => rows.map(row => `- ${row}`).join('\n');
+    return [...how,
+      ...(events.length ? [p.text('eventsInUse', { events: events.join(', ') })] : []),
+      ...(waited.length ? [p.text('eventsWaited', { events: waited.join(', ') })] : []),
+      ...(pass === 'tidy' ? [
+        ...(rules ? [p.text('rulesInUse', { rules })] : []),
+        ...(contradictions.length ? [p.text('rulesNever', { rows: list(contradictions) })] : []),
+        ...(faults.length ? [p.text('rulesFaults', { rows: list(faults) })] : []),
+      ] : []),
+    ];
+  } catch (err) {
+    console.warn(`[bundle-memory] the rules were not read: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+    return how;
+  }
+}
+
 /** The `facts` option: how a Review gives facts, the names this memory uses for them already, and (`tidy`, step 2 of an Idle Review) what is to be settled. */
 function factsLines(coordinator: BundleMemoryCoordinator, option: FactsOption, pass: 'record' | 'tidy' | 'late'): string[] {
   const p = coordinator.reviewPrompts;
@@ -3424,6 +3457,7 @@ function factsLines(coordinator: BundleMemoryCoordinator, option: FactsOption, p
     ...(subjects.length ? [p.text('factsInUse', { subjects: subjects.join(', '), properties: properties.join(', ') })] : pass === 'tidy' ? [p.text('factsNone')] : []),
     ...(pass === 'tidy' && open.length ? [p.text('factsOpen', { rows: list(open) })] : []),
     ...(pass === 'tidy' && faults.length ? [p.text('factsFaults', { rows: list(faults) })] : []),
+    ...(option.rules ? rulesLines(coordinator, pass) : []),
   ];
 }
 
@@ -3602,11 +3636,11 @@ const READER_TOOL_CALL_CAUSE = READER_CLIENT_TOOL_CALL_CAUSE;
  * The update content format the memory store accepts, for the native
  * protocol: one concept file, Markdown with YAML frontmatter, its `type`
  * taken from the bundle's own declared types when the Host could read them,
- * without the type of the Host's own timeline pages and `ownType` (reviewConceptTypes).
+ * without the type of the Host's own timeline pages and `hostTypes` (reviewConceptTypes).
  * Recipe keys: prompts.contentFormat, contentFormatTypes, contentFormatTypesUnknown.
  */
-export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): string {
-  const types = reviewConceptTypes(declaredTypes, ownType);
+export function nativeContentFormatLine(declaredTypes: readonly string[] | null, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, hostTypes?: readonly string[]): string {
+  const types = reviewConceptTypes(declaredTypes, hostTypes);
   const typeRule = types.length > 0
     ? p.text('contentFormatTypes', { types: types.join(', ') })
     : p.text('contentFormatTypesUnknown');
@@ -3672,8 +3706,8 @@ export function decisionRefusal(error: ReviewDecisionError, p: ReviewPrompts = D
 
 /** The refusal of a page OKFy would not write (OKFY_CORRECTABLE_WRITE_REFUSALS). */
 export function writeRefusal(page: string, okfyCode: string, declaredTypes: readonly string[] | null,
-  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, ownType?: string): ReviewRefusal {
-  const types = reviewConceptTypes(declaredTypes, ownType);
+  p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS, hostTypes?: readonly string[]): ReviewRefusal {
+  const types = reviewConceptTypes(declaredTypes, hostTypes);
   const fault = p.text(`corrections.writeWhy.${okfyCode === 'E_UNKNOWN_TYPE' && types.length === 0 ? 'E_UNKNOWN_TYPE_UNDECLARED' : okfyCode}`,
     { types: types.join(', ') });
   return {
@@ -3681,7 +3715,7 @@ export function writeRefusal(page: string, okfyCode: string, declaredTypes: read
     key: 'write-refused',
     vars: { page, fault },
     // What the store's scan of the text found has nothing to do with the format.
-    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p, ownType) }),
+    ...(OKFY_TEXT_REFUSALS.has(okfyCode) ? {} : { more: nativeContentFormatLine(declaredTypes, p, hostTypes) }),
   };
 }
 
@@ -3912,8 +3946,8 @@ async function runReadBeforeWriteReview(params: {
   const lateCode = (code: string): { lateFailureCode?: string } => (late ? { lateFailureCode: `late-${code}` } : {});
   // Review plans: the concept types this bundle declares, for the content
   // format line and the type correction (null when the Host cannot read them).
-  /** A type that is the Host's besides the timeline's. */
-  const ownType = coordinator.facts ? FACTS_TYPE : undefined;
+  /** The types that are the Host's besides the timeline's. */
+  const hostTypes = ownTypes(coordinator.config);
   let declaredTypes: string[] | null = null;
   if ((native && !native.pilotItinerary) || late) {
     try {
@@ -3950,7 +3984,7 @@ async function runReadBeforeWriteReview(params: {
           ...(tidy?.tasks.text ? [tidy.tasks.text] : []),
           ...(toSplit.size > 0 ? [p.text(splitAtomic ? 'idleSplit' : 'idleSplitUnavailable')] : []),
           ...(maxNoteBytes !== undefined ? [p.text('planScopeNoteSize', { maxNoteBytes })] : []),
-          nativeContentFormatLine(declaredTypes, p, ownType),
+          nativeContentFormatLine(declaredTypes, p, hostTypes),
           ...(native.handoff
             ? [native.handoffRecord ? nativeHandoffRecordLine(native.handoffInstructions, p) : nativeHandoffLine(p),
               ...(native.needWake ? [p.text('needWake')] : [])]
@@ -3964,7 +3998,7 @@ async function runReadBeforeWriteReview(params: {
         maxSafeSequence,
         ...(native.timelineContext !== undefined ? { timelineContext: native.timelineContext } : {}),
         // Step 2 follows a pass that often changed no core: the active core is in the request already.
-        ...(pending && !(tidy && currentCore.sha256 === coordinator.getActiveGeneration().coreSha256) ? { pendingCoreText: currentCore.text } : {}),
+        ...(pending && !(tidy && currentCore.sha256 === coordinator.getActiveGeneration().coreSha256) ? { pendingCoreText: coordinator.shownCore(currentCore).text } : {}),
         prompts: p,
       })
     : late
@@ -3973,17 +4007,17 @@ async function runReadBeforeWriteReview(params: {
           ...lateReviewLines(p, gapRecord ? { ...(maxNoteBytes !== undefined ? { maxNoteBytes } : {}) } : undefined),
           ...(idleWorkAvailable ? [p.text('gap.idleWork')] : []),
           ...(coordinator.facts ? factsLines(coordinator, coordinator.facts, 'late') : []),
-          nativeContentFormatLine(declaredTypes, p, ownType),
+          nativeContentFormatLine(declaredTypes, p, hostTypes),
           '',
           // Only a pending core that differs from the active one: the active core is in the pack already.
           ...(pending && currentCore.sha256 !== coordinator.getActiveGeneration().coreSha256
-            ? [p.text('pendingCore', { core: currentCore.text })] : []),
+            ? [p.text('pendingCore', { core: coordinator.shownCore(currentCore).text })] : []),
           late.transcript,
         ].join('\n\n')
       : [
         ...protocolLines,
         '',
-        ...(pending ? [p.text('pendingCore', { core: currentCore.text })] : []),
+        ...(pending ? [p.text('pendingCore', { core: coordinator.shownCore(currentCore).text })] : []),
         p.text('transcriptHeader'),
         transcriptLines.join('\n'),
       ].join('\n\n');
@@ -4633,8 +4667,8 @@ async function runReadBeforeWriteReview(params: {
     } catch {
       return null;
     }
-    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p, ownType);
-    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: 'facts-refused' } : why;
+    const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p, hostTypes);
+    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: ofRules(refusal).size ? 'events-refused' : 'facts-refused' } : why;
   };
 
   // The page OKFy refused for its text with nothing of the plan written, for leaveOut. Any other refusal (the page or the
@@ -4772,16 +4806,21 @@ async function runReadBeforeWriteReview(params: {
     if (!coordinator.facts) return null;
     const page = [...step.updates.map(({ path }) => path), ...(step.deletes ?? []).map(({ path }) => path),
       ...(step.moves ?? []).flatMap(({ path, destination }) => [path, destination])].find((id) => coordinator.isFactsPage(id)) ??
-      step.updates.find(({ content }) => declaresType(content, FACTS_TYPE))?.path;
+      step.updates.find(({ content }) => ownTypes(coordinator.config).some((type) => declaresType(content, type)))?.path;
     return page === undefined ? null : scopeRefused('facts-page', 'The Host writes the pages of facts from the "facts" of a decision',
-      { code: 'plan-scope-refused', key: 'plan-facts-page', vars: { page } });
+      { code: 'plan-scope-refused', key: coordinator.facts.rules ? 'plan-rules-page' : 'plan-facts-page', vars: { page } });
   };
   /** The rows of a final decision that are to be looked at again: said once, after which the rest is taken without them. */
   const factsToMend = (given: GivenFacts): string | null => {
     const { facts } = coordinator;
     if (!facts || progress.corrections.includes('plan-fact-row')) return null;
     try {
-      return faultsText(givenFaults(given, coordinator.diskFacts(), facts.timeZone));
+      const there = coordinator.diskFacts();
+      const ofFacts = faultsText(givenFaults(given, there, facts.timeZone));
+      if (!given.rules) return ofFacts;
+      // The rules are tried over the facts that come with them.
+      const after = withWrites(there, writeFacts(given, there, facts.timeZone).writes);
+      return [ofFacts, rulesFaultText(mendRules(given.rules, after, Date.now(), { still: new Set(coordinator.changedFacts()) }).faults)].filter(Boolean).join('\n') || null;
     } catch (err) {
       console.warn(`[bundle-memory] the given facts were not checked: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
       return null;
@@ -4790,11 +4829,33 @@ async function runReadBeforeWriteReview(params: {
   /** The page that the last writes put each given row on, and the text of those pages. */
   let factsPlaced: ReadonlyMap<GivenFact, string> = new Map();
   let factsText: ReadonlyMap<string, string> = new Map();
+  /** The same of the given events and rules. */
+  let rulesPlaced: RulesWritten['placed'] = new Map();
   /** The given row on the line that OKFy named when it refused a page of facts, or undefined where that is none of them. */
   const factAtFault = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): GivenFact | undefined => {
     const text = factsText.get(conceptId);
     const own = [...factsPlaced].flatMap(([row, page]) => (page === conceptId ? [row] : []));
     return text === undefined ? undefined : refusedRow(text, okfyMessage, own);
+  };
+  /** The given events and rules that may be what OKFy refused a page of the Host's for. */
+  const ofRules = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): ReturnType<typeof refusedGiven> =>
+    factAtFault({ conceptId, okfyMessage } as ZeroEffectWriteRefusal) ? new Set() : refusedGiven(conceptId, factsText.get(conceptId) ?? '', okfyMessage, rulesPlaced);
+  /** The pages that the given events and rules change, over `after`, the facts as they are with the given ones. What goes wrong here costs the facts nothing. */
+  const rulesWrites = (given: GivenRules, after: Facts, options: NonNullable<Parameters<typeof writeRules>[2]>): ReturnType<typeof writeRules>['writes'] => {
+    try {
+      // Only what can be worked out together with what is there.
+      const { given: kept, faults } = mendRules(given, after, Date.now(), options);
+      const more = writeRules(kept, after, options);
+      rulesPlaced = more.placed;
+      const count = (rules: GivenRules): number => rules.events.length + rules.rules.length;
+      console.log(`[bundle-memory] events: ${more.added} added, ${more.known} known already, ${more.removed} removed; rules: ${more.rulesAdded} added, ${more.rulesRemoved} removed; ${Math.max(0, count(given) - count(kept)) + more.unusable + more.rulesHeld} left out`);
+      if (more.unchanged.length) console.warn(`[bundle-memory] rows of events to be put right by hand: ${more.unchanged.join('; ')}`.slice(0, 1000));
+      if (faults.length) console.warn(`[bundle-memory] events and rules that are not written: ${faults.join('; ')}`.slice(0, 1000));
+      return more.writes;
+    } catch (err) {
+      console.warn(`[bundle-memory] the given events and rules were not written: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
+      return [];
+    }
   };
   /** The writes that put the given rows on their pages, as those are on disk now. `leave`: pages that are not changed. */
   const factsWrites = (given: GivenFacts | undefined, leave: ReadonlySet<string>): ConfirmedReviewWrite[] => {
@@ -4805,14 +4866,18 @@ async function runReadBeforeWriteReview(params: {
     const pages = new Map(there.pages.map(({ id, text }) => [id, text]));
     // A page with a change that is not committed is somebody's at work: OKFy writes no such page.
     const still = new Set([...leave, ...coordinator.changedFacts()]);
-    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, { still,
-      taken: (id) => still.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined });
-    factsPlaced = placed;
-    factsText = new Map(writes.map(({ id, content }) => [id, content]));
+    const options = { still, taken: (id: string): boolean => still.has(id) || lstatSync(join(root, `${id}.md`), { throwIfNoEntry: false }) !== undefined };
+    const { writes, added, known, removed, unusable, placed } = writeFacts(given, there, facts.timeZone, options);
     const closed = there.pages.filter((one) => one.closed);
     if (closed.length) console.warn(`[bundle-memory] pages of facts that take no change: ${closed.slice(0, 5).map((one) => `${one.id} (${one.closed})`).join(', ')}${closed.length > 5 ? ` and ${closed.length - 5} more` : ''}`);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
-    return writes.map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
+    rulesPlaced = new Map();
+    const made = new Map(writes.map((write) => [write.id, write]));
+    for (const { id, mode, content } of given.rules ? rulesWrites(given.rules, withWrites(there, writes), options) : []) made.set(id, { id, mode: made.get(id)?.mode ?? mode, content });
+    for (const { id, text } of there.rules) pages.set(id, text);
+    factsPlaced = placed;
+    factsText = new Map([...made.values()].map(({ id, content }) => [id, content]));
+    return [...made.values()].map(({ id, mode, content }) => ({ path: id, mode, content, base: mode === 'create' ? 'absent' : digest(pages.get(id)!) }));
   };
 
   // Page structure of an ordinary or idle plan (notes-structure.ts): a notes/ create that continues another page
@@ -5343,6 +5408,7 @@ async function runReadBeforeWriteReview(params: {
     const leaveFacts = new Set<string>();
     let factsAgain = true;
     let factsLeftOut = 0;
+    let rulesLeftOut = 0;
     for (;;) {
       const refusal: { value?: ZeroEffectWriteRefusal } = {};
       const applied = await executePlan(plan?.updates ?? [], refusal, page, plan?.deletes ?? [], plan?.moves ?? [], plan?.folded ?? [], step.given, leaveFacts);
@@ -5358,7 +5424,17 @@ async function runReadBeforeWriteReview(params: {
       }
       // A page that was there already: what is wrong with it may be a person's, and its rows may go beside it. Where they are
       // at fault themselves, the store says so of the new page.
+      const rulesAtFault = ofFacts && refusedForItsText(ofFacts) && step.given!.rules ? ofRules(ofFacts) : new Set<never>();
       const standing = ofFacts !== undefined && !atFault && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
+      if (ofFacts && rulesAtFault.size && !(standing && refusedLine(factsText.get(ofFacts.conceptId) ?? '', ofFacts.okfyMessage) === undefined)) {
+        if (correct(mendableWrite(ofFacts, page?.path) ?? undefined, responseText)) return 'corrected';
+        // Without them the page may hold all the rest.
+        console.warn(`[bundle-memory] the memory store refused ${rulesAtFault.size} given events or rules for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
+        rulesLeftOut += rulesAtFault.size;
+        const rules = rulesLeftOut > MAX_FACTS_LEFT ? undefined : withoutGiven(step.given!.rules!, rulesAtFault);
+        if (rules) step.given!.rules = rules; else delete step.given!.rules;
+        continue;
+      }
       if (standing && refusedForItsText(ofFacts)) {
         console.warn(`[bundle-memory] the memory store takes no change of ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}): the rows go beside it`);
         leaveFacts.add(ofFacts.conceptId);
@@ -5761,7 +5837,7 @@ async function runReadBeforeWriteReview(params: {
       step = parseReadBeforeWriteStep(responseText, (native && !native.pilotItinerary) || late ? planLimit : 1,
         { tolerant: native !== undefined, late: late !== undefined, ...(native?.handoff && native.needWake ? { needWake: true } : {}),
           ...(deleteAvailable ? { deletes: true } : {}), ...(moveAvailable ? { moves: true } : {}),
-          ...(coordinator.facts && !native?.pilotItinerary ? { facts: true } : {}),
+          ...(coordinator.facts && !native?.pilotItinerary ? { facts: true, ...(coordinator.facts.rules ? { rules: true } : {}) } : {}),
           ...(foldAvailable ? { folds: true } : {}),
           ...(idleWorkAvailable ? { idleWork: true } : {}),
           ...(pressureRecord || gapRecord ? { forNotes: true } : {}),
@@ -5793,7 +5869,7 @@ async function runReadBeforeWriteReview(params: {
       if (options.lateSource?.saidUnread) {
         // gap-review-5: what a late pass says beside messages it did not read to the end never covers what was said. The gap stays open
         // and is read again, which then says it.
-        for (const fact of step.given.facts) if (!/^guess/i.test(fact.basis)) fact.basis = `guess (${fact.basis})`;
+        for (const fact of [...step.given.facts, ...(step.given.rules?.events ?? [])]) if (!/^guess/i.test(fact.basis)) fact.basis = `guess (${fact.basis})`;
       }
       const fault = factsToMend(step.given);
       if (fault !== null && correct({ code: 'plan-fact-row', vars: { fault } }, responseText)) continue rounds;
@@ -5945,7 +6021,7 @@ async function runReadBeforeWriteReview(params: {
             n: rbw.maxQueryHits,
             maxTokens: rbw.maxQueryTokens,
             ...(q.type ? { type: q.type } : {}),
-            ...(coordinator.facts ? { facts: true } : {}),
+            ...(coordinator.facts ? { facts: coordinator.facts.rules ? { rules: true as const } : true } : {}),
           }), q.type);
         } catch (err) {
           return {
@@ -6055,7 +6131,7 @@ async function runReadBeforeWriteReview(params: {
           unavailable = 'the memory store does not list its pages';
         } else {
           try {
-            listing = await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) || !coordinator.facts ? undefined : FACTS_TYPE);
+            listing = shownListing(await reviewMemory.list(step.trees.some(({ path }) => inFactsFolder(`${path}/`)) || !coordinator.facts ? undefined : FACTS_TYPE), coordinator);
           } catch (err) {
             unavailable = `the listing failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
           }

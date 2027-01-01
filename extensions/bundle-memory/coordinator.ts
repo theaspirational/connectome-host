@@ -1,5 +1,6 @@
 import type { ContextLimits } from './context-limits.js';
 import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
+import { inRulesFolder, RULES_PREFIX } from './rules-language.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
 import type { StandingWindow } from './types.js';
@@ -26,7 +27,8 @@ import type {
 } from './types.js';
 import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeReviewFailureCode } from './review-runner.js';
-import { BundleStore, coreTextBytes } from './bundle-store.js';
+import { BundleStore, coreTextBytes, withoutCorePage } from './bundle-store.js';
+import { GUIDE_CORE } from './guides.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
   REVIEW_PASS_FAILED_KIND,
@@ -405,27 +407,28 @@ export class BundleMemoryCoordinator {
   /** The Review texts: the recipe's prompts over the Host's defaults. */
   /** The `facts` option as it runs, or undefined when it is off. */
   get facts(): FactsOption | undefined {
-    return this.config.facts ? { timeZone: this.timeZone } : undefined;
+    return this.config.facts ? { timeZone: this.timeZone, ...(this.config.rules ? { rules: true as const } : {}) } : undefined;
   }
   private factsKept: FactsKept | null = null;
   /** The facts of the pages as they are on disk, with the `facts` option on. Throws where the notes cannot be read. */
   diskFacts(): Facts {
-    if (this.factsKept?.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.timeZone);
+    if (this.factsKept?.option.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.facts ?? { timeZone: this.timeZone });
     return factsOnDisk(this.config.bundlePath, this.factsKept!);
   }
-  /** The pages of facts with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
+  /** The pages of facts, and of rules with that option on, with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
   changedFacts(): string[] {
     if (!this.config.gitPublication) return [];
     // The folder, and the pages of the type that stand elsewhere. A page that Git does not have yet is no less somebody's.
-    const at = [FACTS_PREFIX, ...this.diskFacts().pages.flatMap(({ id }) => (inFactsFolder(id) ? [] : [`${id}.md`]))];
+    const { pages, rules } = this.diskFacts();
+    const at = [FACTS_PREFIX, ...(this.config.rules ? [RULES_PREFIX] : []), ...[...pages, ...rules].flatMap(({ id }) => (inFactsFolder(id) || inRulesFolder(id) ? [] : [`${id}.md`]))];
     return [['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD'], ['ls-files', '--others', '-z']].flatMap(command => {
       const { status, stdout } = this.store.gitAnswer([...command, '--', ...at]);
       return status !== 0 ? [] : stdout.toString('utf8').split('\0').filter(path => path.endsWith('.md')).map(path => path.slice(0, -3));
     });
   }
-  /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last. */
+  /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last; so with `rules`. */
   isFactsPage(id: string): boolean {
-    return this.config.facts === true && (inFactsFolder(id) || this.factsKept?.has(id) === true);
+    return this.config.facts === true && (inFactsFolder(id) || (this.config.rules === true && inRulesFolder(id)) || this.factsKept?.has(id) === true);
   }
 
   get reviewPrompts(): ReviewPrompts {
@@ -886,6 +889,11 @@ export class BundleMemoryCoordinator {
     return result;
   }
 
+  /** The core as a request shows it: the page on facts and rules stays in Git while they are off, and out of the request (guides.ts). Its digest is that of all files. */
+  shownCore(core: CoreSnapshot): CoreSnapshot {
+    return this.config.rules ? core : withoutCorePage(core, GUIDE_CORE);
+  }
+
   pack(pending = false): string {
     const dna = this.dnaResult;
     if (!dna.ok) throw new Error('No verified DNA');
@@ -895,7 +903,7 @@ export class BundleMemoryCoordinator {
     if (dna.sha256 !== this.generationDnaSha ||
         core.sha256 !== generation.coreSha256)
       throw this.packError('Snapshot differs from memory generation');
-    return renderPack(dna.text, generation.tag, core.text, this.reviewPrompts);
+    return renderPack(dna.text, generation.tag, this.shownCore(core).text, this.reviewPrompts);
   }
 
   /**
@@ -958,7 +966,7 @@ export class BundleMemoryCoordinator {
   packForFork(): string | null {
     const dna = this.store.loadVerifiedDna();
     if (!dna.ok || dna.sha256 !== this.generationDnaSha || !this.activeGeneration || this.activeCore.sha256 !== this.activeGeneration.coreSha256) return null;
-    return renderPack(dna.text, this.activeGeneration.tag, this.activeCore.text, this.reviewPrompts);
+    return renderPack(dna.text, this.activeGeneration.tag, this.shownCore(this.activeCore).text, this.reviewPrompts);
   }
 
   /**
@@ -1110,7 +1118,7 @@ export class BundleMemoryCoordinator {
 
   /** The core text pack() renders for the active generation, in UTF-8 bytes (coreTextBytes); nothing is read. */
   activeCoreTextBytes(): number {
-    return coreTextBytes(this.activeCore);
+    return coreTextBytes(this.shownCore(this.activeCore));
   }
 
   getActiveGeneration(): BundleGenerationRecord {

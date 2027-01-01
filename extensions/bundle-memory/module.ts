@@ -18,6 +18,8 @@ import type { ReviewMemory } from './okfy.js';
 import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
 import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
+import { MainReads } from './main-reads.js';
+import { REMINDER_EVENT, REMINDER_KIND, RuleReminders } from './reminders.js';
 import { CONTEXT_BUDGET_EVENT, CONTEXT_BUDGET_KIND, budgetTooLargeNote } from './own-budget.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 
@@ -25,6 +27,8 @@ import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-
 const FORK_KINDS: ReadonlySet<string> = new Set(['task-fork', 'conversation-fork', 'subconscious-fork']);
 
 /** Whether `agentName` has a turn alive. Another agent's turn, a subagent at work for hours, holds up nothing of this one's memory. */
+/** How many of the last messages are looked through for that of a reminder. */
+const MAX_ROWS_SEARCHED = 400;
 function turnAlive(status: { activeTurns: number; activeTurnAgents?: readonly string[] }, agentName: string): boolean {
   return Array.isArray(status.activeTurnAgents) ? status.activeTurnAgents.includes(agentName) : status.activeTurns > 0;
 }
@@ -80,6 +84,7 @@ export class BundleMemoryModule implements Module {
   private budgetNotes: string[] = [];
   private requestTooLong = false;
   private endTraces: (() => void) | undefined;
+  private reminders: RuleReminders | undefined;
 
   constructor(
     private readonly coordinator: BundleMemoryCoordinator,
@@ -281,6 +286,70 @@ export class BundleMemoryModule implements Module {
     return this.tailCompactor;
   }
 
+  /** The `rules` option: the clock of the reminders, over the facts of the bundle in use. */
+  private openReminders(): RuleReminders | undefined {
+    const { facts } = this.coordinator;
+    if (!facts?.rules) return undefined;
+    let reads: { root: string; main: MainReads } | undefined;
+    return new RuleReminders({
+      root: () => this.coordinator.config.bundlePath,
+      facts: (known) => {
+        const root = this.coordinator.config.bundlePath;
+        if (reads?.root !== root) reads = { root, main: new MainReads(root, this.coordinator.facts) };
+        return reads.main.factsNow(known);
+      },
+      // As the framework's own reminders: wake rules for the source "heartbeat" are for these too, and an agent that sleeps is woken.
+      ask: (again) => { this.ctx?.pushEvent({ type: REMINDER_EVENT, again, source: 'heartbeat', metadata: { source: 'reminder', serverId: 'heartbeat' } } as unknown as ProcessEvent); },
+      message: (id) => this.reminderMessage(id),
+      idle: () => {
+        try {
+          const status = this.framework?.getHostModeStatus();
+          return status !== undefined && status.quiesced !== true && !turnAlive(status, this.coordinator.getAgentName()) && status.parkedAdmissions === 0 && status.gatedRequests === 0;
+        } catch {
+          return false;
+        }
+      },
+      now: Date.now,
+    });
+  }
+
+  /** Whether a request carried the stored message of a reminder, by AF's account of what the agent answered. */
+  private reminderMessage(id: string): 'read' | 'unread' | 'none' | 'unknown' {
+    try {
+      const agent = this.framework?.getAgent(this.coordinator.getAgentName());
+      const manager = agent?.getContextManager();
+      if (!agent || !manager) return 'unknown';
+      const count = manager.getMessageCount();
+      const near = Math.max(0, count - MAX_ROWS_SEARCHED);
+      const rows = manager.getMessageWindow(near, count - near, { resolveBlobs: false }).messages;
+      const row = rows.filter(({ metadata }) => (metadata as { reminder?: unknown } | undefined)?.reminder === id).at(-1);
+      if (!row) return 'none';
+      const mark = agent.getAnsweredWatermark();
+      const is = mark ? coverTest(mark, manager)(row) : undefined;
+      if (is === 'covered') return 'read';
+      if (is === 'not-covered') return 'unread';
+      // After a restart AF may know of no answer. An answer right behind the message may be that of a turn which ran when it was stored and never saw
+      // it; one that comes after something else was given with it. Told twice is better than never, and the agent sees that it has told it.
+      const after = rows.slice(rows.indexOf(row) + 1);
+      const other = after.findIndex(({ participant }) => participant !== agent.name);
+      if (other >= 0 && after.slice(other).some(({ participant }) => participant === agent.name)) return 'read';
+      return mark && after.length ? 'unknown' : 'unread';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** REMINDER_EVENT: one message with all that is due, and one turn for it; or the turn alone, for a message that is stored and was not read. */
+  private tellReminders(again: boolean): EventResponse {
+    const turn = { requestInference: [this.coordinator.getAgentName()] };
+    const due = this.reminders?.take();
+    if (!due) return again && this.reminders?.unread() ? turn : {};
+    const p = this.coordinator.reviewPrompts;
+    const told = [...(due.due ? [p.text('reminderNow', { due: due.due })] : []), ...(due.late ? [p.text('reminderLate', { due: due.late })] : [])].join('\n');
+    const text = [...(told ? [p.text('reminder', { due: told, timeZone: due.zone })] : []), ...(due.broken ? [p.text('reminderBroken', { rules: due.broken })] : [])].join('\n\n');
+    return { addMessages: [{ participant: 'user', content: [{ type: 'text', text }], metadata: { system: true, kind: REMINDER_KIND, reminder: due.id } }], ...turn };
+  }
+
   /** The framework this module was given, until it stops (the Memory Review hold routes read the agents through it). */
   get currentFramework(): AgentFramework | null {
     return this.framework;
@@ -380,9 +449,13 @@ export class BundleMemoryModule implements Module {
     this.bindCoordinator(this.ownerName());
     // Not waited for: the stop it may lift holds Review only, and the resident can speak meanwhile.
     void this.coordinator.releasePublications?.();
+    this.reminders = this.openReminders();
+    this.reminders?.start();
   }
 
   async stop(): Promise<void> {
+    this.reminders?.stop();
+    this.reminders = undefined;
     this.coordinator.setStopped(true);
     this.coordinator.reviewOpener = undefined;
     this.ctx = null;
@@ -427,6 +500,7 @@ export class BundleMemoryModule implements Module {
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
     // Nothing in the event is read: what there is to do is the module's own.
     if ((event.type as string) === CONTEXT_BUDGET_EVENT) return this.settleBudget();
+    if ((event.type as string) === REMINDER_EVENT) return this.tellReminders((event as { again?: unknown }).again === true);
     // nativeReview.v1HandoffWake: the one event this module answers. The row is stored and the turn asked
     // for only when the bound strategy says this is the wake it asked for and nobody took it yet, so an
     // event that names another move, comes twice, comes from elsewhere or comes with the option off

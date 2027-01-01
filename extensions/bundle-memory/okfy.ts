@@ -1,3 +1,4 @@
+import { guideHidden } from './guides.js';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -134,7 +135,7 @@ export async function queryMemory(
   callTool: CallTool,
   text: string,
   /** `facts`: the `facts` option is on, and its pages are no hits. */
-  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean },
+  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean | { rules?: true } },
   /** The version to read (ReviewPublications.head); absent: the files. Here and in the two reads below. */
   commit?: string,
 ): Promise<ReviewQueryResult> {
@@ -193,7 +194,7 @@ export async function queryMemory(
       continue;
     }
     // Timeline records only when asked for, and then nothing else.
-    if (isTimelineRecord(item.id) !== timeline) continue;
+    if (isTimelineRecord(item.id) !== timeline || guideHidden(item.id, options?.facts)) continue;
     const hit: ReviewQueryHit = {
       id: item.id,
       type: typeof item.type === 'string' ? clampString(item.type, 64) : null,
@@ -232,7 +233,7 @@ export async function queryMemory(
         continue;
       }
       // OKFy's own filter chose it, and a timeline page is dropped from a search that did not ask for one.
-      if (!timeline && isTimelineRecord(id)) continue;
+      if ((!timeline && isTimelineRecord(id)) || guideHidden(id, options?.facts)) continue;
       omittedSet.add(id);
     }
   }
@@ -799,7 +800,7 @@ function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerB
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
-  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean }): Promise<ReviewQueryResult>;
+  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean | { rules?: true } }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
   /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree"; `without`: a type left out. Absent: no tree is served. */
   list?(without?: string): Promise<ReviewListing>;

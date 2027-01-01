@@ -10,6 +10,7 @@
 import type { EventResponse, McplServerConfig, Module, ToolCall, ToolDefinition, ToolResult } from '@animalabs/agent-framework';
 import type { FactsOption } from './facts-read.js';
 import { askFacts, FACTS_TOOL, FACTS_TOOL_NAME } from './facts-tool.js';
+import { askRules, RULES_TOOL, RULES_TOOL_NAME } from './rules-read.js';
 import { MainReads } from './main-reads.js';
 import { calledTool } from './agent-tool-names.js';
 import { factsOnDisk, FactsKept, NotesReadRefusedError, ordinaryTool, refuse, scopedRead, SearchFailedError, scopedSearch, shownPart, type OkfyQuery } from './notes-scope.js';
@@ -45,11 +46,12 @@ export class MemoryToolsModule implements Module {
   constructor(private readonly reads: MemoryReads, idleMs?: number, private readonly timeline?: (call: ToolCall) => ToolResult) {
     this.okfy = new OkfyProcess({ ...reads.server, requestTimeoutMs: SEARCH_DEADLINE_MS }, {}, idleMs);
     this.main = reads.readMain ? new MainReads(reads.root, reads.facts) : null;
-    this.facts = reads.facts && new FactsKept(reads.facts.timeZone);
+    this.facts = reads.facts && new FactsKept(reads.facts);
     this.definitions = [
       ...reads.tools.map(name => ordinaryTool({ name }, reads.readMain, timeline !== undefined, reads.noTimeline) as unknown as ToolDefinition),
       ...(timeline ? [V1_TIMELINE_TOOL] : []),
       ...(reads.facts ? [FACTS_TOOL] : []),
+      ...(reads.facts?.rules ? [RULES_TOOL] : []),
     ];
   }
 
@@ -65,7 +67,7 @@ export class MemoryToolsModule implements Module {
     const name = calledTool(call.name);
     const failed = (error: string): ToolResult => ({ success: false, isError: true, error });
     try {
-      if (!this.reads.tools.includes(name) && !(name === FACTS_TOOL_NAME && this.facts)) refuse('tool is not available in ordinary turns');
+      if (!this.reads.tools.includes(name) && !(name === FACTS_TOOL_NAME && this.facts) && !(name === RULES_TOOL_NAME && this.facts?.option.rules)) refuse('tool is not available in ordinary turns');
       if (!input || typeof input !== 'object' || Array.isArray(input)) refuse('expected object arguments');
       const { text, isError } = await this.answer(name, input as Record<string, unknown>);
       return isError ? failed(text) : { success: true, data: text };
@@ -79,11 +81,11 @@ export class MemoryToolsModule implements Module {
   private async answer(name: string, input: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
     if (this.main) return this.main.call(name, input, this.search, this.timeline !== undefined);
     const { root } = this.reads;
-    if (name === FACTS_TOOL_NAME && this.facts) {
-      const answer = askFacts(factsOnDisk(root, this.facts), input, Date.now());
-      return typeof answer === 'string' ? { text: `facts: ${answer}`, isError: true } : { text: JSON.stringify(answer), isError: false };
+    if ((name === FACTS_TOOL_NAME || name === RULES_TOOL_NAME) && this.facts) {
+      const answer = (name === RULES_TOOL_NAME ? askRules : askFacts)(factsOnDisk(root, this.facts), input, Date.now());
+      return typeof answer === 'string' ? { text: `${name}: ${answer}`, isError: true } : { text: JSON.stringify(answer), isError: false };
     }
-    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined, this.facts) : scopedRead(root, name, input, this.facts !== undefined);
+    const answer = name === 'okfy_query' ? await scopedSearch(root, input, this.search, this.timeline !== undefined, this.facts) : scopedRead(root, name, input, this.facts?.option);
     if (answer !== undefined) return { text: JSON.stringify(answer), isError: false };
     const { section, outline, ...page } = input;
     const { isError, content } = await this.okfy.read('okfy_show', { ...page, ...shownPart({ section, outline }) });

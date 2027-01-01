@@ -1,19 +1,23 @@
 #!/usr/bin/env bun
 /**
- * Prepares a bundle for the `facts` option, with the agent stopped: declares the type `facts` in meta/extraction-plan.md, and brings the
+ * Prepares a bundle for the `facts` option, with the agent stopped: declares the type `facts` in meta/extraction-plan.md (with --rules also
+ * the type `rules`, for the option of that name, and adds the two pages that say how facts and rules are used, guides.ts), and brings the
  * tables of earlier trial builds (notes/facts/main, page-2, ..., of the type Memory, many subjects on each) to a page for each subject.
  *
- *   bun scripts/facts-by-subject.ts BUNDLE [--write]
+ *   bun scripts/facts-by-subject.ts BUNDLE [--rules] [--write]
  *
  * Without --write it only says what it would do. It changes files and commits nothing: look at `git diff` and commit. A page on which a
  * person changed more than rows stays where it is and only gets the type, as the page of names does; rows that cannot be read go to
  * notes/facts/unread, under the head they had. Run again, it finds nothing to do.
  */
+import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { parseDeclaredConceptTypes } from '../bundle-store.js';
 import { cellOf, factRow, FACT_COLUMNS, FACTS_NAMES_PAGE, FACTS_PREFIX, FACTS_TYPE, frontmatterOf, isFactHead, tableRows } from '../facts.js';
 import { MAX_NAME_CHARS, writeFacts, type GivenFact } from '../facts-write.js';
+import { guidePages, hostPageType } from '../guides.js';
+import { RULES_TYPE } from '../rules-language.js';
 import { declaresType } from '../timeline-file.js';
 
 type Page = { id: string; text: string };
@@ -85,41 +89,59 @@ export function bySubject(pages: readonly Page[], taken: (id: string) => boolean
 }
 
 /** The text of meta/extraction-plan.md with the type declared, or null where its declaration cannot be read or there is none. */
-export function withFactsType(plan: string): string | null {
+export const withFactsType = (plan: string): string | null => withType(plan, FACTS_TYPE);
+export function withType(plan: string, type: string): string | null {
   const types = parseDeclaredConceptTypes(plan);
   if (!types) return null;
-  if (types.includes(FACTS_TYPE)) return plan;
-  const next = /^types:[ \t]*\[.*\][ \t]*$/m.test(plan) ? plan.replace(/^(types:[ \t]*\[.*?)[ \t]*\][ \t]*$/m, `$1, ${FACTS_TYPE}]`)
-    : plan.replace(/^types:[ \t]*\n([ \t]*-[ \t]+)/m, (all, dash: string) => `${all.slice(0, all.length - dash.length)}${dash}${FACTS_TYPE}\n${dash}`);
+  if (types.includes(type)) return plan;
+  const next = /^types:[ \t]*\[.*\][ \t]*$/m.test(plan) ? plan.replace(/^(types:[ \t]*\[.*?)[ \t]*\][ \t]*$/m, `$1, ${type}]`)
+    : plan.replace(/^types:[ \t]*\n([ \t]*-[ \t]+)/m, (all, dash: string) => `${all.slice(0, all.length - dash.length)}${dash}${type}\n${dash}`);
   const now = parseDeclaredConceptTypes(next);
-  return now?.length === types.length + 1 && now.includes(FACTS_TYPE) ? next : null;
+  return now?.length === types.length + 1 && now.includes(type) ? next : null;
 }
 
 if (import.meta.main) {
-  const [root, flag] = process.argv.slice(2);
-  if (!root || (flag !== undefined && flag !== '--write')) {
-    console.error('usage: facts-by-subject.ts BUNDLE [--write]');
+  const [root, ...flags] = process.argv.slice(2);
+  if (!root || root.startsWith('--') || flags.some(flag => flag !== '--write' && flag !== '--rules')) {
+    console.error('usage: facts-by-subject.ts BUNDLE [--rules] [--write]');
     process.exit(2);
   }
   const file = (id: string): string => join(root, `${id}.md`);
   const planned = existsSync(file('meta/extraction-plan')) ? readFileSync(file('meta/extraction-plan'), 'utf8') : '';
-  const plan = withFactsType(planned);
+  const withFacts = withFactsType(planned);
+  const plan = flags.includes('--rules') && withFacts !== null ? withType(withFacts, RULES_TYPE) : withFacts;
   if (plan === null) {
-    console.error('meta/extraction-plan.md declares no "types" that can be read here: add "facts" to them by hand');
+    console.error(`meta/extraction-plan.md declares no "types" that can be read here: add "facts"${flags.includes('--rules') ? ' and "rules"' : ''} to them by hand`);
     process.exit(1);
   }
   const folder = join(root, FACTS_PREFIX);
   const pages = !existsSync(folder) ? [] : readdirSync(folder).filter(name => name.endsWith('.md') && lstatSync(join(folder, name)).isFile())
     .map(name => ({ id: `${FACTS_PREFIX}/${name.slice(0, -3)}`, text: readFileSync(join(folder, name), 'utf8') }));
   const { writes, gone, kept, byHand, rows, double, unread } = bySubject(pages, id => lstatSync(file(id), { throwIfNoEntry: false }) !== undefined);
-  console.log(`type facts: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
+  console.log(`${flags.includes('--rules') ? 'types facts and rules' : 'type facts'}: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
     `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`);
-  if (flag === '--write') {
+  // Once: a page that was there and was taken out stays out.
+  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
+  const guides = flags.includes('--rules') ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
+    .filter(({ id }) => {
+      if (existsSync(file(id))) return false;
+      const { status, stdout } = git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`);
+      if (status !== 0) console.warn(`${id} is not added: git does not say whether it was there before`);
+      return status === 0 && stdout.trim() === '';
+    }) : [];
+  if (guides.length) console.log(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
+  if (flags.includes('--write')) {
+    for (const { id, text } of guides) {
+      mkdirSync(dirname(file(id)), { recursive: true });
+      writeFileSync(file(id), text);
+    }
     mkdirSync(folder, { recursive: true });
     // Every row is on its new page before the old one goes.
     for (const { id, text } of writes) writeFileSync(file(id), text);
+    // So that "git commit -am" takes the new files as it takes the changed ones.
+    for (const { id } of [...guides, ...writes]) git('add', '--', `${id}.md`);
     for (const id of gone) unlinkSync(file(id));
     if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
-    console.log('written; look at it with git diff, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
+    console.log('written; look at it with git diff HEAD, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
   } else console.log('nothing was changed: --write does it');
 }

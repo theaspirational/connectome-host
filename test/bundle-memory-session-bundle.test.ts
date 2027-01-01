@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
+import { guidePages } from '../extensions/bundle-memory/guides.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles } from '../extensions/bundle-memory/session-bundle.js';
 import { HAS_OKFY, doc, makeWorld } from './fixtures/publication-world.js';
 
@@ -126,6 +127,22 @@ describe('the bundle of a new session', () => {
     const second = join(root, 'memory-5e6f7a8b');
     expect(gitIn(second, 'rev-parse', 'HEAD:core', 'HEAD:notes', 'HEAD:dna')).toBe(gitIn(first, 'rev-parse', 'HEAD~:core', 'HEAD~:notes', 'HEAD~:dna'));
     expect(sessionBundles(memory)).toEqual(['memory-1a2b3c4d', 'memory-5e6f7a8b']);
+  });
+
+  test('with the rules on holds the pages on how they are used as shipped, where the one in use has them', () => {
+    installed();
+    lived();
+    const [core, note] = guidePages();
+    put(`${core!.id}.md`, `${core!.text}\nWhat a Review wrote here of this conversation.\n`);
+    put(`${note!.id}.md`, note!.text);
+    commit('The owner turns rules on');
+    git('rm', '-q', `${note!.id}.md`);
+    commit('The note is not wanted');
+    makeSessionBundle(memory, store(), '1a2b3c4d', guidePages);
+    const made = join(root, 'memory-1a2b3c4d');
+    expect(fs.readFileSync(join(made, `${core!.id}.md`), 'utf8')).toBe(core!.text);
+    expect(committed(made)).not.toContain(`${note!.id}.md`);
+    expect(gitIn(made, 'rev-list', '--count', '--all')).toBe('1');
   });
 
   test('of a memory that was filled for an older agent holds none of the filling', () => {

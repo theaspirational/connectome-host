@@ -10,8 +10,10 @@ import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
 import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath, withFactsDeadline } from './okfy.js';
+import { ownTypes } from './rules-language.js';
 import { lostConversation } from './publication-link.js';
 import { BundleStore } from './bundle-store.js';
+import { guidePages } from './guides.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionBundleRefusal } from './session-bundle.js';
 import { refuseReviewRoundWithoutItsImages } from './native-review.js';
 import { bindHostPrivateAttempts } from './host-private-attempts.js';
@@ -135,9 +137,9 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
     // Without Git publication a bundle has no history that says what the agent started with: it then stays with one session.
     api.registerSessionMemory?.({
       folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
-      make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
+      make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id, resolved.rules ? guidePages : undefined),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
-      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, resolved.facts === true),
+      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, ownTypes(resolved)),
     });
   }
   api.registerTopicMemory?.({

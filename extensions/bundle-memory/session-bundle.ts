@@ -16,8 +16,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { BundleStore } from './bundle-store.js';
-import { FACTS_TYPE } from './facts.js';
 import { programEnv, renamePath, syncPath } from './files.js';
+import { hostPageType, type guidePages } from './guides.js';
 import { readDnaManifest } from './dna-manifest.js';
 
 const PURPOSE = 'meta/purpose.md';
@@ -50,7 +50,7 @@ export function sessionBundles(recipePath: string): string[] {
 }
 
 /** Make the bundle of session `id` from the start set of `current`, the bundle in use. The name of its folder, or a throw with nothing left. */
-export function makeSessionBundle(recipePath: string, current: BundleStore, id: string): string {
+export function makeSessionBundle(recipePath: string, current: BundleStore, id: string, guides?: typeof guidePages): string {
   const name = `${basename(resolve(recipePath))}-${id}`;
   const final = sessionBundlePath(recipePath, name);
   const parent = dirname(final);
@@ -59,7 +59,7 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   fs.mkdirSync(stage, { mode: 0o700 });
   try {
     fs.chmodSync(stage, 0o700);
-    fill(current, stage);
+    fill(current, stage, guides);
     const { sha256 } = readDnaManifest(fs.realpathSync(stage));
     if (sha256 !== current.dnaSha256) throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
     syncTree(stage);
@@ -74,16 +74,17 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
 
 /**
  * Why the bundle in `path` would not open as the one in use does, with what to do, or null. The recipe pins one dna/ for all.
- * `facts`: the option of that name is on, for which the bundle has to declare the type of its pages (FactsTypeUndeclaredError).
+ * `types`: those of the Host's pages by the options that are on, which the bundle has to declare (FactsTypeUndeclaredError).
  */
-export function sessionBundleRefusal(path: string, current: BundleStore, facts = false): string | null {
+export function sessionBundleRefusal(path: string, current: BundleStore, types: readonly string[] = []): string | null {
   const store = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 });
   const dna = store.loadVerifiedDna();
   if (dna.ok) {
     let declared: string[] | null = null;
-    try { declared = facts ? store.declaredConceptTypes(true) : null; } catch { /* as good as undeclared */ }
-    return !facts || declared?.includes(FACTS_TYPE) ? null
-      : `the memory in ${path} does not declare the type facts in a commit, and the setting facts is on. Run scripts/facts-by-subject.ts on it as you did on the first one, commit, and switch again.`;
+    try { declared = types.length ? store.declaredConceptTypes(true) : null; } catch { /* as good as undeclared */ }
+    const missing = types.filter(type => !declared?.includes(type));
+    return missing.length === 0 ? null
+      : `the memory in ${path} does not declare the type ${missing.join(' and the type ')} in a commit, and the setting ${missing.join(' and the setting ')} is on. Run scripts/facts-by-subject.ts on it as you did on the first one, commit, and switch again.`;
   }
   if (dna.code === 'hash_mismatch') {
     return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. Copy dna/ from there, commit it, and switch again.`;
@@ -91,7 +92,8 @@ export function sessionBundleRefusal(path: string, current: BundleStore, facts =
   return `the memory in ${path} can't be opened (${dna.reason}). Put the folder itself there, not a link, with the dna/ that ${current.rootPath} has, committed, and switch again.`;
 }
 
-function fill(current: BundleStore, stage: string): void {
+/** `guides`: the pages on facts and rules, with that option on. As they are shipped, since what a Review wrote on them is of the old conversation; one that is gone from the bundle in use is not put into the new one. */
+function fill(current: BundleStore, stage: string, guides?: typeof guidePages): void {
   const ask = (args: string[]): string => {
     const { status, stdout } = current.gitAnswer(args);
     if (status !== 0) throw new Error(`git ${args[0]} failed in ${current.rootPath}`);
@@ -111,6 +113,8 @@ function fill(current: BundleStore, stage: string): void {
   take(startCommit(ask, head));
   for (const path of files.keys()) if (now(path)) files.delete(path);
   take(head, ...AS_COMMITTED_NOW);
+  const about = guides?.(hostPageType(current.declaredConceptTypes(true))) ?? [];
+  for (const { id } of about) files.delete(`${id}.md`);
 
   for (const [path, { mode, blob }] of files) {
     const { status, stdout } = current.gitAnswer(['cat-file', 'blob', blob]);
@@ -122,6 +126,13 @@ function fill(current: BundleStore, stage: string): void {
     // Not left to the service's umask: whoever compares the bundle compares the modes of its dna/, too.
     const there = fs.lstatSync(join(current.rootPath, path), { throwIfNoEntry: false });
     fs.chmodSync(file, there?.isFile() ? there.mode & 0o777 : mode === '100755' ? 0o755 : 0o644);
+  }
+
+  for (const { id, text } of about) {
+    const path = `${id}.md`;
+    if (!ask(['ls-tree', '--name-only', '--full-tree', head, '--', path]).trim()) continue;
+    fs.mkdirSync(dirname(join(stage, path)), { recursive: true });
+    fs.writeFileSync(join(stage, path), text, { mode: 0o644 });
   }
 
   const run = (...args: string[]) => {

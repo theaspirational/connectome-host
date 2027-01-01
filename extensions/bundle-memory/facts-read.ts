@@ -11,6 +11,8 @@ import {
 export interface FactsOption {
   /** The time zone in which a plain date is a day. */
   timeZone: string;
+  /** The `rules` option (rules.ts). */
+  rules?: true;
 }
 
 /** Pages of facts, or facts that are read already. */
