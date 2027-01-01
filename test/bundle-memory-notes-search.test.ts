@@ -598,7 +598,7 @@ describe.skipIf(!OKFY_PYTHON)('ordinary okfy_query with the facts option', () =>
   };
   const facts = { timeZone: 'Europe/Kyiv' };
   type Answer = { facts?: string[]; facts_notice?: string; results: Array<{ id: string }>; notice: string };
-  const search = (root: string, input: Record<string, unknown>, option?: typeof facts) => scopedSearch(root, input, okfyQuery(root), true, option && new FactsKept(option.timeZone)) as Promise<Answer>;
+  const search = (root: string, input: Record<string, unknown>, option?: typeof facts) => scopedSearch(root, input, okfyQuery(root), true, option && new FactsKept(option)) as Promise<Answer>;
 
   test('what holds stands beside the hits, and the tables are no hits', async () => {
     const found = await search(bundle(files), { text: 'which plan is Harbor on' }, facts);
