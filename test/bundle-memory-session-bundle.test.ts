@@ -110,6 +110,8 @@ describe('the bundle of a new session', () => {
     expect(gitIn(made, 'for-each-ref', '--format=%(refname)')).toBe('refs/heads/main');
     expect([gitIn(made, 'config', 'user.name'), gitIn(made, 'config', 'gc.auto'), gitIn(made, 'remote')]).toEqual(['Harbor Agent', '0', '']);
     expect(gitIn(made, 'config', '--local', '--list')).not.toMatch(/remote|branch\./);
+    // Git's own tidying ends before the commit does: nothing comes and goes in a folder that is copied next.
+    expect(['maintenance.autoDetach', 'gc.autoDetach'].map(key => gitIn(made, 'config', '--local', key))).toEqual(['false', 'false']);
     // Nothing of the old memory is in its objects either.
     expect(() => gitIn(made, 'cat-file', '-e', git('rev-parse', 'HEAD:core/crew.md'))).toThrow();
   });

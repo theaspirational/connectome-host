@@ -141,7 +141,9 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
   }
 
   const run = (...args: string[]) => {
-    const done = spawnSync('git', ['-C', stage, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgSign=false', ...args], {
+    const done = spawnSync('git', ['-C', stage, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgSign=false',
+      // Newer Git tidies up after a commit behind its back, and files then come and go while this is put on the disk.
+      '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], {
       env: { ...programEnv(), HOME: '/nonexistent', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_TERMINAL_PROMPT: '0', ...identity },
       encoding: 'utf8', timeout: 30_000,
@@ -160,6 +162,8 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
   }
   run('init', '--quiet', '--initial-branch=main', '--template=', '.');
   for (const [key, value] of settings) run('config', '--local', '--add', key, value);
+  // Later it does so before the commit ends: an update or a backup may copy the folder the next moment.
+  for (const key of ['maintenance.autoDetach', 'gc.autoDetach']) run('config', '--local', '--replace-all', key, 'false');
   run('add', '--all', '--force', '.');
   run('commit', '--quiet', '--no-verify', '-m', STARTED);
 }
