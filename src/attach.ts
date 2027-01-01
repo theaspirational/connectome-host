@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isOwn, modeAllows } from './file-owner.js';
 import { runTui, type AttachedTerminal } from './tui.js';
 
 type Envelope = Record<string, unknown>;
@@ -41,13 +42,14 @@ function connectOnce(file: string): Promise<Socket | NodeJS.ErrnoException> {
  * while `pid` lives. The path's type and owner are checked on every attempt;
  * any other failure rejects at once. Once connected this is never re-entered.
  */
-async function connectWhenReady(file: string, pid: number, uid: number, waitMs: number): Promise<Socket> {
+async function connectWhenReady(file: string, pid: number, waitMs: number): Promise<Socket> {
   const deadline = performance.now() + waitMs;
   for (;;) {
-    const stat = lstatSync(file, { throwIfNoEntry: false });
+    // Windows refuses to stat a socket's file. The greeting says there, as everywhere, whose socket it is.
+    const stat = process.platform === 'win32' ? null : lstatSync(file, { throwIfNoEntry: false });
     let refused: NodeJS.ErrnoException | undefined;
-    if (stat) {
-      if (!stat.isSocket() || stat.uid !== uid) throw new Error('The Host socket is unavailable.');
+    if (stat !== undefined) {
+      if (stat !== null && (!stat.isSocket() || !isOwn(stat))) throw new Error('The Host socket is unavailable.');
       const result = await connectOnce(file);
       if (!(result instanceof Error)) return result;
       if (result.code !== 'ECONNREFUSED' && result.code !== 'ENOENT') throw result;
@@ -70,11 +72,10 @@ export async function attach(
 ): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Expected the PID of the running Host.');
   const file = join(dir, 'ipc.sock');
-  const uid = process.getuid!();
   const parent = lstatSync(dir);
-  if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o022) || realpathSync(dir) !== dir)
+  if (!parent.isDirectory() || !isOwn(parent) || modeAllows(parent, 0o022) || realpathSync(dir) !== dir)
     throw new Error('Expected the private data directory of the running Host.');
-  const socket = await connectWhenReady(file, pid, uid, socketWaitMs);
+  const socket = await connectWhenReady(file, pid, socketWaitMs);
 
   const send: AttachedTerminal['send'] = command => {
     if (!socket.destroyed && !socket.writableEnded) socket.write(JSON.stringify(command) + '\n');

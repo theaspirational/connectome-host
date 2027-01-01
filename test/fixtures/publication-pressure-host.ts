@@ -3,6 +3,7 @@
 // A real framework, its budget hold and its own maintenance, a real Chronicle store that is reopened, a real Git bundle,
 // and a scripted provider. The OKFy child is scripted (fixtures/okfy-plan-stdio.py): it keeps the plan contract
 // (publication-plan.ts) over plain Git, and `okfy.locked` stands for another writer that holds OKFy's review lock. Fictional data only.
+import { PROGRAMS, PYTHON as MACHINE } from './programs.js';
 import { extensionRequestHooks } from '../bundle-memory-host.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -37,7 +38,7 @@ let clock = 0;
 /** Time goes on for every Host started here. */
 export const later = (ms: number) => { clock += ms; };
 const open: Array<() => Promise<void>> = [];
-const gitEnv = () => ({ PATH: '/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+const gitEnv = () => ({ ...PROGRAMS, HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
 export const git = (args: string[], input?: string) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', input,
   env: gitEnv(), stdio: ['pipe', 'pipe', 'pipe'] }).trim();
@@ -60,7 +61,7 @@ const reviewClient = (coordinator: BundleMemoryCoordinator) => openReviewMemory(
   id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle],
   env: { ...gitEnv(), FAULT_FILE: join(root, 'fault'), HOST_LOG: join(root, 'host-log'), RECONCILE_LOG: join(root, 'reconciliations') }, requestTimeoutMs: 30_000,
 } : {
-  id: 'memory', command: '/usr/bin/python3', args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', bundle],
+  id: 'memory', command: MACHINE, args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', bundle],
   env: { ...gitEnv(), FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls') }, requestTimeoutMs: 30_000,
 }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
 

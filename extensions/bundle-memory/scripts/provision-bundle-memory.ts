@@ -127,7 +127,12 @@ export function provisionBundleMemory(options: ProvisionOptions): ProvisionResul
   const targetDir = realpathSync(targetDirInput);
   const bundleDir = join(targetDir, 'bundle');
   const dataDir = join(targetDir, 'data');
-  const launcherPath = join(targetDir, 'okfy-mcp');
+  // Windows runs no script by its first line: the launcher there is the one that pip made for this Python.
+  const windows = process.platform === 'win32';
+  const launcherPath = !windows ? join(targetDir, 'okfy-mcp')
+    : [join(dirname(okfyPython), 'Scripts', 'okfy-mcp.exe'), join(dirname(okfyPython), 'okfy-mcp.exe')].find(file => existsSync(file)) ?? '';
+  if (!launcherPath) throw new Error(`OKFy's MCP server is not installed for ${okfyPython}: there is no okfy-mcp.exe beside it`);
+  if (windows && okfyRepo) throw new Error('--okfy-repo does not work on Windows: install OKFy into the Python that --okfy-python names');
   const recipePath = join(targetDir, 'recipe.json');
   const envFilePath = join(targetDir, '.env');
   const okfySrcDir = join(targetDir, 'okfy-src');
@@ -202,8 +207,10 @@ export function provisionBundleMemory(options: ProvisionOptions): ProvisionResul
       `exec ${shSingleQuote(okfyPython)} -B -m okfy_mcp "$@"`,
       '',
     ];
-    writeFileSync(launcherPath, launcherLines.join('\n'), { mode: 0o755 });
-    chmodSync(launcherPath, 0o755);
+    if (!windows) {
+      writeFileSync(launcherPath, launcherLines.join('\n'), { mode: 0o755 });
+      chmodSync(launcherPath, 0o755);
+    }
 
     const recipe = JSON.parse(readFileSync(SAMPLE_RECIPE_PATH, 'utf8')) as {
       agent: { name: string };
@@ -259,7 +266,7 @@ export function provisionBundleMemory(options: ProvisionOptions): ProvisionResul
     };
   } catch (err) {
     // Clean up partial managed artifacts from a failed new provisioning run.
-    for (const entry of [bundleDir, dataDir, launcherPath, recipePath, envFilePath, okfySrcDir]) {
+    for (const entry of [bundleDir, dataDir, ...(windows ? [] : [launcherPath]), recipePath, envFilePath, okfySrcDir]) {
       if (existsSync(entry)) rmSync(entry, { recursive: true, force: true });
     }
     throw err;

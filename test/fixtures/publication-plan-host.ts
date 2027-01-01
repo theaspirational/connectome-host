@@ -1,6 +1,7 @@
 // A Host's Review writer over a scripted OKFy child (okfy-plan-stdio.py), a real Chronicle store and a real Git bundle, for
 // test/bundle-memory-publication-plan.test.ts. Run as a program it applies one plan and is killed where it is told to, as a
 // Host that is really lost. Fictional data only; no provider, network or credentials.
+import { PROGRAMS, PYTHON } from './programs.js';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -38,7 +39,7 @@ export function world(root: string): World {
 }
 
 const childEnv = (root: string) => ({
-  PATH: '/usr/bin:/bin', HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  ...PROGRAMS, HOME: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls'),
 });
@@ -68,7 +69,7 @@ export async function startHost(w: World, over: { env?: Record<string, string>; 
   const path = join(w.root, 'store');
   const store = existsSync(path) ? JsStore.open({ path }) : JsStore.create({ path });
   coordinator.reviewOpener = () => openReviewMemory({
-    id: 'memory', command: '/usr/bin/python3', args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', w.bundle],
+    id: 'memory', command: PYTHON, args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', w.bundle],
     env: { ...childEnv(w.root), ...over.env }, requestTimeoutMs: over.timeoutMs ?? 30_000,
   }, { journal: () => coordinator.publications, scratch: join(w.root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
   await strategy.initialize({ store, namespace: 'plan', messageStore: { getAll: () => [] } } as never);

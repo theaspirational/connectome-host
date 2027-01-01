@@ -712,11 +712,11 @@ test('on a system without systemd or launchd it refuses, writing nothing', async
   nothingWritten(at);
 });
 
-test('on a platform other than Linux and macOS it refuses, saying nothing was written, and writes nothing', async () => {
+test('on a platform other than Linux, macOS and Windows it refuses, saying nothing was written, and writes nothing', async () => {
   const at = install('My Resident', { shell: true });
   const f = fake(at, { platform: 'freebsd', linger: null });
   expect(await installService(f.ctx(['install', at.recipe]), f.system)).toBe(1);
-  expect(f.err).toEqual(['connectome: service install writes systemd user units on Linux and launch agents on macOS, and ' +
+  expect(f.err).toEqual(['connectome: service install writes systemd user units on Linux, launch agents on macOS and programs that start at sign-in on Windows, and ' +
     'this is freebsd. Nothing was written.']);
   nothingWritten(at);
 });

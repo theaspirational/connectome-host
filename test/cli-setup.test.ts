@@ -6,6 +6,7 @@ import { setup, setupDirectory } from '../src/cli/setup.js';
 import { packageJson } from '../src/setup/packages.js';
 import type { KeyCheck } from '../src/setup/key-check.js';
 import { realWorld, type AgentLaunch, type Ran, type RunOptions, type SetupWorld } from '../src/setup/world.js';
+import { moveCurrent } from '../src/update/contract.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -90,7 +91,7 @@ function machine(dir: string, opts: {
         mkdirSync(join(host, 'recipes'), { recursive: true });
         const recipe = opts.recipe === undefined ? JSON.stringify({ agent: { model: 'claude-opus-5-5' } }) : opts.recipe;
         if (recipe !== null) writeFileSync(join(host, 'recipes', 'setup.json'), recipe);
-        if (!existsSync(join(root, 'current'))) symlinkSync(join('releases', VERSION), join(root, 'current'));
+        if (!existsSync(join(root, 'current'))) moveCurrent(root, VERSION);
         writeFileSync(join(root, 'install.json'), JSON.stringify({ v: 1, dataDir: options.env.DATA_DIR, extraState: [] }));
         return ok(`Set up ${root}.\n`);
       }

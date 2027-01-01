@@ -1,6 +1,7 @@
 // The private directory of OKFy's clones (okfy.ts, publicationScratchPath): where it is, what the Host makes, takes and refuses,
 // and the clones that killed processes left. The last part runs OKFy's real core and MCP adapter and needs
 // OKFY_PUBLICATION_PYTHON (as bundle-memory-git-publication.test.ts). Fictional data only; no provider, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -102,7 +103,7 @@ describe('what the Host makes, takes and refuses', () => {
 
 describe.skipIf(!PYTHON)('clones that are left, with the real OKFy', () => {
   const env = () => ({
-    PATH: '/usr/bin:/bin', HOME: root, TMPDIR: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    ...PROGRAMS, HOME: root, TMPDIR: root, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   });
 

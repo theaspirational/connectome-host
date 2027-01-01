@@ -2,6 +2,7 @@
 // staged, and after its attempt was opened. A real framework with its own maintenance and v1 pressure, a real Chronicle store, and
 // OKFy's real core and MCP adapter; only the provider is scripted. Needs OKFY_PUBLICATION_PYTHON (as
 // bundle-memory-publication-scratch.test.ts). Fictional data only; no provider, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -38,7 +39,7 @@ let root: string;
 let bundle: string;
 let scratch: string;
 let clock = 0;
-let realTmp: string | undefined;
+let realTmp: string | undefined, realTemp: string | undefined;
 const open: Array<() => Promise<void>> = [];
 /** What a case does at a point of a plan: once, or at each plan where it says so again itself. */
 const at: { begun?: () => void; staged?: () => void; intent?: () => void; outcome?: () => void } = {};
@@ -46,7 +47,7 @@ const once = (point: keyof typeof at) => { const act = at[point]; delete at[poin
 /** The commits that provisioning made. */
 let seeded = 0;
 
-const env = () => ({ PATH: '/usr/bin:/bin', HOME: root, TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
+const env = () => ({ ...PROGRAMS, ...(process.platform === 'win32' ? { TEMP: join(root, 'tmp'), TMP: join(root, 'tmp') } : {}), HOME: root, TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
   GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' });
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', env: env(), stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -219,7 +220,9 @@ beforeEach(() => {
   mkdirSync(join(root, 'tmp'), { mode: 0o700 });
   chmodSync(join(root, 'tmp'), 0o2700);
   realTmp = process.env.TMPDIR;
+  realTemp = process.env.TEMP;
   process.env.TMPDIR = join(root, 'tmp');
+  if (process.platform === 'win32') process.env.TEMP = process.env.TMP = process.env.TMPDIR;
   bundle = join(root, 'pack/bundle');
   mkdirSync(dirname(bundle));
   execFileSync(PYTHON, ['-B', join(import.meta.dir, 'fixtures/okfy-publication-stdio.py'), 'provision', bundle, resolve(import.meta.dir, '../extensions/bundle-memory/pilots')],
@@ -233,6 +236,7 @@ afterEach(async () => {
   if (!PYTHON) return;
   for (const stop of open.splice(0)) await stop().catch(() => {});
   if (realTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = realTmp;
+  if (process.platform === 'win32') process.env.TEMP = process.env.TMP = realTemp;
   rmSync(root, { recursive: true, force: true });
 });
 

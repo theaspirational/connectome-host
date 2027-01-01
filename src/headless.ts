@@ -33,6 +33,7 @@
 // Keep this module's imports light: the headless tests start a host per test, many at once.
 import { createServer, type Socket, type Server } from 'node:net';
 import { createWriteStream, mkdirSync, existsSync, unlinkSync, writeFileSync, renameSync, statSync, fstatSync, openSync, type WriteStream } from 'node:fs';
+import { isOwn, modeAllows } from './file-owner.js';
 import { takeBootConsole } from './headless-boot-console.js';
 import { HOLD_MS, LineStamper, stampHeadlessOutput, stampedWrite, toBytes } from './headless-stamp.js';
 import { watchConsole } from './headless-console.js';
@@ -1289,8 +1290,8 @@ export async function runHeadless(
       try {
         const found = statSync(dataDir);
         if (!found.isDirectory()) return `${dataDir} isn't a directory`;
-        if (found.uid !== process.getuid?.()) return `${dataDir} isn't owned by this host's user`;
-        if ((found.mode & 0o022) !== 0) return `${dataDir} can be written by its group or others`;
+        if (!isOwn(found)) return `${dataDir} isn't owned by this host's user`;
+        if (modeAllows(found, 0o022)) return `${dataDir} can be written by its group or others`;
         return null;
       } catch (err) {
         return `${dataDir} couldn't be read: ${String(err)}`;

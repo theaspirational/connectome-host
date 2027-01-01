@@ -8,6 +8,7 @@
  * client and drives the real runner's native branch with scripted rounds. Nothing contacts a provider or a
  * network; the bundles, homes and temp directories are made here and removed after.
  */
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
@@ -97,7 +98,7 @@ function provision(types: string[]): Pack & { launcher: string } {
   expect(spawnSync('tar', ['-x', '-C', src], { input: archive.stdout }).status).toBe(0);
   const pythonPath = `${join(src, 'core/src')}:${join(src, 'adapters/mcp/src')}`;
   const env: Record<string, string> = {
-    PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PYTHONDONTWRITEBYTECODE: '1',
+    ...PROGRAMS, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PYTHONDONTWRITEBYTECODE: '1',
     GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1',
   };
   const bundle = join(root, 'pack', 'bundle');

@@ -1,3 +1,4 @@
+import { PROGRAMS } from './fixtures/programs.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -57,7 +58,7 @@ const SYNTHETIC_REVIEW_REPLIES = [
 
 function cleanChildBaseEnv(homeDir: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin',
     HOME: homeDir,
     TMPDIR: join(homeDir, 'tmp'),
     LANG: 'C.UTF-8',

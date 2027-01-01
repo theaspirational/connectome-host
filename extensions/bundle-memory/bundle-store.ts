@@ -10,6 +10,7 @@ import {
   readSync,
   realpathSync,
 } from 'node:fs';
+import { programEnv, samePath } from './files.js';
 import { okfyAddedBytes } from './note-size.js';
 import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
@@ -456,7 +457,7 @@ export class BundleStore {
       '-C', rootReal, ...args,
     ], {
       env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        ...programEnv(),
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_OPTIONAL_LOCKS: '0',
@@ -480,7 +481,7 @@ export class BundleStore {
   gitHead(): string {
     const rootReal = realpathSync(this.rootPath);
     const top = this.git(['rev-parse', '--show-toplevel']).toString('utf8').replace(/\n$/, '');
-    if (top !== rootReal) throw new Error('The bundle is not the top level of its own git repository');
+    if (!samePath(top, rootReal)) throw new Error('The bundle is not the top level of its own git repository');
     const head = this.git(['rev-parse', '--verify', 'HEAD^{commit}']).toString('ascii').trim();
     if (!COMMIT_RE.test(head)) throw new Error('The bundle repository has no readable HEAD commit');
     return head;

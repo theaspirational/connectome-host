@@ -15,9 +15,10 @@
  *  - A reminder that cannot be worked out, as after a slip in an edit, is told to the agent once: else nobody would miss it.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dayOf, holdsAt, nameKey, type Facts } from './facts.js';
+import { renamePath } from './files.js';
 import { conclusionsOf, hasRules, reminderText } from './rules-read.js';
 import { concludes, type Conclusions } from './rules.js';
 import { atClock, clockAt, clockText, DAY, dayNumber, MINUTE } from './rules-values.js';
@@ -332,7 +333,7 @@ export class RuleReminders {
     if (before && same(before) === same(state) && Math.floor(before.seen / LOOK_MS) === Math.floor(state.seen / LOOK_MS)) { this.state = { ...state }; return; }
     const path = join(this.root!, '.git', STATE_FILE);
     writeFileSync(`${path}.new`, JSON.stringify(state), { mode: 0o600 });
-    renameSync(`${path}.new`, path);
+    renamePath(`${path}.new`, path);
     this.state = state;
   }
 }

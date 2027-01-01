@@ -8,17 +8,16 @@
  */
 import {
   chmodSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readdirSync, readlinkSync, readSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeSync,
+  readdirSync, readlinkSync, readSync, rmdirSync, symlinkSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { renamePath } from './rename-path.js';
+import { syncPath } from '../sync-path.js';
 import { ContractError, ITEM_UPDATE_DIR } from './contract.js';
 
 export const PRIVATE_DIR_MODE = 0o700;
 
-export function syncPath(path: string): void {
-  const fd = openSync(path, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
+export { syncPath };
 
 /** Sync the entries of a directory found there, passing over one this
  *  process may not open: no attempt could ever sync it. */
@@ -100,7 +99,7 @@ function moveEntries(from: string, to: string, item: string): void {
     // owner write for the rename and its mode back after, even when the
     // rename fails.
     try {
-      renameSync(source, target);
+      renamePath(source, target);
     } catch (error) {
       const stat = lstatSync(source);
       if ((error as NodeJS.ErrnoException).code !== 'EACCES' || !stat.isDirectory() || (stat.mode & 0o200) !== 0) {
@@ -110,7 +109,7 @@ function moveEntries(from: string, to: string, item: string): void {
       chmodSync(source, mode | 0o200);
       let moved = false;
       try {
-        renameSync(source, target);
+        renamePath(source, target);
         moved = true;
       } finally {
         chmodSync(moved ? target : source, mode);
@@ -122,7 +121,7 @@ function moveEntries(from: string, to: string, item: string): void {
 }
 
 function renameAndSync(from: string, to: string): void {
-  renameSync(from, to);
+  renamePath(from, to);
   syncPath(dirname(to));
 }
 

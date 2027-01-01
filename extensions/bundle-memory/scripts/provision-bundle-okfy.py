@@ -84,7 +84,7 @@ def main() -> int:
     if policy_errors:
         print(f"Error: direct_policy rejected sample profile: {policy_errors}", file=sys.stderr)
         return 1
-    purpose.write_text(frontmatter.serialize(meta, body), encoding="utf-8")
+    purpose.write_text(frontmatter.serialize(meta, body), encoding="utf-8", newline="\n")
 
     (root / "meta/extraction-plan.md").write_text(
         frontmatter.serialize(
@@ -98,7 +98,7 @@ def main() -> int:
             },
             "Operator seed only.\n",
         ),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     copytree(args.sample_dir / "dna", root / "dna")

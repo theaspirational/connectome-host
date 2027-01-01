@@ -1,9 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as contract from '../src/update/contract.js';
-import { installPaths, moveCurrent, readCurrent, readJournal, writeJsonAtomic, writeMark } from '../src/update/contract.js';
+import { currentDir, currentTarget, installPaths, moveCurrent, readCurrent, readJournal, writeJsonAtomic, writeMark } from '../src/update/contract.js';
 import { HOST_ROOT, StartRefusal, commitRelease, releaseHere } from '../src/update/host.js';
 
 let dir: string;
@@ -43,7 +43,7 @@ describe('releaseHere', () => {
     const env = { CONNECTOME_INSTALL_ROOT: root };
     expect(releaseHere(env, host)).toEqual({ root, release: '0.11.0' });
     moveCurrent(root, '0.11.0');
-    expect(releaseHere(env, join(root, 'current', 'node_modules', 'connectome-host'))).toEqual({ root, release: '0.11.0' });
+    expect(releaseHere(env, join(currentDir(root), 'node_modules', 'connectome-host'))).toEqual({ root, release: '0.11.0' });
     const wrapped = join(dir, 'old-install');
     mkdirSync(join(wrapped, 'node_modules', 'connectome-host'), { recursive: true });
     symlinkSync(wrapped, join(root, 'releases', '0.9.0'));
@@ -101,7 +101,7 @@ describe('commitRelease', () => {
   test('moves current to the release and records the commit in the journal', () => {
     moveCurrent(root, '0.10.2');
     expect(commitRelease(here, { now: at, unconnectedServers: () => [] })).toEqual({ from: '0.10.2' });
-    expect(readlinkSync(installPaths(root).current)).toBe(join('releases', '0.11.0'));
+    expect(currentTarget(root)).toBe('releases/0.11.0');
     expect(readJournal(root)).toEqual([{ v: 1, at: at.toISOString(), step: 'commit', from: '0.10.2', to: '0.11.0', outcome: 'ok' }]);
   });
 

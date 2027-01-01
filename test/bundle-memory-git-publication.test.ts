@@ -10,6 +10,7 @@
 // plan is refused instead of published. Nothing is lost or held, but its Review is not credited and not run again by itself.
 //
 // A "Host start" is a fresh coordinator and strategy over the reopened store.
+import { PROGRAMS, program } from './fixtures/programs.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -172,7 +173,7 @@ const answered = () => existsSync(env.HOST_LOG!) ? readFileSync(env.HOST_LOG!, '
 /** Another OKFy client that has the review lock and does nothing wrong, for `ms`. */
 async function busy(ms: number) {
   const lock = join(bundle, git('ls-files', '-o').split('\n').find(name => name.endsWith('review.lock'))!);
-  const holder = Bun.spawn(['/usr/bin/python3', '-Ic',
+  const holder = Bun.spawn([PYTHON, '-Ic',
     'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); time.sleep(float(sys.argv[2]))',
     lock, String(ms / 1000)], { env, stdin: 'ignore', stdout: 'pipe' });
   open.push(async () => { holder.kill('SIGKILL'); await holder.exited; });
@@ -187,7 +188,7 @@ beforeEach(() => {
   storePath = join(root, 'store');
   for (const dir of ['home', 'tmp', 'pack']) mkdirSync(join(root, dir));
   env = {
-    PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
+    ...PROGRAMS, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', FAULT_FILE: join(root, 'fault'), RECONCILE_LOG: join(root, 'reconciliations'), HOST_LOG: join(root, 'answers'),
     GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
@@ -239,7 +240,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: a write', () => {
 
   test('an OKFy that cannot be started, at the start and later: Review waits and says so, turns go on, and both end by themselves', async () => {
     const launcher = join(root, 'okfy');
-    const there = () => writeFileSync(launcher, `#!/bin/sh\nexec '${PYTHON}' -B '${SERVER}' "$@"\n`, { mode: 0o700 });
+    const there = () => program(launcher, PYTHON, '-B', SERVER);
     const h = await start({ launcher, unlooked: true });
     await h.strategy.releasePublications();
     expect(h.notices.join('\n')).toContain('bundle-publication-held: Memory Review writes stay stopped (adapter-unknown)');
@@ -501,7 +502,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: interrupted', () => {
     await h.stop();
     const lock = join(bundle, execFileSync('git', ['-C', bundle, 'ls-files', '-o'], { encoding: 'utf8', env })
       .split('\n').find(name => name.endsWith('review.lock'))!);
-    const holder = Bun.spawn(['/usr/bin/python3', '-Ic',
+    const holder = Bun.spawn([PYTHON, '-Ic',
       'import fcntl, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True); sys.stdin.read()', lock],
     { env, stdin: 'pipe', stdout: 'pipe' });
     try {

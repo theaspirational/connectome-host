@@ -1,3 +1,4 @@
+import { PROGRAMS } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -109,7 +110,7 @@ function provisionRealOkfy(): RealOkfyPack {
   dirs.push(root);
   for (const sub of ['home', 'tmp', 'pack', 'scratch']) mkdirSync(join(root, sub), { recursive: true });
   const env: Record<string, string> = {
-    PATH: '/usr/bin:/bin',
+    ...PROGRAMS,
     HOME: join(root, 'home'),
     TMPDIR: join(root, 'tmp'),
     PYTHONDONTWRITEBYTECODE: '1',

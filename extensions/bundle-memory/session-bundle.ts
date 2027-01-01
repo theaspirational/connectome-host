@@ -16,6 +16,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { BundleStore } from './bundle-store.js';
+import { programEnv, renamePath, syncPath } from './files.js';
 import { hostPageType, type guidePages } from './guides.js';
 import { readDnaManifest } from './dna-manifest.js';
 
@@ -62,7 +63,7 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
     const { sha256 } = readDnaManifest(fs.realpathSync(stage));
     if (sha256 !== current.dnaSha256) throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
     syncTree(stage);
-    fs.renameSync(stage, final);
+    renamePath(stage, final, fs.renameSync);
     syncFile(parent);
   } catch (err) {
     fs.rmSync(stage, { recursive: true, force: true });
@@ -136,7 +137,7 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
 
   const run = (...args: string[]) => {
     const done = spawnSync('git', ['-C', stage, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'commit.gpgSign=false', ...args], {
-      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: '/nonexistent', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      env: { ...programEnv(), HOME: '/nonexistent', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_TERMINAL_PROMPT: '0', ...identity },
       encoding: 'utf8', timeout: 30_000,
     });
@@ -190,6 +191,5 @@ function syncTree(path: string): void {
   syncFile(path);
 }
 function syncFile(path: string): void {
-  const fd = fs.openSync(path, 'r');
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  syncPath(path);
 }

@@ -18,7 +18,7 @@ import type {
 import { formatZonedDateTime, resolveTimeZone } from '@animalabs/agent-framework';
 import { spawn as spawnProcess, type ChildProcess } from 'node:child_process';
 import { connect as netConnect, type Socket } from 'node:net';
-import { existsSync, lstatSync, fstatSync, readSync, readFileSync, writeFileSync, constants, mkdirSync, unlinkSync, openSync, closeSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, fstatSync, readSync, readFileSync, writeFileSync, constants, mkdirSync, unlinkSync, openSync, closeSync, realpathSync, type BigIntStats } from 'node:fs';
 import { join, resolve, isAbsolute } from 'node:path';
 import { uptime } from 'node:os';
 import { type IncomingCommand, type WireEvent, type PanelResponseEvent, type UpdateResponseEvent, matchesSubscription } from './fleet-types.js';
@@ -229,6 +229,16 @@ export function fleetChildEnv(
   delete childsEnv[FLEET_BEGIN_ENV];
   delete childsEnv[IDLE_STOP_ENV];
   return childsEnv;
+}
+
+/** Windows lists a Unix socket's file but refuses to stat it (EACCES), so there no child's socket is known by its file. */
+function statOfSocket(path: string): BigIntStats | null {
+  try {
+    return lstatSync(path, { bigint: true });
+  } catch (error) {
+    if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EACCES') return null;
+    throw error;
+  }
 }
 
 export class FleetModule implements Module {
@@ -2109,8 +2119,8 @@ export class FleetModule implements Module {
     do {
       await this.waitForSocket(child, deadline, lastRefusal);
       try {
-        const socketStat = lstatSync(child.socketPath, { bigint: true });
-        if (socketStat.isSocket()) child.ownedSocket = {
+        const socketStat = statOfSocket(child.socketPath);
+        if (socketStat?.isSocket()) child.ownedSocket = {
           dev: socketStat.dev, ino: socketStat.ino, ctimeNs: socketStat.ctimeNs,
         };
         await this.connectChildSocket(child);

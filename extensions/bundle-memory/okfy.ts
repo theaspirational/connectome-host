@@ -4,6 +4,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import type { McplServerConfig } from '@animalabs/agent-framework';
+import { isPrivateDirectory } from './files.js';
 import { noteId, notesQuery } from './notes-scope.js';
 import { OkfyNoAnswerError, OkfyProcess } from './okfy-process.js';
 import {
@@ -904,7 +905,8 @@ function preparePublicationScratch(scratch: string): void {
     if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     made = false;
   }
-  if (made) {
+  // Windows: a mode does nothing there. OKFy closes the directory to everybody else, or refuses it, before a plan is in it.
+  if (made && process.platform !== 'win32') {
     // A parent with setgid hands that bit on. Taken off the directory just made, through its own descriptor.
     const fd = openSync(scratch, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
@@ -914,7 +916,7 @@ function preparePublicationScratch(scratch: string): void {
     }
   }
   const found = lstatSync(scratch);
-  if (!found.isDirectory() || found.uid !== process.getuid?.() || (found.mode & 0o7777) !== 0o700) {
+  if (!isPrivateDirectory(found)) {
     throw new Error(`the scratch directory of memory publications must be a directory of this user with mode 0700: ${scratch}`);
   }
 }

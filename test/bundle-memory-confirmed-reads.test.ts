@@ -1,6 +1,7 @@
 // One request's notes reads from one confirmed commit (confirmed-reads.ts).
 // Fictional bundle in a real Git repository, and a real Chronicle store where a
 // generation is pending: no provider, network or credentials. A search asks OKFy's real one (fixtures/okfy-search.ts).
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -37,7 +38,7 @@ let bundle: string;
 let storePath: string;
 let pin: string;
 
-const gitEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const gitEnv = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const gitArgs = (...args: string[]) => ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid',
   '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args];
 const git = (...args: string[]): string =>

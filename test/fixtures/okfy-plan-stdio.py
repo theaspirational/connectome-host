@@ -21,7 +21,7 @@ from pathlib import Path
 root = Path(sys.argv[2])
 scratch = Path(os.environ["OKFY_PUBLICATION_SCRATCH"])
 info = scratch.lstat()
-assert scratch.is_absolute() and scratch.is_dir() and info.st_uid == os.getuid() and info.st_mode & 0o7777 == 0o700
+assert scratch.is_absolute() and scratch.is_dir() and (os.name == "nt" or info.st_uid == os.getuid() and info.st_mode & 0o7777 == 0o700)
 assert root not in scratch.parents
 READY_S = float(os.environ.get("READY_S", "30"))
 LEDGER, LOG, EPOCH, ZERO = "meta/memory.jsonl", "log.md", "refs/okfy/epoch", "0" * 40
@@ -34,8 +34,9 @@ class Refused(Exception):
 
 
 def git(*args, data=None, env=None):
-    return subprocess.run(["git", "-C", str(root), *args], input=data, check=True, capture_output=True,
-                          env={**os.environ, **(env or {})}).stdout
+    # Never this process's own input: on Windows a child that gets it waits as long as it is read.
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env={**os.environ, **(env or {})},
+                          **({"stdin": subprocess.DEVNULL} if data is None else {"input": data})).stdout
 
 
 def text(*args, **kw):
@@ -74,7 +75,7 @@ def fault(name):
 
 
 def die():
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), getattr(signal, "SIGKILL", 9))
 
 
 def send(value):
@@ -112,7 +113,7 @@ def pages(view):
 
 
 def live():
-    return {str(p.relative_to(root)): p.read_bytes() for d in ("core", "notes") for p in (root / d).rglob("*.md")}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for d in ("core", "notes") for p in (root / d).rglob("*.md")}
 
 
 class Plan:
@@ -194,7 +195,7 @@ def refs(attempt, commit, old, outcome):
 def files(commit, old):
     """What the commit changed, into the working tree and the index."""
     for path in filter(None, git("diff-tree", "-r", "-z", "--name-only", "--no-commit-id", old, commit).decode().split("\0")):
-        if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode:
+        if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{path}"], stdin=subprocess.DEVNULL, capture_output=True).returncode:
             (root / path).unlink(missing_ok=True)
         else:
             (root / path).parent.mkdir(parents=True, exist_ok=True)

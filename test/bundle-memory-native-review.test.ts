@@ -5,6 +5,7 @@
 // the wire capture, the stock CodexSubscriptionAdapter over an in-memory
 // capturing fetch with synthetic credentials. No network, provider,
 // credentials or Zulip.
+import { PROGRAMS } from './fixtures/programs.js';
 import { frameworkToolPadding, holdRoutes, scratchPricer } from './bundle-memory-host.js';
 import { channelServer } from './fixtures/channel-server.js';
 import { afterEach, describe, expect, test } from 'bun:test';
@@ -3683,7 +3684,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const root = mkdtempSync(join(process.cwd(), 'tmp-native-okfy-'));
       dirs.push(root);
       const env = {
-        HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin',
         GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1',
       };
       mkdirSync(env.HOME);
@@ -21083,7 +21084,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
       const root = mkdtempSync(join(process.cwd(), 'tmp-native-okfy-'));
       dirs.push(root);
       const env = {
-        HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin',
         GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1',
       };
       mkdirSync(env.HOME);

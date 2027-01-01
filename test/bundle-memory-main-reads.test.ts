@@ -2,6 +2,7 @@
 // as the extension sets them up. A fictional bundle in a real Git repository; the OKFy child is a stand-in that answers
 // okfy_query with OKFy's real handler (fixtures/okfy-search.ts) and would show itself if another read reached it.
 // No provider, network or credentials.
+import { PROGRAMS, program, script } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -21,7 +22,7 @@ let bundle: string;
 let okfy: string;
 const readers: Array<{ stop(): Promise<void> }> = [];
 
-const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const gitIn = (input: string, ...args: string[]): string => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture',
   '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], { encoding: 'utf8', input, env,
   stdio: ['pipe', 'pipe', 'pipe'] }).trim();
@@ -69,8 +70,7 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-main-reads-')));
   bundle = join(root, 'bundle');
   okfy = join(root, 'okfy');
-  writeFileSync(okfy, `#!${process.execPath}
-import { createInterface } from 'node:readline';
+  script(okfy, `import { createInterface } from 'node:readline';
 import { okfyQuery, stopOkfy } from '${join(import.meta.dir, 'fixtures/okfy-search.ts')}';
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -81,7 +81,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: false, content: [{ type: 'text', text }] } }));
   } else console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { isError: false, content: [{ type: 'text', text: '"REACHED OKFY"' }] } }));
 }
-stopOkfy();`, { mode: 0o700 });
+stopOkfy();`);
   write('core/identity.md', 'Core v1.\n');
   for (const name of ['a', 'b', 'c', 'd']) write(`notes/${name}.md`, `Page ${name} v1. See [b](b.md).\n`);
   git('init', '-q', '-b', 'main');
@@ -387,17 +387,16 @@ describe('the next page', () => {
 
 describe('a search and OKFy', () => {
   /** The stand-in OKFy, with its own answer to okfy_query. */
-  const standIn = (onQuery: string) => writeFileSync(okfy, `#!${process.execPath}
-import { createInterface } from 'node:readline';
+  const standIn = (onQuery: string) => script(okfy, `import { createInterface } from 'node:readline';
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'okfy', version: '0' } } }));
   const say = text => console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } }));
   if (params?.name === 'okfy_query') { ${onQuery} }
-}`, { mode: 0o700 });
+}`);
 
   test.skipIf(!OKFY_PYTHON)('OKFy as it is served finds the committed page and quotes it; the working tree is searched only without gitPublication', async () => {
-    writeFileSync(okfy, `#!/bin/sh\nexec '${OKFY_PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o700 });
+    program(okfy, OKFY_PYTHON, '-B', '-m', 'okfy_mcp');
     write('meta/purpose.md', '---\ntype: Purpose\ntitle: p\n---\np\n');
     write('notes/memory.md', '---\ntype: note\ntitle: Памʼять\ndescription: rc.4\n---\nСтіл.\n');
     write('notes/timeline/2026-12/r.md', '---\ntype: timeline\ntitle: r\nperiod_start: 2026-12-15T10:00:00Z\n---\nпам’ять\n');

@@ -110,7 +110,8 @@ export function resolveOrdinaryConnectors(raw: unknown): ResolvedOrdinaryConnect
 
 /** `path` with its links resolved as far as it exists, a link to what is not there yet too. */
 export function canonical(path: string, links = 0): string {
-  if (existsSync(path)) return realpathSync(path);
+  // On Windows one folder has names in any case, and short ones: the native call gives the one it has on the disk.
+  if (existsSync(path)) return process.platform === 'win32' ? realpathSync.native(path) : realpathSync(path);
   const parent = dirname(path);
   if (parent === path) return path;
   const at = join(canonical(parent, links), basename(path));

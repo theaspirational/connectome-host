@@ -1,4 +1,5 @@
 /** What the tests of a start with no sessions.json share: a mock Host in a private directory. */
+import { PROGRAMS } from './programs.js';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -21,7 +22,7 @@ export class Place {
   get store() { return join(this.data, 'sessions', this.id); }
   /** The environment a child gets, and nothing of the test's own. */
   readonly env: Record<string, string> = {
-    PATH: '/usr/bin:/bin', HOME: this.root, TMPDIR: this.scratch, XDG_CONFIG_HOME: this.root, XDG_CACHE_HOME: this.root,
+    ...PROGRAMS, HOME: this.root, TMPDIR: this.scratch, XDG_CONFIG_HOME: this.root, XDG_CACHE_HOME: this.root,
     XDG_DATA_HOME: this.root, XDG_STATE_HOME: this.root, XDG_RUNTIME_DIR: this.root,
     MODEL_FACTS: 'off', CONNECTOME_UPDATE_CHECK: '0', DATA_DIR: this.data, TERM: 'xterm-256color',
   };

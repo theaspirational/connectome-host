@@ -12,9 +12,10 @@ import { RELEASE_HOST } from '../update/launcher.js';
 import { serviceBun } from '../update/service-bun.js';
 import type { CliContext } from './connectome.js';
 import { dataDirOf, openHost, type HostClient, type NoHost } from './host-socket.js';
-import { INSTALL_COMMAND, shellWord } from '../update/install-command-name.js';
+import { installCommandAt, shellWord } from '../update/install-command-name.js';
 import { agentState, childEnv, showUnit, systemctlLine } from './service-manager.js';
 import { machine, serviceCommands, type ServiceCommands, type ServiceSystem } from './service.js';
+import { windowsUnitState } from './windows-service.js';
 import { readUnit, serviceUnits, type ServiceUnit, type ServiceUnits } from './service-unit.js';
 
 const LADDER = fileURLToPath(new URL('../../scripts/connectome-doctor', import.meta.url));
@@ -66,7 +67,7 @@ export async function doctor(
   const root = ctx.root!;
   const work = dirname(root);
   const { sys } = parts;
-  const typed = shellWord(join(root, INSTALL_COMMAND));
+  const typed = installCommandAt(root);
   if (sys.uid === 0) {
     let owner: number | null = null;
     try {
@@ -76,7 +77,7 @@ export async function doctor(
     }
     if (owner !== null && owner !== 0) {
       ctx.err(`connectome: ${work} belongs to uid ${owner}, but doctor runs as root. As root, it would read root's ` +
-        `service and service manager, not those of the user who runs the resident. Run \`${shellWord(join(root, INSTALL_COMMAND))} ` +
+        `service and service manager, not those of the user who runs the resident. Run \`${installCommandAt(root)} ` +
         `doctor\` as the user who owns ${work}, without sudo.`);
       return 1;
     }
@@ -101,7 +102,7 @@ export async function doctor(
 
   const units = serviceUnits(root, sys.platform, sys.home);
   const commands = units === null ? null : serviceCommands(root, sys);
-  const runs = checkService(report, sys, typed, units, commands);
+  const runs = await checkService(report, sys, typed, units, commands);
   const host = await reachHost(report, parts, root, typed, units !== null, commands, runs);
   const loaded = await checkRecipe(report, parts, root, host, units, commands, dotenv);
   await checkOwnSettingsFile(report, parts, root, host, units, commands, dotenv, loaded);
@@ -120,8 +121,8 @@ export async function doctor(
   return report.problems === 0 ? 0 : 1;
 }
 
-function checkService(report: Report, sys: ServiceSystem, typed: string, units: ServiceUnits | null,
-  commands: ServiceCommands | null): boolean | 'changing' | null {
+async function checkService(report: Report, sys: ServiceSystem, typed: string, units: ServiceUnits | null,
+  commands: ServiceCommands | null): Promise<boolean | 'changing' | null> {
   if (units === null) {
     report.check('–', 'Not checked: no service can be installed here.');
     return null;
@@ -133,7 +134,7 @@ function checkService(report: Report, sys: ServiceSystem, typed: string, units: 
   const env = childEnv(sys);
   let hostRuns: boolean | 'changing' | null = null;
   for (const unit of [...commands.units].reverse()) {
-    const state = unitState(sys, env, units, unit);
+    const state = units.manager === 'windows' ? await windowsState(unit, commands) : unitState(sys, env, units, unit);
     const log = unit.name === units.host.name ? commands.log : units.manager === 'systemd-user'
       ? `journalctl --user -u ${unit.name} -f` : `tail -f ${shellWord(join(units.work, 'logs', 'shell.log'))}`;
     if ('unasked' in state) {
@@ -142,12 +143,18 @@ function checkService(report: Report, sys: ServiceSystem, typed: string, units: 
       report.check('✓', `The service ${unit.name} runs.`);
     } else {
       report.check('✗', `The service ${unit.name} is ${state.state}.`, state.changing
-        ? `systemd is changing its state now, so read its log with \`${log}\`, and run doctor again in a minute.`
+        ? `${units.manager === 'windows' ? 'its host failed and starts again soon' : 'systemd is changing its state now'}, so read its log with \`${log}\`, and run doctor again in a minute.`
         : `start it with \`${commands.start}\`, and read its log with \`${log}\`.`);
     }
     if (unit.name === units.host.name) hostRuns = 'unasked' in state ? null : state.changing ? 'changing' : state.runs;
   }
   return hostRuns;
+}
+
+async function windowsState(unit: ServiceUnit, commands: ServiceCommands):
+  Promise<{ runs: boolean; changing: boolean; state: string } | { unasked: string; question: string }> {
+  const state = await windowsUnitState(unit);
+  return 'unasked' in state ? { unasked: state.unasked, question: commands.stop } : state;
 }
 
 function unitState(sys: ServiceSystem, env: Record<string, string>, units: ServiceUnits, unit: ServiceUnit):
@@ -414,6 +421,9 @@ function countsOf(data: unknown): AgentCounts[] {
 function failureSearch(units: ServiceUnits | null, commands: ServiceCommands | null, agent: string): string {
   if (units === null || commands === null) return '.';
   const line = `[inference-failed] agent=${agent} `;
+  if (units.manager === 'windows') {
+    return `: \`Select-String -SimpleMatch ${shellWord(line)} ${shellWord(join(units.work, 'logs', 'agent.log'))}\` lists them.`;
+  }
   return units.manager === 'systemd-user'
     ? `: \`journalctl --user -u ${units.host.name} --no-pager | grep -F -- ${shellWord(line)}\` lists them.`
     : `: \`grep -F -- ${shellWord(line)} ${shellWord(join(units.work, 'logs', 'agent.log'))}\` lists them.`;
@@ -449,7 +459,7 @@ function ladderLine(sys: ServiceSystem, root: string, work: string, unit: Servic
   const current = installPaths(root).current;
   const ladder = existsSync(current) ? join(current, RELEASE_HOST, 'scripts', 'connectome-doctor') : LADDER;
   const args = [ladder, work, unit.name, ...(dataDir !== null ? ['--data-dir', dataDir] : [])];
-  return `${sys.env.XDG_RUNTIME_DIR ? '' : `XDG_RUNTIME_DIR=/run/user/${sys.uid} `}python3 ${args.map(shellWord).join(' ')}`;
+  return `${sys.env.XDG_RUNTIME_DIR ? '' : `XDG_RUNTIME_DIR=/run/user/${sys.uid} `}python3 ${args.map((arg) => shellWord(arg)).join(' ')}`;
 }
 
 function iso(ms: number): string {

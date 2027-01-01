@@ -1,6 +1,7 @@
 // `/session new` with Bundle Memory in real mock Hosts (src/index.ts), over a fictional bundle in a real Git repository
 // with a stand-in memory connector: which memory a session has after the command, a cut at each of its steps, a switch back
 // and forth, a restart, a deletion, a lost index, and the check before a start. No provider, OKFy, network or credentials.
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -13,7 +14,7 @@ const extension = join(import.meta.dir, '../extensions/bundle-memory');
 let at: Place;
 let bundle: string;
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, ...args], {
-  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin', HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...PROGRAMS, HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
 interface Index { version: number; activeSessionId: string; sessions: Record<string, { name: string; memory?: string }> }
 const index = () => JSON.parse(fs.readFileSync(at.index, 'utf8')) as Index;
 const active = () => index().sessions[index().activeSessionId]!;
@@ -36,8 +37,7 @@ function recipe(config: object) {
 beforeEach(() => {
   at = new Place();
   bundle = join(at.root, 'bundle');
-  at.write('memory-server', `#!/bin/sh\nexec '${process.execPath}' --no-install --no-env-file '${join(import.meta.dir, 'fixtures/fake-memory-server.mjs')}' "$@"\n`);
-  fs.chmodSync(join(at.root, 'memory-server'), 0o700);
+  program(join(at.root, 'memory-server'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   for (const dir of ['core', 'meta', 'protocols']) fs.mkdirSync(join(bundle, dir));
   at.write('bundle/core/pier.md', '---\ntype: Memory\ntitle: Pier\ndescription: Fictional.\n---\n\nThe pier is fictional.\n');

@@ -1,5 +1,6 @@
 // An ordinary search when OKFy, a page or the query is not as expected, through the agent's memory tools
 // (memory-tools.ts). A stand-in OKFy where OKFy itself fails; the real one for what it finds. No provider or network.
+import { PROGRAMS, program, script } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -13,7 +14,7 @@ let root: string;
 let bundle: string;
 let okfy: string;
 const readers: Array<{ stop(): Promise<void> }> = [];
-const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid',
   '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env }).trim();
 const write = (rel: string, text: string) => {
@@ -46,11 +47,10 @@ afterEach(async () => {
 
 describe('OKFy that fails while the agent works', () => {
   /** Counts its starts; `onCall`: what it does with a tools/call. */
-  const standIn = (onCall: string) => writeFileSync(okfy, `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
+  const standIn = (onCall: string) => script(okfy, `import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-appendFileSync('${root}/starts', 'x');
-const start = (await Bun.file('${root}/starts').text()).length;
+appendFileSync(${JSON.stringify(join(root, 'starts'))}, 'x');
+const start = (await Bun.file(${JSON.stringify(join(root, 'starts'))}).text()).length;
 let ready = false;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -64,7 +64,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const answer = () => text({ results: [{ id: 'notes/a', score: 1, excerpt: 'Garden' }], prefix: input.prefix, commit: input.commit });
     ${onCall}
   }
-}`, { mode: 0o700 });
+}`);
   const starts = () => readFileSync(join(root, 'starts'), 'utf8').length;
 
   for (const readMain of [false, true]) {
@@ -108,7 +108,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 });
 
 describe.skipIf(!OKFY_PYTHON)('OKFy as it is served', () => {
-  beforeEach(() => writeFileSync(okfy, `#!/bin/sh\nexec '${OKFY_PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o700 }));
+  beforeEach(() => program(okfy, OKFY_PYTHON, '-B', '-m', 'okfy_mcp'));
 
   for (const readMain of [false, true]) {
     test(`a line separator in a page, and half a surrogate pair in the query, leave no search without an answer${readMain ? ' (gitPublication)' : ''}`, async () => {

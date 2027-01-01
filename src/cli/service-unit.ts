@@ -1,8 +1,9 @@
 import { basename, dirname, join } from 'node:path';
+import { readWindowsUnit, windowsUnitDir } from './windows-unit.js';
 
 export class Refusal extends Error {}
 
-export type Manager = 'systemd-user' | 'launchd';
+export type Manager = 'systemd-user' | 'launchd' | 'windows';
 
 export interface ServiceUnit {
   name: string;
@@ -21,7 +22,7 @@ export function slugOf(name: string): string {
 }
 
 export function managerFor(platform: NodeJS.Platform): Manager | null {
-  return platform === 'linux' ? 'systemd-user' : platform === 'darwin' ? 'launchd' : null;
+  return platform === 'linux' ? 'systemd-user' : platform === 'darwin' ? 'launchd' : platform === 'win32' ? 'windows' : null;
 }
 
 export function serviceUnits(root: string, platform: NodeJS.Platform, home: string): ServiceUnits | null {
@@ -35,6 +36,15 @@ export function serviceUnits(root: string, platform: NodeJS.Platform, home: stri
       manager, work,
       host: { name: `connectome-${slug}.service`, file: join(dir, `connectome-${slug}.service`) },
       shell: { name: `connectome-${slug}.shell.service`, file: join(dir, `connectome-${slug}.shell.service`) },
+    };
+  }
+  if (manager === 'windows') {
+    const dir = windowsUnitDir(home);
+    return {
+      manager, work,
+      host: { name: `connectome-${slug}`, file: join(dir, `connectome-${slug}.json`) },
+      // No service of Windows' has a shell daemon yet, so nothing writes this one.
+      shell: { name: `connectome-${slug}.shell`, file: join(dir, `connectome-${slug}.shell.json`) },
     };
   }
   const dir = join(home, 'Library', 'LaunchAgents');
@@ -128,7 +138,7 @@ export interface UnitRead {
 }
 
 export function readUnit(manager: Manager, text: string): UnitRead | { why: string } {
-  return manager === 'systemd-user' ? readSystemdUnit(text) : readPlist(text);
+  return manager === 'systemd-user' ? readSystemdUnit(text) : manager === 'windows' ? readWindowsUnit(text) : readPlist(text);
 }
 
 function readSystemdUnit(text: string): UnitRead | { why: string } {

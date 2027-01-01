@@ -1,6 +1,7 @@
 // OKFy as a process that is there only while something is asked of it (okfy-process.ts): what a kill, a hang, a Python that is
 // away and the end of the Host cost the agent's memory tools and a Review. The real OKFy over stdio where it can be, a stand-in
 // where OKFy itself is to fail; a fictional bundle, no provider or network.
+import { PROGRAMS, script } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -22,7 +23,7 @@ let bundle: string;
 /** What starts OKFy. It appends its process ID to `pids`. */
 let okfy: string;
 const open: Array<() => Promise<unknown>> = [];
-const env = { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+const env = { ...PROGRAMS, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'F', GIT_AUTHOR_EMAIL: 'f@invalid', GIT_COMMITTER_NAME: 'F', GIT_COMMITTER_EMAIL: 'f@invalid' };
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', env }).trim();
 const page = (title: string, body: string) => `---\ntype: Memory\ntitle: ${title}\ndescription: Synthetic.\n---\n${body}\n`;
@@ -59,20 +60,19 @@ afterEach(async () => {
 
 describe('the process itself', () => {
   /** Answers each tools/call with its own process ID; `onCall` may do something else with it. */
-  const standIn = (onCall = '') => writeFileSync(okfy, `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
+  const standIn = (onCall = '') => script(okfy, `import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-appendFileSync('${root}/pids', process.pid + '\\n');
-const start = (await Bun.file('${root}/pids').text()).trim().split('\\n').length;
+appendFileSync(${JSON.stringify(join(root, 'pids'))}, process.pid + '\\n');
+const start = (await Bun.file(${JSON.stringify(join(root, 'pids'))}).text()).trim().split('\\n').length;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   const say = result => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
   if (method === 'initialize') say({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'okfy', version: '0' } });
   if (method !== 'tools/call') continue;
-  appendFileSync('${root}/asked', params.name + '\\n');
+  appendFileSync(${JSON.stringify(join(root, 'asked'))}, params.name + '\\n');
   const answer = () => say({ content: [{ type: 'text', text: String(process.pid) }] });
   ${onCall || 'answer();'}
-}`, { mode: 0o700 });
+}`);
   const make = (idleMs?: number, owner?: OkfyProcessOwner, more: object = {}) => {
     const one = new OkfyProcess({ ...config(), ...more }, owner, idleMs);
     open.push(() => one.close());

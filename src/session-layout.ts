@@ -1,6 +1,7 @@
 // Read-only layout checks shared by startup, audit and bundle preflight.
 // In particular, never open a Chronicle just to identify a pending install.
 import fs from 'node:fs';
+import { hasMode, isOwn } from './file-owner.js';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
@@ -109,7 +110,7 @@ export const FIRST_STORE_KIND = 'first-chronicle-v1';
 export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: number, mode: number) => void): string {
   const root = fs.lstatSync(path);
   const invalid = () => refuse(`not a pristine first store: ${path}`);
-  if (!root.isDirectory() || (root.mode & 0o7777) !== PRIVATE_DIR_MODE || root.uid !== process.getuid!()
+  if (!root.isDirectory() || !hasMode(root, PRIVATE_DIR_MODE) || !isOwn(root)
     || root.dev !== fs.statSync(dirname(path)).dev || fs.readdirSync(path).length !== STORE_FILES.length + 1) invalid();
   const hash = createHash('sha256').update(JSON.stringify([FIRST_STORE_KIND, session.id, session.createdAt]));
   for (const name of [...STORE_FILES, 'blobs']) {
@@ -122,13 +123,15 @@ export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: n
     } else if (!info.isFile() || info.nlink !== 1 || info.size > 65536
       || (info.size === 0) !== (name === 'records.log' || name === 'LOCK')) invalid();
     const mode = blobs ? PRIVATE_DIR_MODE : 0o600;
-    const fd = fs.openSync(entry, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    if (blobs && process.platform === 'win32') { hash.update(JSON.stringify([name, mode, null])); continue; } // a directory has no descriptor there
+    // Windows flushes only a file that is open for writing.
+    const fd = fs.openSync(entry, (prepare && process.platform === 'win32' ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const opened = fs.fstatSync(fd);
       if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size
         || opened.mode !== info.mode || opened.nlink !== info.nlink || opened.uid !== info.uid) invalid();
       if (prepare) prepare(fd, mode);
-      else if ((opened.mode & 0o7777) !== mode) invalid();
+      else if (!hasMode(opened, mode)) invalid();
       hash.update(JSON.stringify([name, mode, blobs ? null : fs.readFileSync(fd).toString('hex')]));
     } finally { fs.closeSync(fd); }
   }
