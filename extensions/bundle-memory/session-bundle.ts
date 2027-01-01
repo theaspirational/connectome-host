@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { BundleStore } from './bundle-store.js';
 import { programEnv, renamePath, syncPath } from './files.js';
+import { turnOn } from './facts-turn-on.js';
 import { hostPageType, type guidePages } from './guides.js';
 import { readDnaManifest } from './dna-manifest.js';
 
@@ -80,11 +81,11 @@ export function sessionBundleRefusal(path: string, current: BundleStore, types: 
   const store = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 });
   const dna = store.loadVerifiedDna();
   if (dna.ok) {
-    let declared: string[] | null = null;
-    try { declared = types.length ? store.declaredConceptTypes(true) : null; } catch { /* as good as undeclared */ }
-    const missing = types.filter(type => !declared?.includes(type));
-    return missing.length === 0 ? null
-      : `the memory in ${path} does not declare the type ${missing.join(' and the type ')} in a commit, and the setting ${missing.join(' and the setting ')} is on. Run scripts/facts-by-subject.ts on it as you did on the first one, commit, and switch again.`;
+    // As at a start: the options were turned on while another conversation was in use.
+    try { turnOn(store, types); } catch (error) {
+      return `the memory in ${path} does not have what the setting ${types.join(' and the setting ')} needs, and it could not be added: ${(error as Error).message}`;
+    }
+    return null;
   }
   if (dna.code === 'hash_mismatch') {
     return `the dna/ in ${path} is not the one the recipe pins, which ${current.rootPath} has. Copy dna/ from there, commit it, and switch again.`;

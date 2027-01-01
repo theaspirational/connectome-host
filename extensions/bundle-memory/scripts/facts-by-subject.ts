@@ -6,6 +6,8 @@
  *
  *   bun scripts/facts-by-subject.ts BUNDLE [--rules] [--write]
  *
+ * The Host does the same itself when it first starts with the option on, and commits it (facts-turn-on.ts); this is for whoever wants to look first.
+ *
  * Without --write it only says what it would do. It changes files and commits nothing: look at `git diff` and commit. A page on which a
  * person changed more than rows stays where it is and only gets the type, as the page of names does; rows that cannot be read go to
  * notes/facts/unread, under the head they had. Run again, it finds nothing to do.
@@ -100,37 +102,37 @@ export function withType(plan: string, type: string): string | null {
   return now?.length === types.length + 1 && now.includes(type) ? next : null;
 }
 
-if (import.meta.main) {
-  const [root, ...flags] = process.argv.slice(2);
-  if (!root || root.startsWith('--') || flags.some(flag => flag !== '--write' && flag !== '--rules')) {
-    console.error('usage: facts-by-subject.ts BUNDLE [--rules] [--write]');
-    process.exit(2);
-  }
+export interface Prepared {
+  /** The paths that differ from what stood there, for the commit: written and removed. */
+  paths: string[];
+  /** What was done or would be, in lines for a person. */
+  told: string[];
+}
+
+/** What the options need in the bundle, in the working tree: nothing is committed here. Throws where the declaration cannot be read. */
+export function prepareBundle(root: string, { rules = false, write = false }: { rules?: boolean; write?: boolean } = {}): Prepared {
   const file = (id: string): string => join(root, `${id}.md`);
   const planned = existsSync(file('meta/extraction-plan')) ? readFileSync(file('meta/extraction-plan'), 'utf8') : '';
   const withFacts = withFactsType(planned);
-  const plan = flags.includes('--rules') && withFacts !== null ? withType(withFacts, RULES_TYPE) : withFacts;
-  if (plan === null) {
-    console.error(`meta/extraction-plan.md declares no "types" that can be read here: add "facts"${flags.includes('--rules') ? ' and "rules"' : ''} to them by hand`);
-    process.exit(1);
-  }
+  const plan = rules && withFacts !== null ? withType(withFacts, RULES_TYPE) : withFacts;
+  if (plan === null) throw new Error(`meta/extraction-plan.md declares no "types" that can be read here: add "facts"${rules ? ' and "rules"' : ''} to them by hand`);
   const folder = join(root, FACTS_PREFIX);
   const pages = !existsSync(folder) ? [] : readdirSync(folder).filter(name => name.endsWith('.md') && lstatSync(join(folder, name)).isFile())
     .map(name => ({ id: `${FACTS_PREFIX}/${name.slice(0, -3)}`, text: readFileSync(join(folder, name), 'utf8') }));
   const { writes, gone, kept, byHand, rows, double, unread } = bySubject(pages, id => lstatSync(file(id), { throwIfNoEntry: false }) !== undefined);
-  console.log(`${flags.includes('--rules') ? 'types facts and rules' : 'type facts'}: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
-    `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`);
+  const told = [`${rules ? 'types facts and rules' : 'type facts'}: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
+    `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`];
   // Once: a page that was there and was taken out stays out.
-  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
-  const guides = flags.includes('--rules') ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
+  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
+  const guides = rules ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
     .filter(({ id }) => {
       if (existsSync(file(id))) return false;
       const { status, stdout } = git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`);
       if (status !== 0) console.warn(`${id} is not added: git does not say whether it was there before`);
       return status === 0 && stdout.trim() === '';
     }) : [];
-  if (guides.length) console.log(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
-  if (flags.includes('--write')) {
+  if (guides.length) told.push(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
+  if (write) {
     for (const { id, text } of guides) {
       mkdirSync(dirname(file(id)), { recursive: true });
       writeFileSync(file(id), text);
@@ -142,6 +144,23 @@ if (import.meta.main) {
     for (const { id } of [...guides, ...writes]) git('add', '--', `${id}.md`);
     for (const id of gone) unlinkSync(file(id));
     if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
-    console.log('written; look at it with git diff HEAD, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');
-  } else console.log('nothing was changed: --write does it');
+  }
+  return { told, paths: [...new Set([...[...guides, ...writes].map(({ id }) => id), ...gone, ...(plan !== planned ? ['meta/extraction-plan'] : [])])].map(id => `${id}.md`) };
+}
+
+if (import.meta.main) {
+  const [root, ...flags] = process.argv.slice(2);
+  if (!root || root.startsWith('--') || flags.some(flag => flag !== '--write' && flag !== '--rules')) {
+    console.error('usage: facts-by-subject.ts BUNDLE [--rules] [--write]');
+    process.exit(2);
+  }
+  const write = flags.includes('--write');
+  try {
+    for (const line of prepareBundle(root, { rules: flags.includes('--rules'), write }).told) console.log(line);
+  } catch (error) {
+    console.error((error as Error).message);
+    process.exit(1);
+  }
+  console.log(write ? 'written; look at it with git diff HEAD, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)'
+    : 'nothing was changed: --write does it');
 }

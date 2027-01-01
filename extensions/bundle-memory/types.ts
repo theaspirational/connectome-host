@@ -900,7 +900,7 @@ export interface BundleMemoryConfig {
    * and the Host works out what holds now. A Review of any kind gives the rows with its decision and the Host writes the pages
    * (facts-write.ts); step 2 of an Idle Review also settles what is not clear (so it needs nativeReview.v1IdleReview.fold). The agent's
    * search says what holds beside its hits, and memory--facts answers exact questions (facts-tool.ts). The bundle has to declare the type:
-   * the Host does not start without it (FactsTypeUndeclaredError). With the option off nothing of this is asked, sent or checked, and
+   * the first start with the option on adds that in a commit of its own (facts-turn-on.ts), or does not start. With the option off nothing of this is asked, sent or checked, and
    * those pages are notes like any other. Default false.
    */
   facts?: boolean;

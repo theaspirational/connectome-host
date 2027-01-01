@@ -1,6 +1,6 @@
 /**
  * How facts and rules are used (the `rules` option): a few lines of core, which are in every request, and a note with examples that run.
- * Both are ordinary pages of the bundle, in its Git, and whoever turns the option on commits them (scripts/facts-by-subject.ts --rules). From
+ * Both are ordinary pages of the bundle, in its Git, and the first start with the option on commits them (facts-turn-on.ts). From
  * then on they are the memory's own: nothing here changes them again, and one that somebody took out is not put back. While the option is off
  * they stay in Git and are not shown: not in core, not in a search, a list or a read, so that nobody is told of a tool that is not there.
  */

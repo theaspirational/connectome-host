@@ -35,6 +35,7 @@ import {
   isIdleTimelinePage, timelineClosesGap, timelineFoldState, timelineLead, timelineSourceIds, timelineSourceRow, timelineStretches, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineStretch,
 } from './timeline-file.js';
 import { FACTS_TYPE } from './facts.js';
+import { turnOn } from './facts-turn-on.js';
 import { ownTypes } from './rules-language.js';
 import { declaresType } from './timeline-file.js';
 import {
@@ -625,9 +626,9 @@ export class TimelineTypeUndeclaredError extends Error {
 /** The `facts` and `rules` options at start: the bundle does not declare the type of the Host's pages of facts or rules, so every one would be refused. */
 export class FactsTypeUndeclaredError extends Error {
   readonly code = 'facts-type-undeclared';
-  constructor(type: string = FACTS_TYPE) {
-    super(`bundle-memory ${type} requires the bundle to declare the concept type "${type}" in a commit (types in meta/extraction-plan.md; ` +
-      `scripts/facts-by-subject.ts${type === FACTS_TYPE ? '' : ` with --${type}`} adds it, and the owner of the memory commits it); the Host does not start`);
+  constructor(type: string = FACTS_TYPE, why?: string) {
+    super(`bundle-memory ${type} requires the bundle to declare the concept type "${type}" in a commit (types in meta/extraction-plan.md), ` +
+      `and the Host could not add it${why ? `: ${why}` : ''}; the Host does not start`);
     this.name = 'FactsTypeUndeclaredError';
   }
 }
@@ -1460,10 +1461,15 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       if (this.config.nativeReview.v1TimelineFiles && timelineTypeFault(declared) !== null) throw new TimelineTypeUndeclaredError();
       if (this.config.facts) {
+        // What the options need in the bundle comes with the first start that has them on (facts-turn-on.ts).
+        let why: string | undefined;
+        try {
+          for (const line of turnOn(this.coordinator.store, ownTypes(this.config))) console.log(`[bundle-memory] ${line}`);
+        } catch (error) { why = (error as Error).message; }
         // A page is published from the last commit: a type that is only in the file would cost every row, and only a log would say so.
         let committed: string[] | null = null;
         try { committed = this.coordinator.store.declaredConceptTypes(true); } catch { /* as good as undeclared */ }
-        for (const type of ownTypes(this.config)) if (!committed?.includes(type)) throw new FactsTypeUndeclaredError(type);
+        for (const type of ownTypes(this.config)) if (!committed?.includes(type)) throw new FactsTypeUndeclaredError(type, why);
       }
       // Pages of an earlier trial build would be read by nothing, and nobody would know.
       let front: string | null = null;
