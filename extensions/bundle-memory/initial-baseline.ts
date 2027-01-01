@@ -51,6 +51,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
 import { digest, GIT_ID_RE, SHA256_RE } from './digests.js';
 import { BundleGitError, inventoryDifference, MEMORY_LEDGER, strayCoreFiles, type BundleStore, type CoreFileBytes } from './bundle-store.js';
+import { samePath } from './files.js';
 import { isPlainObject as isObject, memoryStateId, readStoredMemoryState, storedStateFault } from './strategy.js';
 import type { BundleGenerationRecord, PendingGeneration, PersistedBundleStrategyState } from './types.js';
 
@@ -413,7 +414,7 @@ class MainHistory {
       if (!isMissing(join(this.gitDir, name))) stop('refused', 'repository-busy', name);
     }
     const top = this.lines(['rev-parse', '--show-toplevel'])[0];
-    if (top !== realpathSync(this.bundle.rootPath)) stop('unavailable', 'git-unavailable');
+    if (top === undefined || !samePath(top, realpathSync(this.bundle.rootPath))) stop('unavailable', 'git-unavailable');
     const head = this.bundle.gitAnswer(['symbolic-ref', '-q', 'HEAD']);
     if (head.status === 1 && head.stderr === '') stop('refused', 'not-on-branch', 'detached');
     if (head.status !== 0) stop('unavailable', 'git-unavailable');
