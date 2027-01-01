@@ -495,7 +495,7 @@ describe('what each client is sent', () => {
     });
   });
 
-  test('the serving state and the agents\' models reach clients that hold health in the welcome, the serving state live too, and provider calls live', async () => {
+  test('the serving state and the agents\' models reach clients that hold health in the welcome, the serving state live too, and provider calls live, and any other client\'s welcome says its usage is withheld', async () => {
     hostStatus = { quiesced: false };
     const c = await everyone();
     const first = (conn: Connection) => conn.framesOf('welcome')[0]!;
@@ -503,6 +503,8 @@ describe('what each client is sent', () => {
     expect(first(c.dashboard).agents).toEqual([{ name: 'main', model: 'a-model' }]);
     expect(first(c.reader).hostMode).toBeUndefined();
     expect(first(c.reader).agents).toEqual([{ name: 'main', model: '' }]);
+    for (const conn of [c.operator, c.dashboard, c.everything]) expect(first(conn)).not.toHaveProperty('usageWithheld');
+    for (const conn of [c.reader, c.interior]) expect(first(conn).usageWithheld).toBe(true);
     hostStatus = { quiesced: true, drained: true };
     (host.module as unknown as { broadcastHostMode(): void }).broadcastHostMode();
     ledgerUpdate!({ calls: [{ model: 'a-model', costUsd: 0.01 }] });
