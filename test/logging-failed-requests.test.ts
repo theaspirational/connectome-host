@@ -15,6 +15,7 @@ import {
   OpenAIResponsesFormatter, rateLimitError, serverError,
 } from '@animalabs/membrane';
 import type { ProviderAdapter, ProviderRequest, ProviderResponse } from '@animalabs/membrane';
+import { CallLedger } from '../src/call-ledger.js';
 import { LoggingBedrockAdapter } from '../src/logging-bedrock-adapter.js';
 import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
 
@@ -188,6 +189,17 @@ for (const [name, make] of Object.entries(writers)) {
     });
   });
 }
+
+test('bedrock: a success kept with LLM_CALLS_FULL_PAYLOADS=1 restores in the call ledger with its usage, not as a cache miss', async () => {
+  process.env.LLM_CALLS_FULL_PAYLOADS = '1';
+  logPath = join(dir, 'llm-calls.zz.jsonl');
+  const { call } = writers.bedrock();
+  const request = ofLineage('a');
+  (request as { system: unknown }).system = [{ type: 'text', text: 'a', cache_control: { type: 'ephemeral' } }];
+  const usage = { input_tokens: 30, output_tokens: 2, cache_read_input_tokens: 1_000 };
+  await call('stream', request, { response: { ...response, raw: { stop_reason: 'end_turn', usage } } as unknown as ProviderResponse });
+  expect(new CallLedger({ dataDir: dir }).snapshot().rows).toMatchObject([{ verdict: 'HIT', tokens: { input: 30, output: 2, cacheRead: 1_000 } }]);
+});
 
 test('generic: where the Responses input has a developer item and `system` is left out, that item tells lineages apart, wherever it stands', async () => {
   const { call } = writers.generic();

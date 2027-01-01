@@ -10,4 +10,6 @@
   64 MiB a day; a request at or over 16 MiB by itself is recorded by size. Both
   writers record a cancelled call's request by hash and size only.
   `LLM_CALLS_FULL_PAYLOADS=1` still keeps the full request of every call, and
-  now does so on Bedrock too, where it had no effect.
+  now works on Bedrock too, where it had no effect: it keeps each call's
+  request and a success's raw response. A Bedrock call that fails before its
+  request is handed to the log still has none.

@@ -4,19 +4,22 @@
 // message/system sizes, and the stop sequences; the full raw request is
 // retained only on failures, as the Anthropic writer retains it
 // (logging-failed-requests.ts), or on every call with
-// LLM_CALLS_FULL_PAYLOADS=1. Responses log stop_reason, usage, and
-// content-block shape (type + size per block) on every call.
+// LLM_CALLS_FULL_PAYLOADS=1, which also keeps a success's raw response. (The
+// row of a call that fails before membrane's onRequest has no request.)
+// Responses log stop_reason, usage, and content-block shape (type + size per
+// block) on every call.
 //
 // Each line: { type: 'call'|'error', kind: 'complete'|'stream', timestamp,
-//   durationMs, requestSummary, response?, rawRequest?, requestSha256?,
-//   rawRequestOmitted?, error?, errorType?, httpStatus?, providerErrorCode?,
-//   retryable?, errorChars?, truncated? }
+//   durationMs, requestSummary, response?, rawRequest?, rawResponse?,
+//   requestSha256?, rawRequestOmitted?, error?, errorType?, httpStatus?,
+//   providerErrorCode?, retryable?, errorChars?, truncated? }
 // A failure's `error` is { name, message } with its text bounded, or a
 // non-Error's text. A record whose request or response couldn't be
 // summarized keeps only the head fields and, for a failure, the error
 // (summaryUnavailable: true). Every line, newline included, stays within the
 // shared 16 MiB UTF-8 cap: an oversized or unserializable record drops the
-// raw request first, then its summaries (`truncated` says what was dropped).
+// raw request first, then the raw response, then its summaries (`truncated`
+// says what was dropped).
 
 import { BedrockAdapter, cacheLineageKey } from '@animalabs/membrane';
 import type {
@@ -125,7 +128,9 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
       try {
         const requestSummary = summarizeRequest(request);
         if ('response' in outcome) {
-          record = { ...head, requestSummary, response: summarizeResponse(outcome.response), ...(this.fullPayloads ? { rawRequest } : {}) };
+          // The call ledger reads usage from `rawResponse` only, so a row with the request alone would restore as a cache miss.
+          const raw = this.fullPayloads ? { rawRequest, rawResponse: outcome.response.raw ?? null } : {};
+          record = { ...head, requestSummary, response: summarizeResponse(outcome.response), ...raw };
         } else {
           const kept = this.failedRequests.errorRequestFields(rawRequest, lineage, failureKind(errorFields), errorFields?.errorType === 'abort');
           remember = kept.remember;

@@ -416,7 +416,9 @@ queued.
   `max_output_tokens` as the second; and on
   a cancelled call only with
   `LLM_CALLS_FULL_PAYLOADS=1`, which keeps the request on every call.
-  Bedrock's keeps it on failures only, or on every call with that flag.
+  Bedrock's keeps it on failures only, or on every call with that flag, which
+  also keeps a success's raw response; the row of a call that fails before
+  membrane's `onRequest` has none.
 - **Ops alerts** (agent-framework) — compression quarantine, refusal streaks,
   inference exhaustion, context refusals, GC closes: an `ops:alert` trace
   (shown as banners in both UIs), a record in `logs/failures.log`, and a
