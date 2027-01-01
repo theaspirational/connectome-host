@@ -25,6 +25,13 @@ test("an armed restart's reason stays on its own line, whatever the agent wrote 
   expect(lines.some((line) => line.startsWith('A restart is armed since 2026-10-24T05:00:00.000Z: it happens once'))).toBe(true);
 });
 
+test("an armed restart's reason is shown without direction controls, and cut when long", () => {
+  const shown = (reason: string) => statusLines({ ...base, armedRestart: { since: '2026-10-24T05:00:00.000Z', by: null, reason } });
+  expect(shown('an \u202eedited\u2069 recipe')).toContain('Its reason: an edited recipe');
+  expect(shown('🙂'.repeat(500))).toContain(`Its reason: ${'🙂'.repeat(500)}`);
+  expect(shown('🙂'.repeat(501))).toContain(`Its reason: ${'🙂'.repeat(500)}…`);
+});
+
 const read: ReadCheck = {
   at: '2026-10-24T05:00:00.000Z', ok: true, candidate: '0.13.1', bunFloorUnmet: null, runningDeprecated: null,
   costs: [

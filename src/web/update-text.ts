@@ -372,8 +372,10 @@ function busyHostLines(hosts: HostQuiet[], scriptsEnd = 'which a stop ends'): st
 /** An armed lifecycle--restart, for a person: the agent's tools have their own words for it. */
 function armedRestartLines(armed: ArmedRestart | null): string[] {
   if (armed === null) return [];
-  // One line, so the agent's words can't pass for lines of the status.
-  const reason = armed.reason.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  // One line, in reading order and of bounded length, so the agent's words can't pass for lines of the status or bury
+  // the ones after them.
+  const points = [...armed.reason.replace(/\p{Bidi_Control}/gu, '').replace(/[\s\p{Cc}]+/gu, ' ').trim()];
+  const reason = points.length > 500 ? `${points.slice(0, 500).join('')}…` : points.join('');
   const past = 'To get past it: the agent\'s own lifecycle--restart with cancel: true, or an ordinary stop or restart of ' +
     'the host, which doesn\'t wait';
   return [

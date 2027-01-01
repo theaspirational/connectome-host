@@ -754,9 +754,9 @@ The agent's restart also waits while a recipe extension, here or on a fleet
 child, reports work under way, and so does its plain `lifecycle--restart`, for
 this host's extensions. There is no time limit. While it waits, `/update`,
 bare `connectome`, the Web UI's Health and the agent's own check name the
-extension and say since when, for a plain `lifecycle--restart` too, which they
-show for as long as it is armed.
-`headless.log` names it too (`waits for work reported by extension
+extension and say since when. They do the same for a plain
+`lifecycle--restart`, and show that restart for as long as it is armed, held or
+not. `headless.log` names it too (`waits for work reported by extension
 "…"`), again once an hour. A fleet child's extension is named in the child's own
 `headless.log` instead. If the extension hangs, the agent can cancel, or
 you can stop the host the ordinary way. For an update, the person's own Restart
