@@ -297,6 +297,25 @@ describe("the ledger's restore reads whole lines within the call logs' budget", 
     }
   });
 
+  test('of two files last changed at the same time, the one begun later is read first', () => {
+    // Which of the two a listing gives first depends on the file system, so each is made first once.
+    for (const fullFirst of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), 'call-ledger-budget-'));
+      try {
+        const full = join(dir, 'llm-calls.2026-10-30T10-00-00-000Z.jsonl');
+        const newest = join(dir, 'llm-calls.2026-10-30T11-00-00-000Z.jsonl');
+        for (const path of fullFirst ? [full, newest] : [newest, full]) {
+          writeFileSync(path, (path === full ? [0, 10, 20, 30, 40].map((s) => row(s, MAX_RECORD_BYTES)) : [row(100)]).join('\n') + '\n');
+          utimesSync(path, new Date(1_000_000), new Date(1_000_000));
+        }
+        const times = new CallLedger({ dataDir: dir, defaultTtl: '1h' }).snapshot().rows.map((r) => r.timestamp);
+        expect(times).toEqual([at(20), at(30), at(40), at(100)]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   test('calls that share a time keep the order their log holds them in', () => {
     const dir = mkdtempSync(join(tmpdir(), 'call-ledger-budget-'));
     try {

@@ -214,7 +214,8 @@ export class CallLedger {
       files = readdirSync(dataDir)
         .filter((name) => /^llm-calls\..*\.jsonl$/.test(name))
         .map((name) => join(dataDir, name))
-        .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs)
+        // Two files of a run can share an mtime. Their names sort as they were begun.
+        .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs || (a < b ? -1 : 1))
         .slice(-4);
     } catch {
       return;
