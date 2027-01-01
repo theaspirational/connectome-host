@@ -7,6 +7,9 @@ export const PROGRAMS: Record<string, string> = process.platform !== 'win32' ? {
 /** The machine's Python, whose standard library is all that the stand-ins for OKFy need. */
 export const PYTHON = process.platform !== 'win32' ? '/usr/bin/python3' : Bun.which('python') ?? 'python';
 
+/** What a process that was killed reports: Windows has no signals, and names none. */
+export const KILLED = process.platform !== 'win32' ? 'SIGKILL' : null;
+
 /** A program at `path` that is `command` with these arguments before its own. Windows runs no script by its first line: there it is a launcher as pip makes them, `path`.exe, which ends its Python with itself. */
 export function program(path: string, command: string, ...args: string[]): void {
   if (process.platform !== 'win32') {

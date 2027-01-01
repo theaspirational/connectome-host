@@ -1,7 +1,7 @@
 // The first start of Bundle Memory over the Chronicle of an agent whose memory was another strategy's. The store is one
 // that agent-framework 0.32.0, context-manager 0.24.2 (autobiographical) and Chronicle 0.5.1 wrote: 16 fictional turns,
 // two chunks and one summary.
-import { program } from './fixtures/programs.js';
+import { program, KILLED } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync } from 'node:fs';
@@ -21,7 +21,7 @@ type Row = [participant: string, content: Parameters<MessageStore['append']>[1]]
 /** The old store in a directory of its own, with `rows` stored after its last turn. */
 function oldStore(...rows: Row[]): string {
   const dir = mkdtempSync(join(process.cwd(), 'tmp-v1-host-'));
-  const tar = spawnSync('tar', ['-xzf', join(import.meta.dir, 'fixtures/autobiographical-chronicle-0.5.1.tgz'), '-C', dir], { encoding: 'utf8' });
+  const tar = spawnSync('tar', ['-xzf', 'autobiographical-chronicle-0.5.1.tgz', '-C', dir], { cwd: join(import.meta.dir, 'fixtures'), encoding: 'utf8' });
   expect([tar.status, tar.stderr]).toEqual([0, '']);
   if (rows.length > 0) {
     withStore(dir, (chronicle) => {
@@ -115,7 +115,7 @@ for (const cut of ['registered', 'written'] as const) {
   test(`a first start killed with its state ${cut}: the next one finds the same point`, async () => {
     const dir = oldStore();
     const child = spawnSync(process.execPath, [join(import.meta.dir, 'fixtures/v1-first-start.ts'), dir, cut], { encoding: 'utf8' });
-    expect(child.signal).toBe('SIGKILL');
+    expect(child.signal).toBe(KILLED);
     expect(withStore(dir, (store) => [store.listStates().some((s) => s.id === STATE), store.getStateJson(STATE) !== null]))
       .toEqual([true, cut === 'written']);
     const h = await v1Host({ reuseDir: dir });

@@ -195,7 +195,7 @@ def refs(attempt, commit, old, outcome):
 def files(commit, old):
     """What the commit changed, into the working tree and the index."""
     for path in filter(None, git("diff-tree", "-r", "-z", "--name-only", "--no-commit-id", old, commit).decode().split("\0")):
-        if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{path}"], capture_output=True).returncode:
+        if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}:{path}"], stdin=subprocess.DEVNULL, capture_output=True).returncode:
             (root / path).unlink(missing_ok=True)
         else:
             (root / path).parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,5 @@
 // Starts of the Host over a Chronicle whose first start was cut, or whose memory state is gone.
+import { KILLED } from './fixtures/programs.js';
 import { afterEach, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
@@ -22,7 +23,7 @@ for (const cut of ['registered', 'written'] as const) {
   test(`a first start killed with its memory state ${cut}: the next start begins as a first one, and the one after goes on from it`, async () => {
     const dir = mkdtempSync(join(process.cwd(), 'tmp-v1-host-'));
     const child = spawnSync(process.execPath, [join(import.meta.dir, 'fixtures/v1-first-start.ts'), dir, cut], { encoding: 'utf8' });
-    expect([child.signal, child.stderr]).toEqual(['SIGKILL', '']);
+    expect([child.signal, child.stderr]).toEqual([KILLED, '']);
     expect(withStore(dir, (store) => [store.listStates().some((s) => s.id === STATE), store.getStateJson(STATE) !== null]))
       .toEqual([true, cut === 'written']);
     const h = await v1Host({ reuseDir: dir });

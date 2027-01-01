@@ -112,7 +112,7 @@ def die():
 
 def log(variable, line):
     if variable in os.environ:
-        with open(os.environ[variable], "a") as out:
+        with open(os.environ[variable], "a", newline="\n") as out:
             out.write(line + "\n")
 
 
