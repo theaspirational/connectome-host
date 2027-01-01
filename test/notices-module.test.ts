@@ -948,6 +948,7 @@ describe('absent chat server', () => {
       expect(h.calls.n).toBe(after);
       expect(after).toBeLessThan(ENDLESS_CALLS);
       expect(h.timers).toEqual([]);
+      expect(jest.getTimerCount()).toBe(0);
       expect(h.module.episodeState()[0]!.pending.sort()).toEqual(['zulip:a', 'zulip:b']);
       expect(h.posts).toEqual([]);
     } finally {
