@@ -20,7 +20,7 @@ jobs:
         run: |
           mkdir ~/forks; mv .forks/* ~/forks/; rmdir .forks
           (cd ~/forks/context-manager && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
-          (cd ~/forks/agent-framework && npm install --no-package-lock --ignore-scripts --no-audit --no-fund && rm -rf node_modules/@animalabs/context-manager && cp -a ~/forks/context-manager node_modules/@animalabs/context-manager && npm run build)
+          (cd ~/forks/agent-framework && npm install --no-package-lock --ignore-scripts --no-audit --no-fund && rm -rf node_modules/@animalabs/context-manager && mkdir node_modules/@animalabs/context-manager && cp -a ~/forks/context-manager/package.json ~/forks/context-manager/dist node_modules/@animalabs/context-manager/ && npm run build)
           npm ci --ignore-scripts --no-audit --no-fund
           rm -rf node_modules/@animalabs/context-manager node_modules/@animalabs/agent-framework
           for p in agent-framework context-manager; do mkdir node_modules/@animalabs/$p; cp -a ~/forks/$p/package.json ~/forks/$p/dist ~/forks/$p/src node_modules/@animalabs/$p/; done
@@ -49,7 +49,7 @@ jobs:
         with: { node-version: '22.24.0' }
       - run: |
           (cd context-manager && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
-          cd agent-framework && npm install --no-package-lock --ignore-scripts --no-audit --no-fund && rm -rf node_modules/@animalabs/context-manager && cp -a ../context-manager node_modules/@animalabs/context-manager && npm run build && npm run pretest
+          cd agent-framework && npm install --no-package-lock --ignore-scripts --no-audit --no-fund && rm -rf node_modules/@animalabs/context-manager && mkdir node_modules/@animalabs/context-manager && cp -a ../context-manager/package.json ../context-manager/dist node_modules/@animalabs/context-manager/ && npm run build && npm run pretest
       - if: matrix.repo == 'context-manager'
         run: cd context-manager && npm test 2>&1 | grep -vE '^(ok|    ok|  ---|  duration|  \.\.\.|    ---)' | tail -300; exit ${PIPESTATUS[0]}
       - if: matrix.repo == 'agent-framework'
