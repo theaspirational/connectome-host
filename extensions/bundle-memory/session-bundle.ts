@@ -63,7 +63,7 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
     const { sha256 } = readDnaManifest(fs.realpathSync(stage));
     if (sha256 !== current.dnaSha256) throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
     syncTree(stage);
-    renamePath(stage, final);
+    renamePath(stage, final, fs.renameSync);
     syncFile(parent);
   } catch (err) {
     fs.rmSync(stage, { recursive: true, force: true });

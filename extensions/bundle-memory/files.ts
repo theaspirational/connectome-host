@@ -11,10 +11,10 @@ export function syncPath(path: string): void {
 }
 
 /** Rename; on Windows again, for some seconds, while another program has a file of it open. */
-export function renamePath(from: string, to: string): void {
+export function renamePath(from: string, to: string, rename: typeof renameSync = renameSync): void {
   for (let left = WINDOWS ? 100 : 0; ; left--) {
     try {
-      return renameSync(from, to);
+      return rename(from, to);
     } catch (error) {
       if (!left || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
