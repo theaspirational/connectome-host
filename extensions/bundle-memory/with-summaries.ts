@@ -104,6 +104,8 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
     this.fitToLimits();
     await this.memory.initialize(ctx);
     this.coordinator.bindStandingWindow(() => this.standingWindow());
+    // The agent's context gets its new head, as without a memory, and the memory's own window then ends the topic.
+    this.coordinator.endTopic = topic => this.memory.endTopic(topic, true);
     await super.initialize(this.under(ctx));
   }
 

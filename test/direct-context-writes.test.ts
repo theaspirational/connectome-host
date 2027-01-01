@@ -151,6 +151,14 @@ const ALLOWED: Array<{ file: string; call: string; count: number; why: string }>
       'alive (idleWithNoTurn, which counts a continuation or a retry on its way), with no await between: given its text, ' +
       'as the command is given, and for a bare /newtopic once the summary is written. Otherwise it stores nothing.',
   },
+  ...(['cm.addMessage', 'cm.presentRows'] as const).map((call) => ({
+    file: 'src/commands.ts',
+    call,
+    count: 1,
+    why: "/newtopic's text where an extension keeps the agent's memory (storeWords), stamped as the agent's own row and " +
+      'presented as it is stored. The extension asks for it once every row before it is settled to be of the old topic, with ' +
+      "no turn alive: in the same step in which it found that, or while its Review holds the agent's turns back.",
+  })),
   {
     file: 'src/modules/time-module.ts',
     call: 'ctx.addMessage (untargeted)',

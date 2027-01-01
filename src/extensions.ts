@@ -290,6 +290,30 @@ export interface BranchMemory {
   told(): string[];
 }
 
+/**
+ * An extension that writes the old topic into the agent's memory when `/newtopic` ends it. The Host asks it first, with the agent idle
+ * and no turn alive.
+ */
+export interface TopicMemory {
+  /**
+   * End the topic of `agentName`. Null, at once: it keeps no memory of that agent, and the Host goes on as without an extension.
+   * `words`: what was written after the command. The extension calls one of the other two at most, once, and at once (before it awaits
+   * anything), so that no turn is alive and every row after it is of the new topic:
+   * `store` puts the words into the conversation as the agent's own row; one that throws stored nothing.
+   * `reset`, where the agent's context is context-manager's, resets its head window as without an extension, with the words or the
+   * summary it writes; false where it couldn't. The Host tells the operator what came of it.
+   */
+  end(agentName: string, topic: { words?: string; store?: () => void; reset: () => Promise<boolean> }): Promise<TopicEnd> | null;
+}
+
+/** What became of the topic. */
+export interface TopicEnd {
+  /** Undefined: it has ended. Else why not, in a clause for the operator; it can quote the provider. */
+  failed?: string;
+  /** What else the operator is told, a sentence each. */
+  lines: string[];
+}
+
 export interface ExtensionApi {
   /** The memory that the session's entry names (SessionMemory); absent for the recipe's own. An extension is loaded anew for each session. */
   readonly sessionMemory?: string;
@@ -297,6 +321,8 @@ export interface ExtensionApi {
   registerSessionMemory(memory: SessionMemory): void;
   /** Let the memory have its say when a command moves the conversation (BranchMemory). One extension per recipe may register it. */
   registerBranchMemory(memory: BranchMemory): void;
+  /** Write the old topic into the memory when `/newtopic` ends it (TopicMemory). One extension per recipe may register it. */
+  registerTopicMemory(memory: TopicMemory): void;
   /** The host's private provider attempts, for a module that runs background
    *  rounds whose content must stay out of the host's logs. Calling it
    *  declares that the extension runs them: a host on a Codex subscription
@@ -381,6 +407,7 @@ export interface ExtensionRegistry {
   firstStartChecks: Array<() => string | null>;
   sessionMemory?: SessionMemory;
   branchMemory?: BranchMemory;
+  topicMemory?: TopicMemory;
   /** By ops alert kind; a `<kind>-clear` key where the renderer takes its clear too. */
   webNotices: Map<string, WebNoticeRenderer>;
   /** By path under `/ext/`; the page loads each one under `scripts/`. */
@@ -487,6 +514,10 @@ async function loadOneExtension(
     registerBranchMemory(branchMemory) {
       if (registry.branchMemory) throw new Error(`extension "${name}": another extension moves its memory with the conversation already`);
       registry.branchMemory = branchMemory;
+    },
+    registerTopicMemory(topicMemory) {
+      if (registry.topicMemory) throw new Error(`extension "${name}": another extension writes the old topic into its memory already`);
+      registry.topicMemory = topicMemory;
     },
     usePrivateProviderAttempts() {
       registry.privateProviderAttempts = true;

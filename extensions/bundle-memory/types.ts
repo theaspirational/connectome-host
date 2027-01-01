@@ -1896,6 +1896,11 @@ export interface PersistedBundleStrategyState {
   /** v1IdleReview.fold: the timeline page of the last Idle Review whose step 2 ran to its end, whether or not it folded that page. */
   v1Tidied?: string;
   /**
+   * The last row of the topic that `/newtopic` ended, saved before its Review starts. The credit that reaches exactly this row keeps no
+   * turns for the next window, also where the process ended between the Review's writes and that credit. Any credit drops it.
+   */
+  v1NewTopic?: Sequence;
+  /**
    * Owner edits adopted at startup through the recipe's ownerAdoption,
    * oldest first. Append-only audit; absent until the first adoption.
    */

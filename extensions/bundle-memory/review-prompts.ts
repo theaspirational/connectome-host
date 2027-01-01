@@ -583,6 +583,35 @@ const specs: Record<string, ReviewPromptSpec> = {
       'conversation above up to its last timeline record, and what came after that is reviewed later. Use the conversation only to get a fact right. Your candidates are what the host task list below asks for. If ' +
       'none of it needs a change now, reply with "no_change" and say why in "summary".',
   },
+  // A Review that /newtopic started (new-topic.ts). {record}: newTopicRecord where the pass is asked for a Timeline record, or nothing.
+  newTopic: {
+    text: 'The person you work for ended this topic with the command /newtopic: this Review closes it, and what comes next is about ' +
+      'something else. Your next window does not keep the last messages of this one.{record} Something still unfinished stays open: ' +
+      'write what it waits for.',
+    vars: ['record'],
+    required: ['{record}'],
+  },
+  newTopicRecord: {
+    text: ' Your timeline record is all that the next window shows of this topic, so a later question about it must find its way from there.',
+  },
+  // Where the record before this stretch was shown above, or there is none.
+  newTopicBefore: {
+    text: ' Where the topic began before this stretch, say in the record in a few words what the record before it holds of the topic.',
+  },
+  // Where an earlier Review of the same window left a record that has opened no window yet.
+  newTopicEarlier: {
+    text: 'An earlier Review read the first part of this same window, and its record is below. It was to open your next window, and yours ' +
+      'opens it instead. So this record covers more than your stretch: begin it with what the earlier one holds of this topic, ' +
+      'in a few words, and go on with your stretch.\n<earlier_record>\n{record}\n</earlier_record>',
+    vars: ['record'],
+    required: ['{record}'],
+  },
+  newTopicWords: {
+    text: 'With the command they wrote the words below. They belong to the conversation and open your next window word for word. ' +
+      'Where they say what to keep of this topic, follow them within the rules above.\n<words>\n{words}\n</words>',
+    vars: ['words'],
+    required: ['{words}'],
+  },
   // The record that step 1 has just written (or the last one, after a restart), where it is still open.
   idleFoldRecord: {
     text: 'The record of the last stretch you reviewed is {page}. Its facts are not in your notes yet: read it, carry them ' +

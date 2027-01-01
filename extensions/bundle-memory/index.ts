@@ -140,6 +140,9 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, resolved.facts === true),
     });
   }
+  api.registerTopicMemory?.({
+    end: (agentName, topic) => (agentName === coordinator.getAgentName() ? coordinator.endTopic?.(topic) ?? null : null),
+  });
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.
   for (const kind of [REVIEW_BUDGET_KIND, REVIEW_OVER_LIMIT_KIND]) {
     api.registerWebNotice(kind, (alert) => {

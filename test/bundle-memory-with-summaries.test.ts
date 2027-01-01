@@ -15,6 +15,7 @@ import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
 import { WITH_SUMMARIES } from '../extensions/bundle-memory/recipe-checks.js';
 import { BundleMemoryWithSummariesStrategy } from '../extensions/bundle-memory/with-summaries.js';
+import { createBranchState, handleCommand } from '../src/commands.js';
 import { emptyExtensionRegistry } from '../src/extensions.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from '../src/framework-agent-config.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
@@ -294,6 +295,54 @@ describe('an agent that must go on', () => {
     expect(await h.strategy.generateTransitionSummary(latest)).toContain('Answer');
     expect(systemOf(h.sent.at(-1)!.body)).toContain('Fictional DNA');
     expect(systemOf(h.sent.at(-1)!.body)).toContain('transition summary');
+  });
+
+  for (const [name, fails] of [['the head window starts anew, and the old topic is written into the memory', false], ['a Review that fails does not keep the new topic back', true]] as const) {
+    test(`/newtopic: ${name}`, async () => {
+      const h = await harness({ fail: (kind) => fails && kind === 'review' });
+      for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`), false);
+      const app = { framework: h.fw, agentName: AGENT, branchState: createBranchState(),
+        topicMemory: () => ({ end: (_name: string, topic: object) => h.coordinator.endTopic?.(topic) ?? null }) } as never;
+      const before = h.strategy.getState().reviewedThroughSequence;
+      const answer = (await handleCommand('/newtopic The harbor next.', app).asyncWork!).lines.map((l) => l.text);
+      expect(answer.slice(0, 2)).toEqual(['Topic reset. Transition summary:', 'The harbor next.']);
+      expect(answer).toHaveLength(3);
+      expect(answer[2]).toStartWith(fails ? 'The old topic was not written into memory: ' : 'The old topic is in memory.');
+      expect(answer.join(' ')).not.toMatch(/timeline|same window/iu);
+      expect(h.strategy.getState().reviewedThroughSequence > before).toBe(!fails);
+      const review = JSON.stringify(h.of('review')[0]!.messages);
+      expect(review).toContain('ended this topic with the command /newtopic');
+      expect(review).toContain('The harbor next.');
+      expect(review).not.toContain('Your timeline record is all');
+      const next = said(await h.turn('And then?', false));
+      expect(next).toContain('The harbor next.');
+      // Nothing of the conversation is gone: the memory's own window still waits for a Review of it.
+      expect(h.cm.getAllMessages().filter((m) => JSON.stringify(m.content).includes('Message-'))).toHaveLength(3);
+    });
+  }
+
+  test('/newtopic given twice, and a message meanwhile: one reset, and the message is of the new topic', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const h = await harness();
+    for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`), false);
+    const app = { framework: h.fw, agentName: AGENT, branchState: createBranchState(),
+      topicMemory: () => ({ end: (_name: string, topic: object) => h.coordinator.endTopic?.(topic) ?? null }) } as never;
+    // The Review waits before it opens.
+    const open = h.coordinator.privateMainRoundOpener!;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => { await gate; return open(...args); } });
+    const first = handleCommand('/newtopic The harbor next.', app).asyncWork!;
+    const second = (await handleCommand('/newtopic Something else.', app).asyncWork!).lines.map((l) => l.text);
+    expect(second).toEqual(['The old topic was not written into memory: another /newtopic is still at work.',
+      'The topic was not reset, and your words were not stored.']);
+    const asked = said(await h.turn('MEANWHILE?', false));
+    expect(asked).toContain('The harbor next.');
+    release();
+    expect((await first).lines.map((l) => l.text)[2]).toStartWith('The old topic is in memory.');
+    expect(JSON.stringify(h.of('review')[0]!.messages)).not.toContain('MEANWHILE?');
+    const rows = h.cm.getAllMessages().map((m) => JSON.stringify(m.content));
+    expect(rows.filter((r) => r.includes('Topic Transition'))).toHaveLength(1);
+    expect(rows.findIndex((r) => r.includes('Topic Transition'))).toBeLessThan(rows.findIndex((r) => r.includes('MEANWHILE?')));
   });
 });
 

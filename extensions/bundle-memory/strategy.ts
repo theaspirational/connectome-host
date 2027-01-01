@@ -91,9 +91,11 @@ import {
 } from './types.js';
 import { pastHardLimit, pauseStart, softLimitUnder } from './context-limits.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
+import { isTopicWords, notStartedText, topicEndedLines, topicGapLines, topicMovedLines, topicStaysLines, topicWordsOf, validNewTopic, type ReviewedTopic } from './new-topic.js';
+import type { EndedTopic, TopicEnd } from './host-api.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
-import { storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
+import { CLOCK_ROW_KIND, storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
 import type { BundleMemoryCoordinator, LateReviewRoute, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
@@ -172,6 +174,17 @@ import {
 import { RECORD_OVER_CEILING, RECORD_SOURCE_UNREAD, recordOnlyOpening, recordOnlyPrompt, writeMissingRecord } from './record-recovery.js';
 
 type ReviewMode = 'overflow' | 'native' | 'late';
+
+/** `/newtopic`: the pause before its Review asks again; how long it waits for turns that are alive; and how often it asks while an
+ *  assessment of the Host's own holds the slot, and after a start that came to nothing. */
+const TOPIC_START_POLL_MS = 50;
+const TOPIC_TURN_WAIT_MS = 600_000;
+const TOPIC_START_TRIES = 600;
+const TOPIC_DECLINED_TRIES = 3;
+/** gitPublication: a Review's writes went out and no answer came. The Host settles them (releasePublications), and credits the Review they prove. */
+const TOPIC_WRITES_UNSETTLED = 'it is not known yet whether the last writes of a Memory Review reached the memory. The Host finds that out by itself';
+/** What the operator is told of its writes, by the field of ReviewConfirmedWrites. */
+const TOPIC_WRITES: Readonly<Record<string, string>> = { notesCreated: 'new notes', notesUpdated: 'changed notes', coreCreated: 'new core pages', coreUpdated: 'changed core pages' };
 
 /** What an operator is told of a missing record (V1RecoveryStanding). */
 const V1_RECOVERY_SAID: Record<V1RecoveryStanding, string> = {
@@ -980,6 +993,8 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
     return 'Invalid stored v1 handoff wake record';
   if (!validV1Timeline(raw.v1Timeline))
     return 'Invalid stored v1 timeline record';
+  if (!validNewTopic(raw.v1NewTopic, currentSequence))
+    return 'Invalid stored end of a topic';
   if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
     return 'Invalid stored owner adoption record';
   if (!validConfirmedMain(raw.confirmedMain))
@@ -1027,6 +1042,7 @@ export function rebuildSideFields(raw: PersistedBundleStrategyState, currentSequ
   const { gen } = state.activeGeneration;
   mend('ownerAdoptions', (value) => validOwnerAdoptions(value, gen), rows(state.ownerAdoptions, (one) => validOwnerAdoptions(one, gen)));
   mend('confirmedMain', validConfirmedMain);
+  mend('v1NewTopic', (value) => validNewTopic(value, currentSequence));
   mend('v1Tidied', (value) => value === undefined || typeof value === 'string');
   return { state, rebuilt };
 }
@@ -1152,6 +1168,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private lastSelectionCause: string | undefined;
   /** The last committed request's cache keys (withCacheMarkers): in memory only, null before the first one. */
   private prevCacheKeys: string[] | null = null;
+  /** A `/newtopic` is at work (endTopic): the last row of the topic it ends. Until it is done the Host starts no Review or wake of its own. */
+  private endingTopic: { through: Sequence } | null = null;
   private activeReviewPromise: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null = null;
   private reconcilingWriteHold = false;
   private activeReviewMode: ReviewMode | null = null;
@@ -1512,6 +1530,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.bindOrdinaryRequestObserver((raw, normalized) => this.v1NoteOrdinaryRequest(raw, normalized));
     this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
     this.coordinator.onTurnEnded = tooLong => this.v1TurnEnded(tooLong);
+    this.coordinator.endTopic = topic => this.endTopic(topic);
     this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
     this.storageFault = false;
     if (publications) {
@@ -1564,6 +1583,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.bindOrdinaryRequestObserver(null);
     this.coordinator.bindTimelineReader(null);
     this.coordinator.onTurnEnded = null;
+    this.coordinator.endTopic = null;
     this.coordinator.bindHandoffWakeTaker(null);
   }
 
@@ -1627,7 +1647,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * a turn alive or a request waiting. Asked when the Host is to ask and again when the event is handled.
    */
   private v1HandoffWakeBusy(): boolean {
-    return this.activeReviewPromise !== null || this.admissionPressure !== null || this.storageFault ||
+    return this.activeReviewPromise !== null || this.endingTopic !== null || this.admissionPressure !== null || this.storageFault ||
       this.coordinator.isStopped() || this.coordinator.hasUnreconciledWrite() || this.coordinator.isWakeWaiting();
   }
 
@@ -2069,6 +2089,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       (this.config.nativeReview.pilotItinerary &&
         ((!assessingPilot && this.pilotReviewSpent) || !this.pilotReviewSend || this.pilotReviewAdmission?.() !== true)) ||
       this.activeReviewPromise !== null ||
+      (this.endingTopic !== null && !forced && !this.admissionPressure) ||
       this.coordinator.isReviewInFlight() ||
       this.detached ||
       this.storageFault ||
@@ -2135,10 +2156,12 @@ export class BundleMemoryStrategy implements ContextStrategy {
   /**
    * v1AutoStart: while a pressure episode stands, Review covers nothing after
    * its boundary B: the held incoming input (and anything stored after it)
-   * is never reviewed or credited by it. No episode: no limit.
+   * is never reviewed or credited by it. So it is with what came after a
+   * `/newtopic` that is at work. Neither: no limit.
    */
   private v1CreditLimit(): Sequence | undefined {
     const pressure = this.admissionPressure;
+    if (this.v1Auto && !pressure && this.endingTopic) return this.endingTopic.through;
     if (!this.v1Auto || !pressure || pressure.recompile || pressure.boundary === null) return undefined;
     return pressure.boundary;
   }
@@ -3167,7 +3190,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const cfg = this.config.nativeReview;
     const entry = cfg.v1LatestTimelineEntry && outcome.timelineEntry !== undefined;
     const text = entry ? outcome.timelineEntry : cfg.v1Handoff ? outcome.handoff : undefined;
-    const start = this.v1CarryStart(outcome.reviewedThroughSequence);
+    // `/newtopic`: the next window keeps nothing of the topic that ended here.
+    const start = this.state.v1NewTopic === outcome.reviewedThroughSequence ? null : this.v1CarryStart(outcome.reviewedThroughSequence);
     return {
       throughSequence: outcome.reviewedThroughSequence,
       ...(start !== null ? { startSequence: start } : {}),
@@ -4002,7 +4026,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * nothing was begun; `busy` when a competing assessment holds the slot.
    */
   private async startNativeReview(ctx: StrategyContext, forced: boolean, pressureRecovery = false,
-                                  forcedTrigger: 'manual' | 'context-full' = 'manual'): Promise<
+                                  forcedTrigger: 'manual' | 'context-full' = 'manual',
+                                  topic?: ReviewedTopic & { begun: () => void }): Promise<
     { started: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null; busy?: true }
   > {
     const owner = this.reserveNativeAssessment();
@@ -4032,10 +4057,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
       // Step 2 works from the record of step 1, so that one is asked for whether or not v1Handoff opens a window with it.
       const instructions = this.config.nativeReview.v1TimelineHandoffInstructions;
-      const pass: NativeReviewPassOptions = !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
+      const pass: NativeReviewPassOptions = topic ? this.v1EndsTopic(native.pass, topic) : !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
         : { ...native.pass, recordOnly: true, handoff: true, handoffRecord: true, ...(instructions !== undefined ? { handoffInstructions: instructions } : {}) };
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
-        reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
+        reason ? () => this.announceAutoStart(reason) : topic?.begun, pressureRecovery, trigger);
       // Every automatically started pass that is credited (its credit
       // committed) is announced as finished, as its start was. A pressure
       // recovery pass is announced when its episode settles instead.
@@ -4173,7 +4198,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const pressureView = pressureThrough !== undefined;
     if (pressureView) {
       view = this.planV1PressureView(ctx, gate, pressureThrough);
-      if (!view) return { due: false };
+      if (!view) {
+        if (this.endingTopic) record({ due: false, reason: 'not-eligible' });
+        return { due: false };
+      }
     }
 
     // v1 window: pin the version of the span the ordinary request is about to
@@ -6548,6 +6576,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           ...(move ? { v1WindowMove: move } : {}),
           ...(base.v1HandoffWake != null ? { v1HandoffWake: null } : {}),
           ...this.v1RecordsAtCredit(base, outcome, move?.handoff),
+          v1NewTopic: undefined,
         }, this.v1TimelineCredit(base, outcome));
         credited.push({ fromSequence: from, throughSequence: through });
         if (move) boundary = through;
@@ -7453,6 +7482,217 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.executeReviewPass('overflow', ctx, undefined, undefined, undefined, undefined, false, trigger);
   }
 
+  /**
+   * `/newtopic` (new-topic.ts): review the old topic at once and let the next window open after it, with none of its turns. Called with
+   * the agent idle. The topic ends at the row that is last now: what is stored from here on, the command's words first, is of the new
+   * one, also where a turn answers it in the old window before the Review begins. A Review that runs already is waited for; if it took
+   * everything, no second one is paid for. Never throws.
+   * `besideSummaries`: the agent's context is context-manager's, so that is reset first (EndedTopic.reset), whether or not a Review can run.
+   */
+  async endTopic(topic: EndedTopic, besideSummaries = false): Promise<TopicEnd> {
+    let words = topic.words?.trim() || undefined;
+    let stored = false;
+    const stays = (failed: string, unsettled = false): TopicEnd =>
+      ({ failed: failed.slice(0, 400).replace(/[.\s]+$/, '') + '.', lines: besideSummaries ? [] : topicStaysLines(words === undefined ? null : stored, unsettled) });
+    if (this.endingTopic) {
+      const end = stays('another /newtopic is still at work');
+      return besideSummaries ? { ...end, lines: [`The topic was not reset${words !== undefined ? ', and your words were not stored' : ''}.`] } : end;
+    }
+    const refusal = this.topicRefusal();
+    if (refusal !== null && !besideSummaries) return stays(refusal);
+    try {
+      const { branch } = this;
+      const { anchor } = this.state;
+      const last = this.v1TopicEnd(besideSummaries);
+      const { through } = last;
+      this.endingTopic = { through };
+      if (besideSummaries) {
+        if (!await topic.reset?.()) return { lines: [] };
+        if (refusal !== null) return stays(refusal);
+      } else {
+        if (words !== undefined && topic.store) {
+          topic.store();
+          stored = true;
+          // On the disk before the Review, which can take minutes.
+          this.store!.sync();
+        }
+        words ??= last.words;
+        stored = words !== undefined;
+      }
+      const ended = (what: Parameters<typeof topicEndedLines>[0], record: boolean, writes?: string): TopicEnd => {
+        const lines = topicEndedLines(what, { record, words: stored }, writes);
+        return { lines: besideSummaries ? lines.slice(0, 1) : lines };
+      };
+      const pause = (): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, TOPIC_START_POLL_MS));
+      let waited: number | undefined;
+      for (let starts = 0, declined = 0, looked = false; ;) {
+        while (this.activeReviewPromise) await this.activeReviewPromise;
+        if (this.detached) return stays('the host is stopping');
+        if (this.branch !== branch) {
+          return { ...stays('the conversation moved to another branch meanwhile'),
+            lines: besideSummaries ? [] : topicMovedLines(words !== undefined) };
+        }
+        const ctx = this.lastStrategyCtx;
+        const refused = this.topicRefusal();
+        if (refused !== null || !ctx) return stays(refused ?? notStartedText(undefined));
+        // A message that came before the Review holds the turns is answered in the old window, or its turn waits for a full one's Review.
+        if (this.coordinator.isTurnActiveOrParked() || this.admissionPressure) {
+          waited ??= performance.now();
+          if (performance.now() - waited > TOPIC_TURN_WAIT_MS) return stays('the agent has been at work the whole time since. Run the command once it has ended');
+          await pause();
+          continue;
+        }
+        waited = undefined;
+        // What already stands against a write stops it here, before a Review is paid for. After that the Host looks in its own time.
+        if (this.coordinator.publications && (!looked || this.publicationLookDue())) {
+          if (looked) await pause();
+          looked = true;
+          await this.releasePublications();
+          continue;
+        }
+        const settled = this.v1LetKeptTurnsGo(ctx, through);
+        if (settled?.what === 'moved-on' && (this.state.v1Gaps ?? []).some((gap) => gap.throughSequence >= anchor && gap.fromSequence <= through)) {
+          return { failed: 'the window was full first, and the Memory Review that makes room did not succeed.', lines: besideSummaries ? [] : topicGapLines() };
+        }
+        if (settled) return ended(settled.what, settled.record);
+        const halted = this.coordinator.getUnreconciledWrite();
+        if (halted) return stays(this.coordinator.publications ? TOPIC_WRITES_UNSETTLED : `writes to the memory are stopped: ${this.reviewStopText(halted)}`);
+        const assessed = this.lastNativeAssessment;
+        let begun = false;
+        const native = await this.startNativeReview(ctx, true, false, 'manual', { ...(words !== undefined ? { words } : {}), begun: () => { begun = true; } });
+        if (!native.started) {
+          // An assessment of the Host's own holds the slot for a moment, and may start a Review; or a message came just now.
+          const passing = native.busy || this.activeReviewPromise !== null || this.coordinator.isTurnActiveOrParked();
+          const code = this.lastNativeAssessment === assessed ? undefined : this.lastNativeAssessment?.reason;
+          if (passing ? ++starts <= TOPIC_START_TRIES : (code === undefined || code === 'shared-round-declined') && ++declined < TOPIC_DECLINED_TRIES) {
+            await pause();
+            continue;
+          }
+          return stays(notStartedText(native.busy ? undefined : code));
+        }
+        const outcome = await native.started;
+        if (!outcome.ok && outcome.writeOutcome === 'unknown') return this.coordinator.publications ? stays(TOPIC_WRITES_UNSETTLED, true) : stays(outcome.reason);
+        if (!outcome.ok) {
+          // One that a stop ended was not refused: where nobody writes before the next Review, that one still ends the topic (select).
+          if (outcome.withdrawn !== true) this.v1TopicGoesOn();
+          return stays(begun ? outcome.reason : `a Memory Review cannot start now: ${outcome.reason}`);
+        }
+        // The Review's own page is the record, not a note.
+        const pages = (outcome.confirmedPaths ?? []).filter((one) => one.mode === 'create' && one.path.startsWith(TIMELINE_NAMESPACE)).length;
+        const writes = Object.entries(outcome.confirmedWrites ?? {}).flatMap(([what, all]) => {
+          const count = what === 'notesCreated' ? all - pages : all;
+          return TOPIC_WRITES[what] && count > 0 ? [`${TOPIC_WRITES[what]}: ${count}`] : [];
+        }).join(', ');
+        return ended('reviewed', this.config.nativeReview.v1Handoff === true && (outcome.handoff ?? outcome.timelineEntry) !== undefined, writes);
+      }
+    } catch (err) {
+      return stays(String(err));
+    } finally {
+      this.endingTopic = null;
+    }
+  }
+
+  /** Why no `/newtopic` can end a topic now, whatever was said, or null. */
+  private topicRefusal(): string | null {
+    if (!this.v1Auto || this.config.nativeReview.pilotItinerary) return 'this needs nativeReview.v1Window and v1AutoStart in the recipe';
+    if (this.detached || this.coordinator.isStopped()) return 'the host is stopping';
+    if (this.storageFault || !this.store || !this.lastStrategyCtx?.membrane) return notStartedText(undefined);
+    if (this.admissionPressure?.stop !== undefined || (this.admissionPressure && !this.endingTopic)) {
+      return 'the window is full, and the Memory Review that makes room comes first. Write a message, and it starts';
+    }
+    return null;
+  }
+
+  /**
+   * Where a topic that `/newtopic` ends now ends: at the last row. The words of an earlier `/newtopic` that nobody answered yet (its
+   * Review failed, or the command is given again) are of the new topic as the ones given now are, so it then ends before them.
+   */
+  private v1TopicEnd(summaries: boolean): { through: Sequence; words?: string } {
+    const rows = this.v1Rows([...this.lastStrategyCtx?.messageStore.getAll() ?? []]);
+    let first = rows.length;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (isTopicWords(rows[i]!)) first = i;
+      else if (!this.v1HostNote(rows[i]!)) break;
+    }
+    const words = summaries ? [] : rows.slice(first).filter(isTopicWords).map(topicWordsOf);
+    return { through: rows[first - 1]?.sequence ?? 0, ...(words.length > 0 ? { words: words.join('\n\n') } : {}) };
+  }
+
+  /** A note of the Host or the framework, or a clock row: nobody said anything with it. */
+  private v1HostNote(row: StoredMessage): boolean {
+    const meta = row.metadata as { system?: unknown; kind?: unknown; hostNote?: unknown } | undefined;
+    return row.participant !== this.coordinator.getAgentName() &&
+      (meta?.system === true || meta?.kind === CLOCK_ROW_KIND || meta?.hostNote !== undefined);
+  }
+
+  /** The pass that ends a topic: told so, and asked for no wake. Where it ends is saved first (PersistedBundleStrategyState.v1NewTopic). */
+  private v1EndsTopic(pass: NativeReviewPassOptions, { words }: ReviewedTopic): NativeReviewPassOptions {
+    const through = pass.openedSpan?.throughSequence;
+    if (through !== undefined) {
+      try {
+        this.v1SaveTopic({ v1NewTopic: through });
+      } catch (err) {
+        pass.hold?.release();
+        throw err;
+      }
+    }
+    // A Review of this same window went before, and its record still waits to open the next one: this one's opens it instead.
+    const { v1WindowMove: owed, anchor } = this.state;
+    const earlier = owed && owed.throughSequence >= anchor ? owed.handoff : undefined;
+    return { ...pass, needWake: false, newTopic: { ...(words !== undefined ? { words } : {}), ...(earlier !== undefined ? { earlier } : {}) } };
+  }
+
+  /** The Review of the topic failed and wrote nothing that can still arrive: a later one that ends at the same row keeps turns as ever. */
+  private v1TopicGoesOn(): void {
+    if (this.state.v1NewTopic === undefined || this.detached) return;
+    try {
+      this.v1SaveTopic({ v1NewTopic: undefined });
+    } catch (err) {
+      console.warn('[bundle-memory] that /newtopic ended no topic could not be stored:', err);
+    }
+  }
+
+  private v1SaveTopic(change: Partial<PersistedBundleStrategyState>): void {
+    const prev = this.state;
+    this.state = { ...prev, ...change };
+    try {
+      this.persistState();
+      this.store!.sync();
+    } catch (err) {
+      this.state = prev;
+      throw err;
+    }
+  }
+
+  /**
+   * `/newtopic` where no row through `through`, the old topic's last, waits for a Review, the Host's own rows aside: its turns that the
+   * next window was to keep, or that this one opened with, are let go, and the record that covers them opens the next one. Rows after
+   * it stay, also where a Review has read them meanwhile. Null: there is something to review.
+   */
+  private v1LetKeptTurnsGo(ctx: StrategyContext, through: Sequence): { what: 'kept-turns' | 'nothing-new' | 'moved-on'; record: boolean } | null {
+    const { rows, units, kind } = this.v1TurnUnits(ctx.messageStore);
+    const prev = this.state;
+    if (units.some((unit, i) => unit.endSeq > prev.reviewedThroughSequence && unit.startSeq <= through && kind(i) !== 'aside' &&
+        !rows.slice(unit.startIdx, unit.endIdx + 1).every((row) => this.v1HostNote(row)))) return null;
+    const { v1WindowMove: owed, v1Handoff: opening, v1CarriedThrough: kept } = prev;
+    const opened = opening != null && opening.anchor === prev.anchor ? opening : undefined;
+    // The window has moved past the topic meanwhile.
+    if (prev.anchor > through) return { what: through > 0 ? 'moved-on' : 'nothing-new', record: opened !== undefined };
+    let move: PersistedV1WindowMove;
+    if (owed && owed.throughSequence >= prev.anchor) {
+      move = owed;
+    } else if (kept !== undefined) {
+      move = { throughSequence: kept, ...(opened ? { handoff: opened.text,
+        ...(opened.asOfBoundary === true ? { asOfBoundary: true as const } : {}), ...(opened.entry === true ? { entry: true as const } : {}) } : {}) };
+    } else return { what: 'nothing-new', record: false };
+    const { startSequence, ...rest } = move;
+    const start = startSequence !== undefined && startSequence > through ? startSequence
+      : move.throughSequence > through ? units.find((unit) => unit.startSeq > through)?.startSeq : undefined;
+    this.v1SaveTopic({ v1WindowMove: { ...rest, ...(start !== undefined ? { startSequence: start } : {}) }, v1HandoffWake: null });
+    this.v1WindowBoundary = move.throughSequence;
+    return { what: 'kept-turns', record: move.handoff !== undefined };
+  }
+
   getLastNativeAssessment(): NativeReviewAssessment | null {
     return this.lastNativeAssessment;
   }
@@ -7990,8 +8230,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // nativeReview.v1Handoff: the pass's handoff rides with the move, for the window that move opens.
         ...(v1 && this.v1Auto ? { v1WindowMove: move, ...this.v1RecordsAtCredit(prevState, outcome, move.handoff) } : {}),
         // nativeReview.v1HandoffWake: the wake of that move is owed by the same write.
-        ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
+        ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto && !native?.newTopic, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
           yields),
+        v1NewTopic: undefined,
       }, this.v1TimelineCredit(prevState, outcome));
       try {
         this.persistState();
@@ -8141,6 +8382,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * strategy with work) and for the start.
    */
   private v1LateDue(ctx: StrategyContext): V1LateTarget | null {
+    if (this.endingTopic) return null;
     const cfg = this.config.nativeReview;
     const background = cfg.v1GapReview === true && cfg.v1Timeline === true;
     if ((!background && !this.v1Continuous) ) return null;
@@ -8248,6 +8490,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * it ran to its end (v1Tidied). Not while an ordinary turn is alive or held; whether there is work, startV1Tidy asks the bundle.
    */
   private v1TidyDue(ctx: StrategyContext): boolean {
+    if (this.endingTopic) return false;
     if (!this.v1Tidies || this.v1Tidy === null) return false;
     if (this.activeReviewPromise || this.nativeAssessmentOwner || this.detached || this.storageFault || !this.store || !ctx.membrane) return false;
     if (this.coordinator.isStopped() || this.coordinator.isHostQuiesced() || this.coordinator.hasUnreconciledWrite() ||
@@ -9396,6 +9639,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (!dryRun) {
       this.lastUsableBudget = usableBudget;
       this.lastActivityAt = this.now();
+      // The conversation goes on after a /newtopic that ended nothing. Unless its writes may have arrived: then their credit ends the topic.
+      if (this.state.v1NewTopic !== undefined && !this.endingTopic && !this.activeReviewPromise && !this.coordinator.hasUnreconciledWrite()) {
+        this.state = { ...this.state, v1NewTopic: undefined };
+      }
     }
     const limitNow = this.v1PastState() === 'going' ? this.admissionPressure?.limit ?? this.coordinator.getConfiguredContextLimitTokens() : null;
     const past = limitNow === null ? null : pastHardLimit(this.coordinator.contextLimits, limitNow);
