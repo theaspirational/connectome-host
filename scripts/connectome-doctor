@@ -402,7 +402,8 @@ if data_dir_why is not None:
 try:
     llm_files = sorted(
         (f for f in (os.listdir(data_dir) if data_dir_why is None else []) if f.startswith("llm-calls.")),
-        key=lambda f: os.path.getmtime(os.path.join(data_dir, f)),
+        # Two files of a run can share an mtime. Their names sort as they were begun.
+        key=lambda f: (os.path.getmtime(os.path.join(data_dir, f)), f),
     )
     if llm_files:
         newest = os.path.join(data_dir, llm_files[-1])

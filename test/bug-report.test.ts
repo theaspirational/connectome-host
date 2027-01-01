@@ -680,6 +680,37 @@ describe('what the report says about itself', () => {
     }
   });
 
+  test("an older file of the call log that can't be read leaves the newer ones' calls counted, and the report says the counts may be incomplete", () => {
+    const dir = scratch();
+    try {
+      const paths = ['20', '30', '40'].map((minute) => join(dir, `llm-calls.2026-10-11T23-${minute}-00-000Z.jsonl`));
+      const record = (status: number) => `${JSON.stringify({
+        kind: 'stream', type: 'error', timestamp: '2026-10-11T23:40:00.000Z', durationMs: 900, httpStatus: status, errorType: 'server',
+      })}\n`;
+      mkdirSync(paths[0]!);
+      writeFileSync(paths[1]!, record(500));
+      writeFileSync(paths[2]!, record(529));
+      setCallLog({ paths });
+      const report = () => {
+        const facts = gatherBugReportFacts({ now: NOW, mode: 'batch', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined });
+        return [facts.providerCalls!, formatBugReport('x', facts).report, formatBugReport('x', facts, 'brief').report] as const;
+      };
+      const [calls, ...texts] = report();
+      expect(calls).toMatchObject({ calls: 2, failed: 2, truncated: false, readable: true, olderUnread: true });
+      expect(calls.recent.map((f) => f.status)).toEqual([529, 500]);
+      for (const text of texts) {
+        expect(text).toContain("Provider calls, last hour: 2, 2 failed\n  (an older file of this process's call log couldn't be read, so the counts may be incomplete)\n");
+      }
+      rmSync(paths[0]!, { recursive: true });
+      const [all, text] = report();
+      expect(all).toMatchObject({ calls: 2, olderUnread: false });
+      expect(text).not.toContain('may be incomplete');
+    } finally {
+      setCallLog({ paths: [] });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a call log longer than the budget is read in part, and the report names the limit', () => {
     const dir = scratch();
     try {

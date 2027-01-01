@@ -873,6 +873,18 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s inference stage', () => {
     expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 25)} .* stop=end_turn$`, 'm'));
   });
 
+  test('of two files last changed at the same time, the one begun later is the newest', async () => {
+    // Which of the two a listing gives first depends on the file system, so each is made first once.
+    for (const fullFirst of [true, false]) {
+      const at = await install({ listens: true, mainPidNow: '0' });
+      const full = [at.started + 1, [row(at.now - 25, 'stream')], true] as const;
+      const newest = [at.started + 45, [JSON.stringify({ timestamp: new Date((at.now - 5) * 1000).toISOString(), kind: 'stream', type: 'error', error: 'overloaded' })]] as const;
+      callLog(at, ...(fullFirst ? [full, newest] : [newest, full]) as [number, string[], boolean?][]);
+      for (const [s] of [full, newest]) utimesSync(join(at.work, 'data', began(s)), at.now - 1, at.now - 1);
+      expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 5)} .*err=overloaded`, 'm'));
+    }
+  });
+
   test('a full file from before the unit\'s latest start isn\'t read, since it can be an earlier run\'s, and the newest isn\'t said to begin its run', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     callLog(at, [at.started - 900, [row(at.now - 600, 'stream')], true], [at.started - 400, [row(at.now - 300, 'complete')]]);

@@ -206,7 +206,10 @@ export interface ProviderCallSummary {
   omitted: number;
   skipped: number;
   truncated: boolean;
+  /** The newest file was read. */
   readable: boolean;
+  /** An older file wasn't, so calls can be missing from the counts. */
+  olderUnread: boolean;
 }
 
 export interface HostErrorShape {
@@ -415,7 +418,7 @@ export function summarizeProviderCalls(
   lines: readonly string[],
   now: Date,
   opts: { recentMax?: number; fallbackProvider?: string | null } = {},
-): Omit<ProviderCallSummary, 'truncated' | 'readable'> {
+): Omit<ProviderCallSummary, 'truncated' | 'readable' | 'olderUnread'> {
   const recentMax = opts.recentMax ?? 50;
   const since = now.getTime() - 60 * 60 * 1000;
   let calls = 0;
@@ -677,6 +680,7 @@ export function formatBugReport(text: string, facts: BugReportFacts, detail: Det
   } else {
     lines.push(`Provider calls, last hour: ${pc.calls}, ${pc.failed} failed`);
     if (pc.truncated) lines.push(`  (only the call log's last ${CALL_LOG_READ_BUDGET >> 20} MiB were read)`);
+    if (pc.olderUnread) lines.push('  (an older file of this process\'s call log couldn\'t be read, so the counts may be incomplete)');
     if (pc.skipped > 0) lines.push(`  (${pc.skipped} records couldn't be read)`);
     if (detail === 'full') {
       const shown = pc.recent.slice(0, FULL_LIST);
@@ -868,23 +872,25 @@ export function gatherBugReportFacts(opts: GatherOptions): BugReportFacts {
   if (callLogs.length > 0) {
     const newestFirst: string[] = [];
     let truncated = false;
-    let readable = true;
+    let readable = false;
+    let olderUnread = false;
     try {
       let budget = CALL_LOG_READ_BUDGET;
       for (const path of callLogs.reverse()) {
         const read = readLinesFromEnd(path, budget, (line) => { newestFirst.push(line); });
+        readable = true;
         budget -= read.bytes;
         truncated = read.truncated;
         if (truncated) break;
       }
     } catch {
-      newestFirst.length = 0;
-      readable = false;
+      if (readable) olderUnread = true;
+      else newestFirst.length = 0;
     }
     const summary = summarizeProviderCalls(newestFirst.reverse(), now, {
       fallbackProvider: setup.provider === 'anthropic' || setup.provider === 'bedrock' ? setup.provider : null,
     });
-    providerCalls = { ...summary, truncated, readable };
+    providerCalls = { ...summary, truncated, readable, olderUnread };
   }
   const errorLogName = opts.mode === 'tui' ? 'tui-error.log'
     : opts.mode === 'headless' ? 'headless.log'
