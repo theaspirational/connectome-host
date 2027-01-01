@@ -10,7 +10,7 @@
 // plan is refused instead of published. Nothing is lost or held, but its Review is not credited and not run again by itself.
 //
 // A "Host start" is a fresh coordinator and strategy over the reopened store.
-import { PROGRAMS, PYTHON, program } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
