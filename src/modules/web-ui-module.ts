@@ -1249,7 +1249,7 @@ export class WebUiModule implements Module {
       // No challenge: the page asks again and again, and the browser would raise its password prompt each time.
       return new Response('Unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
     }
-    if (extension) return basicOk ? this.serveExtension(req, url) : this.unauthorized();
+    if (extension) return !basicOk ? this.unauthorized() : sharedServer!.refusing ? Response.json({ error: STOPPING }, { status: 503 }) : this.serveExtension(req, url);
     const isStatic = !url.pathname.startsWith('/debug/')
       && url.pathname !== '/curve'
       && url.pathname !== '/healthz'
