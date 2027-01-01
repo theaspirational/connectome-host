@@ -257,6 +257,8 @@ export class FleetModule implements Module {
   private autoStartLaunched = false;
   private launchingAutoStart = new Map<string, { recorded: Promise<void>; end: () => void }>();
   private detachMode = false;
+  /** Ends each fleet--await still waiting, for a stop that leaves its children running. */
+  private readonly endAwaits = new Set<() => void>();
   private readonly restartFlapWindowMs = 60_000;
   private readonly monotonic: () => number;
   private readonly reopenWindowMs = 30_000;
@@ -848,6 +850,7 @@ export class FleetModule implements Module {
         try { c.socket?.destroy(); } catch { }
         c.socket = null;
       }
+      for (const end of [...this.endAwaits]) end();
     } else {
       const owned = [...this.children.values()].filter(child => child.process || child.adopted);
       const results = await Promise.allSettled(owned.map(child => this.killChild(child)));
@@ -1951,6 +1954,16 @@ export class FleetModule implements Module {
       };
     }
 
+    const hostLeaves = (): ToolResult => ({
+      success: false,
+      isError: true,
+      error:
+        `fleet--await ended without its answer: this host is shutting down and leaves its running children for the ` +
+        `next host to adopt, so there is nothing to retry here. Idle: ${listed([...done])}. Not yet idle: ` +
+        `${listed(names.filter((n) => !done.has(n)))}.`,
+    });
+    if (this.stopping && this.detachMode) return hostLeaves();
+
     return new Promise<ToolResult>((resolve) => {
       const unsubs: Array<() => void> = [];
       let finished = false;
@@ -1958,11 +1971,18 @@ export class FleetModule implements Module {
       const finish = (result: ToolResult): void => {
         if (finished) return;
         finished = true;
+        this.endAwaits.delete(endForStop);
         for (const u of unsubs) u();
         clearTimeout(timeoutHandle);
         clearInterval(crashPoll);
         resolve(result);
       };
+
+      const endForStop = (): void => {
+        reread();
+        finish(hostLeaves());
+      };
+      this.endAwaits.add(endForStop);
 
       const settle = (): boolean => {
         reread();
@@ -2262,7 +2282,13 @@ export class FleetModule implements Module {
     checked?: { pid: number | null; readyMs: number; events: string[] },
   ): Promise<void> {
     if (!checked) {
-      this.attach(child, await this.openSocket(child.socketPath));
+      const socket = await this.openSocket(child.socketPath);
+      if (this.stopping && this.detachMode) {
+        // stop() has already dropped the children's sockets: one taken now would hold this process open.
+        socket.destroy();
+        throw new Error('this host began shutting down before it connected to the child');
+      }
+      this.attach(child, socket);
       return;
     }
     this.takeChecked(child, await this.openChecked(child.socketPath, checked.pid, checked.readyMs), checked.events);

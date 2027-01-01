@@ -1227,6 +1227,88 @@ describe('FleetModule lifecycle: every launch answers to stop, kill and newer la
     }
   });
 
+  test('a detaching stop ends each fleet--await still waiting, whether its child is ready or still starting', async () => {
+    for (const ready of [false, true]) {
+      const { fleet, input } = fixture({ ready }, { readyTimeoutMs: 300 });
+      const launch = internal(fleet).handleLaunch(input, { viaAutoStart: true });
+      await until(() => fleet.getChildren().get('leaf')?.socket != null, 'launch connected');
+      if (ready) await launch;
+      const pid = fleet.getChildren().get('leaf')!.pid!;
+      const awaiting = () => fleet.handleToolCall({ id: 'await', name: 'await', input: { names: ['leaf'], timeoutMs: 3_000 } });
+      const ended = {
+        success: false, isError: true,
+        error: 'fleet--await ended without its answer: this host is shutting down and leaves its running children for ' +
+          "the next host to adopt, so there is nothing to retry here. Idle: none. Not yet idle: 'leaf'.",
+      };
+      try {
+        const waiting = awaiting();
+        fleet.setDetachMode(true);
+        await fleet.stop();
+        expect(await waiting, `ready: ${ready}`).toEqual(ended);
+        if (!ready) expect(await awaiting()).toEqual(ended);
+        expect(isAlive(pid)).toBe(true);
+        await launch;
+      } finally {
+        fleet.setDetachMode(false);
+        try { process.kill(pid, 'SIGKILL'); } catch { }
+      }
+    }
+  });
+
+  test('a launch that connects only after a detaching stop keeps no connection, and leaves the child running', async () => {
+    const { fleet, input } = fixture();
+    const launch = internal(fleet).handleLaunch(input, { viaAutoStart: true });
+    await until(() => fleet.getChildren().get('leaf')?.process != null, 'child spawned');
+    const child = fleet.getChildren().get('leaf')!;
+    expect(child.socket).toBeNull();
+    try {
+      fleet.setDetachMode(true);
+      await fleet.stop();
+      expect((await launch).error).toBe(
+        "Child 'leaf' didn't start (launch failed: this host began shutting down before it connected to the child): " +
+        'this host is shutting down and leaves it running for the next host to adopt, so there is nothing to retry here.',
+      );
+      expect(child.socket).toBeNull();
+      expect(isAlive(child.pid!)).toBe(true);
+    } finally {
+      fleet.setDetachMode(false);
+      try { process.kill(child.pid!, 'SIGKILL'); } catch { }
+    }
+  });
+
+  test("a host that detaches while a fleet--await waits on a starting child exits, and not at the await's timeout", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-lifecycle-'));
+    const recipe = join(dir, 'recipe.json');
+    writeFileSync(recipe, '{}');
+    const input = { name: 'leaf', recipe, dataDir: join(dir, 'leaf') };
+    const host = Bun.spawn([process.execPath, '-e', `
+      import { FleetModule } from ${JSON.stringify(join(import.meta.dir, '../src/modules/fleet-module.ts'))};
+      const fleet = new FleetModule({ childIndexPath: ${JSON.stringify(join(import.meta.dir, 'mock-fleet-lifecycle-child.ts'))} });
+      await fleet.start({});
+      void fleet.handleToolCall({ id: 'launch', name: 'launch', input: ${JSON.stringify(input)} });
+      while (!fleet.getChildren().get('leaf')?.process) await Bun.sleep(1);
+      const child = fleet.getChildren().get('leaf');
+      console.log(child.pid, child.status, child.socket === null);
+      void fleet.handleToolCall({ id: 'await', name: 'await', input: { names: ['leaf'], timeoutMs: 60_000 } });
+      fleet.setDetachMode(true);
+      await fleet.stop();
+    `], { stdout: 'pipe', stderr: 'ignore' });
+    let pid = 0;
+    try {
+      const exited = await Promise.race([host.exited, Bun.sleep(8_000).then(() => 'still up')]);
+      if (exited === 'still up') host.kill('SIGKILL');
+      const [childPid, ...state] = (await new Response(host.stdout).text()).trim().split(' ');
+      pid = Number(childPid);
+      expect(state).toEqual(['starting', 'true']);
+      expect(exited).toBe(0);
+      expect(isAlive(pid)).toBe(true);
+    } finally {
+      host.kill('SIGKILL');
+      if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch { }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test('a detaching stop during a launch whose child then exits says it has exited', async () => {
     const { fleet, dir, input } = fixture({}, { readyTimeoutMs: 5_000 });
     const exitNow = join(dir, 'exit-now');
