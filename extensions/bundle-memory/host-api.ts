@@ -232,6 +232,26 @@ export interface BranchMemory {
   told(): string[];
 }
 
+/** What ends a topic in the memory at `/newtopic` (ExtensionApi.registerTopicMemory). */
+export interface TopicMemory {
+  end(agentName: string, topic: EndedTopic): Promise<TopicEnd> | null;
+}
+
+export interface EndedTopic {
+  /** What was written after the command. */
+  words?: string;
+  /** Puts them into the conversation: once at most, after the last row of the old topic, with no turn alive. Throws where it stored nothing. */
+  store?: () => void;
+}
+
+export interface TopicEnd {
+  /** Why the topic was not written, or undefined. */
+  failed?: string;
+  lines: string[];
+  /** The Host resets context-manager's head window after this. */
+  resetsWindow?: true;
+}
+
 /** The parts of the host's ExtensionApi this extension calls. */
 export interface ExtensionApi {
   /** What the session's entry in sessions.json names as its memory; absent for the recipe's own. */
@@ -251,6 +271,8 @@ export interface ExtensionApi {
   registerSessionMemory?(memory: SessionMemory): void;
   /** Absent on a host whose commands don't ask; the memory follows the conversation all the same. */
   registerBranchMemory?(memory: BranchMemory): void;
+  /** Absent on a host whose /newtopic knows only context-manager's own reset, which Bundle Memory alone doesn't support. */
+  registerTopicMemory?(memory: TopicMemory): void;
   /** Absent on a host whose service home takes no classes. */
   registerNoticeHomeClass?(kind: string, homeClass: NoticeHomeClass): void;
   /** Absent on a host that has no private provider attempts. */

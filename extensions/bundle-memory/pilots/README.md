@@ -138,7 +138,8 @@ of that point, and what later Reviews wrote is not in its searches either:
 
 The answer of the command says how much stayed on the old branch and what that is called in Git; a move that no
 command asked for is told in the notice `bundle-memory-branch`. Nothing is deleted, and memories are never merged.
-`/undo`, `/redo` and `/newtopic` move no branch, so they change no memory. The Web UI's suppression takes rows out
+`/undo` and `/redo` move no branch, so they change no memory; `/newtopic` moves none either, and writes the old topic
+into the memory with a Review. The Web UI's suppression takes rows out
 of the conversation and goes back to no earlier point: what Reviews wrote from those rows stays in the memory.
 
 The command is refused, and moves nothing, while a Memory Review is at work, a publication is not settled, a

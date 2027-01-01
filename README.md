@@ -1366,7 +1366,7 @@ host's session-switch and release-switch refusals.
 | `/clear` | Clear this client's display (history and context are kept) |
 | `/lessons` | Show lesson library sorted by confidence |
 | `/export` | Export lessons to `./output/` (JSON + markdown) |
-| `/newtopic [context]` | Reset the head window for a new topic |
+| `/newtopic [context]` | Reset the head window for a new topic. With Bundle Memory: write the old topic into memory now, and open the next window without its last messages |
 | `/nudge [agent]` | Run inference on the current context without a new event |
 | `/puppet <tool> [json]` | Admin: execute a tool as the agent and store the call/result pair |
 | `/undo` | Take the agent's last turn out of its window; the record keeps it and no branch moves (`/branchto` reverts the record) |
@@ -1412,6 +1412,17 @@ piped modes, which read each line as its own input, as one line, its line
 breaks folded to spaces. A `/newtopic <text>` on several lines needs the
 TUI or the Web UI, which send a pasted text whole, or headless mode's
 `command`, which carries its text whole.
+Where an extension keeps the agent's memory (`registerTopicMemory`, as Bundle
+Memory does), `/newtopic` has the old topic written there first. Bundle Memory
+runs a Memory Review at once, which can take minutes; messages that come
+meanwhile wait for it and are answered in the new window. That window opens with
+the Timeline record of the Review and without the last turns that a window
+otherwise keeps. The text given with the command is read by the Review and opens
+the new window word for word. A Review that fails cuts nothing: the window stays
+whole with the text in it, and the answer says why. With nothing new since the
+last Review no second one is made. With `bundle-memory-autobiographical` the
+Review comes first and the head window is then reset as described above, also
+after a Review that failed: what it did not write waits for a later one.
 `/checkout`, `/restore` and `/branchto` go through agent-framework's branch
 switch and rollback, which are refused unless every agent sharing the store is
 idle, take every agent's context to the new branch, and are written to the

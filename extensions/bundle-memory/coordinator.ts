@@ -10,7 +10,7 @@ import { writableMemoryId, type ReviewMemory } from './okfy.js';
 import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import { requestOriginOf } from '@animalabs/agent-framework';
 import type { Membrane, MembraneConfig, NormalizedRequest } from '@animalabs/membrane';
-import type { BranchMemory, ProviderRoute, ProviderRouteSpec } from './host-api.js';
+import type { BranchMemory, EndedTopic, TopicEnd, ProviderRoute, ProviderRouteSpec } from './host-api.js';
 import type { CompileRead, PrivateMainRoundOpener } from './native-review.js';
 import type { ReviewWriteTrigger } from './write-origin.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
@@ -297,6 +297,8 @@ export class BundleMemoryCoordinator {
   releasePublications: (() => Promise<void>) | null = null;
   /** gitPublication: the memory at a branch move of the conversation, for the operator's commands (bound by the strategy). */
   branchMemory: BranchMemory | null = null;
+  /** `/newtopic` (TopicMemory.end), bound by the strategy. */
+  endTopic: ((topic: EndedTopic) => Promise<TopicEnd>) | null = null;
   /** gitPublication: what in the memory ledger stands against a write that is about to be sent, or null (bound by the strategy). */
   ledgerBeforeWrite: (() => Promise<string | null>) | null = null;
   /** Whether the agent has `history--search` (offersHistorySearch, set at tool isolation): the notes that open a window then name it. */

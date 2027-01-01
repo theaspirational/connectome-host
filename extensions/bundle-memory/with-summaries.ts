@@ -104,6 +104,8 @@ export class BundleMemoryWithSummariesStrategy extends AutobiographicalStrategy 
     this.fitToLimits();
     await this.memory.initialize(ctx);
     this.coordinator.bindStandingWindow(() => this.standingWindow());
+    // The memory's own window ends the topic first. The agent's context then gets a new head, with the note that the base writes.
+    this.coordinator.endTopic = async ({ words }) => ({ ...await this.memory.endTopic({ ...(words !== undefined ? { words } : {}) }, false), resetsWindow: true });
     await super.initialize(this.under(ctx));
   }
 

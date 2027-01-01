@@ -15,6 +15,7 @@ import { digest, type ReviewMemory } from '../extensions/bundle-memory/okfy.js';
 import { ordinaryTool } from '../extensions/bundle-memory/notes-scope.js';
 import { WITH_SUMMARIES } from '../extensions/bundle-memory/recipe-checks.js';
 import { BundleMemoryWithSummariesStrategy } from '../extensions/bundle-memory/with-summaries.js';
+import { createBranchState, handleCommand } from '../src/commands.js';
 import { emptyExtensionRegistry } from '../src/extensions.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from '../src/framework-agent-config.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
@@ -295,6 +296,29 @@ describe('an agent that must go on', () => {
     expect(systemOf(h.sent.at(-1)!.body)).toContain('Fictional DNA');
     expect(systemOf(h.sent.at(-1)!.body)).toContain('transition summary');
   });
+
+  for (const [name, fails] of [['the memory is written first, then the head window starts anew', false], ['a Review that fails does not keep the new topic back', true]] as const) {
+    test(`/newtopic: ${name}`, async () => {
+      const h = await harness({ fail: (kind) => fails && kind === 'review' });
+      for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`), false);
+      const app = { framework: h.fw, agentName: AGENT, branchState: createBranchState(),
+        topicMemory: () => ({ end: (_name: string, topic: object) => h.coordinator.endTopic?.(topic) ?? null }) } as never;
+      const before = h.strategy.getState().reviewedThroughSequence;
+      const answer = (await handleCommand('/newtopic The harbor next.', app).asyncWork!).lines.map((l) => l.text);
+      expect(answer.at(-2)).toBe('Topic reset. Transition summary:');
+      expect(answer[0]).toStartWith(fails ? 'The old topic was not written into memory: ' : 'The old topic is in memory.');
+      expect(answer.join(' ')).not.toMatch(/timeline|same window/iu);
+      expect(h.strategy.getState().reviewedThroughSequence > before).toBe(!fails);
+      const review = JSON.stringify(h.of('review')[0]!.messages);
+      expect(review).toContain('ended this topic with the command /newtopic');
+      expect(review).toContain('The harbor next.');
+      expect(review).not.toContain('Your timeline record is all');
+      const next = said(await h.turn('And then?', false));
+      expect(next).toContain('The harbor next.');
+      // Nothing of the conversation is gone: the memory's own window still waits for a Review of it.
+      expect(h.cm.getAllMessages().filter((m) => JSON.stringify(m.content).includes('Message-'))).toHaveLength(3);
+    });
+  }
 });
 
 test('the memory tools of an agent without a timeline do not speak of one, and those of another are as they were', () => {

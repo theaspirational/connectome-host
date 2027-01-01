@@ -90,6 +90,7 @@ import { OKFY_WRITE_REFUSAL_DETAILS } from './notices/review-detail-vocabulary.j
 import {
   DEFAULT_REVIEW_PROMPTS, REVIEW_WRITE_REFUSAL_CODES, ReviewPrompts, type PromptVars,
 } from './review-prompts.js';
+import { newTopicLines, type ReviewedTopic } from './new-topic.js';
 import {
   buildTimelineFile, foldTimelineText, hasTimelineStartStamp, declaresType, isOkfyWriteId, isTimelinePageHead, reservedTimelineUpdate, reviewConceptTypes,
   timelineFileKind, timelineFoldState, timelineNeedsNotes, timelineRecordNeedsFold, timelineSourceIds, timelineSourceRow, timelineTypeFault, TIMELINE_NAMESPACE, type TimelineSource,
@@ -275,6 +276,8 @@ export interface NativeReviewPassOptions {
    * `need_wake` (NATIVE_NEED_WAKE_LINE) and report an explicit `true` as MemoryReviewOutcome.needWake.
    */
   needWake?: boolean;
+  /** `/newtopic` started this pass: it is told so, with what the command said (new-topic.ts). */
+  newTopic?: ReviewedTopic;
   /** One round of `prefix` plus the private tail through the shared main-round opener. */
   sendRound: PrivateRoundSend;
   /**
@@ -3953,6 +3956,7 @@ async function runReadBeforeWriteReview(params: {
               ...(native.needWake ? [p.text('needWake')] : [])]
             : []),
           ...(idleWorkAvailable && !native.recordOnly ? [p.text('idleWork')] : []),
+          ...(native.newTopic ? newTopicLines(native.newTopic, native.handoff === true, p) : []),
         ],
         pilotItinerary: native.pilotItinerary,
         reviewable: reviewableMessages,

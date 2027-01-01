@@ -91,9 +91,11 @@ import {
 } from './types.js';
 import { pastHardLimit, pauseStart, softLimitUnder } from './context-limits.js';
 import { isReviewWriteOrigin, reviewEndText, reviewFiguresText, reviewLabel, type ReviewEnd, type ReviewFigures, type ReviewWriteTrigger } from './write-origin.js';
+import { notStartedText, topicEndedLines, topicStaysLines, validNewTopic, type ReviewedTopic } from './new-topic.js';
+import type { EndedTopic, TopicEnd } from './host-api.js';
 import { V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS } from './handoff-wake.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
-import { storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
+import { CLOCK_ROW_KIND, storedBodyDigest, type AnsweredRequestReceipt, type CompactablePrivatePass, type PrivateMainRoundOptions, type PrivateRoundDeferralReason } from '@animalabs/agent-framework';
 import { OPERATION_ID_RE } from './okfy.js';
 import { digest as sha256Text, SHA256_RE } from './digests.js';
 import type { BundleMemoryCoordinator, LateReviewRoute, NativeReviewPassCode, NativeReviewPassStage, ReviewAssemblySource, UnreconciledReviewWrite } from './coordinator.js';
@@ -172,6 +174,14 @@ import {
 import { RECORD_OVER_CEILING, RECORD_SOURCE_UNREAD, recordOnlyOpening, recordOnlyPrompt, writeMissingRecord } from './record-recovery.js';
 
 type ReviewMode = 'overflow' | 'native' | 'late';
+
+/** `/newtopic`: how often its Review asks again while an assessment of the Host's own holds the slot, and the pause between. */
+const TOPIC_START_TRIES = 600;
+const TOPIC_START_POLL_MS = 50;
+/** gitPublication: a Review's writes went out and no answer came. The Host settles them (releasePublications), and credits the Review they prove. */
+const TOPIC_WRITES_UNSETTLED = 'it is not known yet whether the last writes of a Memory Review reached the memory. The Host finds that out by itself';
+/** What the operator is told of its writes, by the field of ReviewConfirmedWrites. */
+const TOPIC_WRITES: Readonly<Record<string, string>> = { notesCreated: 'new notes', notesUpdated: 'changed notes', coreCreated: 'new core pages', coreUpdated: 'changed core pages' };
 
 /** What an operator is told of a missing record (V1RecoveryStanding). */
 const V1_RECOVERY_SAID: Record<V1RecoveryStanding, string> = {
@@ -980,6 +990,8 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
     return 'Invalid stored v1 handoff wake record';
   if (!validV1Timeline(raw.v1Timeline))
     return 'Invalid stored v1 timeline record';
+  if (!validNewTopic(raw.v1NewTopic, currentSequence))
+    return 'Invalid stored end of a topic';
   if (!validOwnerAdoptions(raw.ownerAdoptions, raw.activeGeneration.gen))
     return 'Invalid stored owner adoption record';
   if (!validConfirmedMain(raw.confirmedMain))
@@ -1027,6 +1039,7 @@ export function rebuildSideFields(raw: PersistedBundleStrategyState, currentSequ
   const { gen } = state.activeGeneration;
   mend('ownerAdoptions', (value) => validOwnerAdoptions(value, gen), rows(state.ownerAdoptions, (one) => validOwnerAdoptions(one, gen)));
   mend('confirmedMain', validConfirmedMain);
+  mend('v1NewTopic', (value) => validNewTopic(value, currentSequence));
   mend('v1Tidied', (value) => value === undefined || typeof value === 'string');
   return { state, rebuilt };
 }
@@ -1152,6 +1165,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
   private lastSelectionCause: string | undefined;
   /** The last committed request's cache keys (withCacheMarkers): in memory only, null before the first one. */
   private prevCacheKeys: string[] | null = null;
+  /** A `/newtopic` is at work (endTopic). */
+  private endingTopic = false;
   private activeReviewPromise: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null = null;
   private reconcilingWriteHold = false;
   private activeReviewMode: ReviewMode | null = null;
@@ -1512,6 +1527,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.bindOrdinaryRequestObserver((raw, normalized) => this.v1NoteOrdinaryRequest(raw, normalized));
     this.coordinator.bindTimelineReader(() => this.v1TimelineSource());
     this.coordinator.onTurnEnded = tooLong => this.v1TurnEnded(tooLong);
+    this.coordinator.endTopic = topic => this.endTopic(topic);
     this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
     this.storageFault = false;
     if (publications) {
@@ -1564,6 +1580,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.bindOrdinaryRequestObserver(null);
     this.coordinator.bindTimelineReader(null);
     this.coordinator.onTurnEnded = null;
+    this.coordinator.endTopic = null;
     this.coordinator.bindHandoffWakeTaker(null);
   }
 
@@ -3167,7 +3184,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const cfg = this.config.nativeReview;
     const entry = cfg.v1LatestTimelineEntry && outcome.timelineEntry !== undefined;
     const text = entry ? outcome.timelineEntry : cfg.v1Handoff ? outcome.handoff : undefined;
-    const start = this.v1CarryStart(outcome.reviewedThroughSequence);
+    // `/newtopic`: the next window keeps nothing of the topic that ended here.
+    const start = this.state.v1NewTopic === outcome.reviewedThroughSequence ? null : this.v1CarryStart(outcome.reviewedThroughSequence);
     return {
       throughSequence: outcome.reviewedThroughSequence,
       ...(start !== null ? { startSequence: start } : {}),
@@ -4002,7 +4020,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
    * nothing was begun; `busy` when a competing assessment holds the slot.
    */
   private async startNativeReview(ctx: StrategyContext, forced: boolean, pressureRecovery = false,
-                                  forcedTrigger: 'manual' | 'context-full' = 'manual'): Promise<
+                                  forcedTrigger: 'manual' | 'context-full' = 'manual',
+                                  topic?: ReviewedTopic & { begun: () => void }): Promise<
     { started: Promise<MemoryReviewOutcome | MemoryReviewFailure> | null; busy?: true }
   > {
     const owner = this.reserveNativeAssessment();
@@ -4032,10 +4051,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
       // Step 2 works from the record of step 1, so that one is asked for whether or not v1Handoff opens a window with it.
       const instructions = this.config.nativeReview.v1TimelineHandoffInstructions;
-      const pass: NativeReviewPassOptions = !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
+      const pass: NativeReviewPassOptions = topic ? this.v1EndsTopic(native.pass, topic) : !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
         : { ...native.pass, recordOnly: true, handoff: true, handoffRecord: true, ...(instructions !== undefined ? { handoffInstructions: instructions } : {}) };
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
-        reason ? () => this.announceAutoStart(reason) : undefined, pressureRecovery, trigger);
+        reason ? () => this.announceAutoStart(reason) : topic?.begun, pressureRecovery, trigger);
       // Every automatically started pass that is credited (its credit
       // committed) is announced as finished, as its start was. A pressure
       // recovery pass is announced when its episode settles instead.
@@ -6548,6 +6567,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
           ...(move ? { v1WindowMove: move } : {}),
           ...(base.v1HandoffWake != null ? { v1HandoffWake: null } : {}),
           ...this.v1RecordsAtCredit(base, outcome, move?.handoff),
+          v1NewTopic: undefined,
         }, this.v1TimelineCredit(base, outcome));
         credited.push({ fromSequence: from, throughSequence: through });
         if (move) boundary = through;
@@ -7453,6 +7473,136 @@ export class BundleMemoryStrategy implements ContextStrategy {
     return this.executeReviewPass('overflow', ctx, undefined, undefined, undefined, undefined, false, trigger);
   }
 
+  /**
+   * `/newtopic` (new-topic.ts): review the window at once and let the next one open after it, with no kept turns. Called with the agent
+   * idle. A Review that runs already is waited for; if it took everything, no second one is paid for. Never throws.
+   * `storesWords`: the words are stored here (EndedTopic.store); false where the caller's own window takes them.
+   */
+  async endTopic(topic: EndedTopic, storesWords = true): Promise<TopicEnd> {
+    const words = topic.words?.trim() || undefined;
+    let stored = false;
+    let notStored: string | undefined;
+    const store = (): void => {
+      if (stored || notStored !== undefined || !topic.store) return;
+      try {
+        topic.store();
+        stored = true;
+      } catch (err) {
+        notStored = String(err).slice(0, 200);
+      }
+    };
+    const stays = (failed: string): TopicEnd =>
+      ({ failed: failed.slice(0, 400).replace(/[.\s]+$/, '') + '.', lines: storesWords ? topicStaysLines(words !== undefined, stored) : [] });
+    const ended = (what: Parameters<typeof topicEndedLines>[0], record: boolean, writes?: string): TopicEnd => ({ lines: [
+      ...(storesWords ? topicEndedLines(what, { record, words: stored }, writes) : topicEndedLines(what, { record, words: stored }, writes).slice(0, 1)),
+      ...(notStored !== undefined ? [`Your words could not be stored (${notStored}): send them as a message.`] : []),
+    ] });
+    if (!this.v1Auto || this.config.nativeReview.pilotItinerary) return stays('this needs nativeReview.v1Window and v1AutoStart in the recipe');
+    if (this.endingTopic) return stays('another /newtopic is still at work');
+    this.endingTopic = true;
+    try {
+      const { branch } = this;
+      for (let tries = 1; ; tries++) {
+        while (this.activeReviewPromise) await this.activeReviewPromise;
+        // What already stands against a write stops it here, before a Review is paid for.
+        if (this.coordinator.publications) await this.releasePublications();
+        if (this.activeReviewPromise) continue;
+        if (this.detached || this.coordinator.isStopped() || this.branch !== branch) return stays('the host is stopping, or the conversation moved to another branch');
+        this.assertStore();
+        const ctx = this.lastStrategyCtx;
+        if (!ctx?.membrane) return stays(notStartedText(undefined));
+        if (this.coordinator.isTurnActiveOrParked()) return stays('a turn of the agent began meanwhile. Run the command once it has ended');
+        if (this.admissionPressure) return stays('the window is full, and the Memory Review that makes room comes first. Write a message, and it starts');
+        const settled = this.v1LetKeptTurnsGo(ctx);
+        if (settled) {
+          store();
+          return ended(settled.what, settled.record);
+        }
+        const halted = this.coordinator.getUnreconciledWrite();
+        if (halted) return stays(`writes to the memory are stopped: ${this.coordinator.publications ? TOPIC_WRITES_UNSETTLED : this.reviewStopText(halted)}`);
+        const assessed = this.lastNativeAssessment;
+        let begun = false;
+        const native = await this.startNativeReview(ctx, true, false, 'manual', { ...(words !== undefined ? { words } : {}), begun: () => { begun = true; store(); } });
+        if (!native.started) {
+          // An assessment of the Host's own holds the slot for a moment, and may start a Review.
+          if ((native.busy || this.activeReviewPromise) && tries < TOPIC_START_TRIES) {
+            await new Promise<void>((resolve) => setTimeout(resolve, TOPIC_START_POLL_MS));
+            continue;
+          }
+          return stays(notStartedText(native.busy || this.lastNativeAssessment === assessed ? undefined : this.lastNativeAssessment?.reason));
+        }
+        const outcome = await native.started;
+        if (!outcome.ok && outcome.writeOutcome === 'unknown' && this.coordinator.publications) return stays(TOPIC_WRITES_UNSETTLED);
+        if (!outcome.ok) return stays(begun ? outcome.reason : `a Memory Review cannot start now: ${outcome.reason}`);
+        // The Review's own page is the record, not a note.
+        const pages = (outcome.confirmedPaths ?? []).filter((one) => one.mode === 'create' && one.path.startsWith(TIMELINE_NAMESPACE)).length;
+        const writes = Object.entries(outcome.confirmedWrites ?? {}).flatMap(([what, all]) => {
+          const count = what === 'notesCreated' ? all - pages : all;
+          return TOPIC_WRITES[what] && count > 0 ? [`${TOPIC_WRITES[what]}: ${count}`] : [];
+        }).join(', ');
+        return ended('reviewed', this.config.nativeReview.v1Handoff === true && (outcome.handoff ?? outcome.timelineEntry) !== undefined, writes);
+      }
+    } catch (err) {
+      return stays(String(err));
+    } finally {
+      this.endingTopic = false;
+    }
+  }
+
+  /** The pass that ends a topic: told so, and asked for no wake. Where it ends is saved first (PersistedBundleStrategyState.v1NewTopic). */
+  private v1EndsTopic(pass: NativeReviewPassOptions, { words }: ReviewedTopic): NativeReviewPassOptions {
+    const through = pass.openedSpan?.throughSequence;
+    if (through !== undefined) {
+      const prev = this.state;
+      this.state = { ...prev, v1NewTopic: through };
+      try {
+        this.persistState();
+        this.store!.sync();
+      } catch (err) {
+        this.state = prev;
+        pass.hold?.release();
+        throw err;
+      }
+    }
+    return { ...pass, needWake: false, newTopic: { ...(words !== undefined ? { words } : {}) } };
+  }
+
+  /**
+   * `/newtopic` where no row of the window waits for a Review, the Host's own rows aside: the turns that the next window was to keep,
+   * or that this one opened with, are let go, and the record that covers them opens the next one. Null: there is something to review.
+   */
+  private v1LetKeptTurnsGo(ctx: StrategyContext): { what: 'kept-turns' | 'nothing-new'; record: boolean } | null {
+    const { rows, units, kind } = this.v1TurnUnits(ctx.messageStore);
+    const prev = this.state;
+    // A note of the Host or the framework, or a clock row: nobody said anything with it.
+    const note = (row: StoredMessage): boolean => {
+      const meta = row.metadata as { system?: unknown; kind?: unknown; hostNote?: unknown } | undefined;
+      return row.participant !== this.coordinator.getAgentName() &&
+        (meta?.system === true || meta?.kind === CLOCK_ROW_KIND || meta?.hostNote !== undefined);
+    };
+    if (units.some((unit, i) => unit.endSeq > prev.reviewedThroughSequence && kind(i) !== 'aside' &&
+        !rows.slice(unit.startIdx, unit.endIdx + 1).every(note))) return null;
+    const { v1WindowMove: owed, v1Handoff: opening, v1CarriedThrough: kept } = prev;
+    let move: PersistedV1WindowMove;
+    if (owed && owed.throughSequence >= prev.anchor) {
+      const { startSequence: _kept, ...rest } = owed;
+      move = rest;
+    } else if (kept !== undefined) {
+      move = { throughSequence: kept, ...(opening != null && opening.anchor === prev.anchor ? { handoff: opening.text,
+        ...(opening.asOfBoundary === true ? { asOfBoundary: true as const } : {}), ...(opening.entry === true ? { entry: true as const } : {}) } : {}) };
+    } else return { what: 'nothing-new', record: false };
+    this.state = { ...prev, v1WindowMove: move, v1HandoffWake: null };
+    try {
+      this.persistState();
+      this.store!.sync();
+    } catch (err) {
+      this.state = prev;
+      throw err;
+    }
+    this.v1WindowBoundary = move.throughSequence;
+    return { what: 'kept-turns', record: move.handoff !== undefined };
+  }
+
   getLastNativeAssessment(): NativeReviewAssessment | null {
     return this.lastNativeAssessment;
   }
@@ -7990,8 +8140,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
         // nativeReview.v1Handoff: the pass's handoff rides with the move, for the window that move opens.
         ...(v1 && this.v1Auto ? { v1WindowMove: move, ...this.v1RecordsAtCredit(prevState, outcome, move.handoff) } : {}),
         // nativeReview.v1HandoffWake: the wake of that move is owed by the same write.
-        ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
+        ...this.v1HandoffWakeAtCredit(v1 === true && this.v1Auto && !native?.newTopic, outcome.handoff, outcome.reviewedThroughSequence, outcome.needWake === true,
           yields),
+        v1NewTopic: undefined,
       }, this.v1TimelineCredit(prevState, outcome));
       try {
         this.persistState();

@@ -48,7 +48,7 @@ import {
   trackOperatorWork,
 } from './session-switch.js';
 import { noMemoryRefusal, noStoreRefusal, SessionIndexSaveError, type SessionMeta } from './session-manager.js';
-import type { BranchMemory, SessionMemory } from './extensions.js';
+import type { BranchMemory, SessionMemory, TopicEnd, TopicMemory } from './extensions.js';
 import { hostUpdate, type UpdateAnswer } from './update/update.js';
 import {
   COMMAND_WAYS, PAGE_WAYS, cliWays, goBackLines, goBackUnread, statusLines, type UpdateWays,
@@ -83,6 +83,8 @@ interface AppContext {
   sessionMemory?: () => SessionMemory | undefined;
   /** What moves the agent's memory along with the conversation, where an extension does. */
   branchMemory?: () => BranchMemory | undefined;
+  /** What writes the old topic into the agent's memory at /newtopic, where an extension does. */
+  topicMemory?: () => TopicMemory | undefined;
 }
 
 export type { Line };
@@ -415,7 +417,7 @@ function dispatchCommand(command: string, cmd: string, change: string | null, ap
           { text: '  /session rename <name> Rename current session', style: 'system' },
           { text: '  /session delete <name or id> --confirm  Delete a session (irreversible)', style: 'system' },
           { text: '  /recipe                Show current recipe info', style: 'system' },
-          { text: '  /newtopic [context]    Reset head window (auto-summarize if empty)', style: 'system' },
+          { text: '  /newtopic [context]    Reset head window (auto-summarize if empty); with Bundle Memory, write the topic into memory first', style: 'system' },
           { text: '  /models                List models reported by this provider', style: 'system' },
           { text: '  /usage                 Show session token usage and costs', style: 'system' },
           { text: '  /bug <text>            Assemble a bug report to file on GitHub: shown first, nothing sent', style: 'system' },
@@ -2001,6 +2003,9 @@ function handleHistory(app: AppContext, countArg?: string): CommandResult {
  * Given its text, the row is stored before anything awaits. A bare
  * /newtopic writes the strategy's summary of the head window first
  * (bareTransition).
+ *
+ * Where an extension keeps the agent's memory (TopicMemory), it ends the
+ * topic first (endTopicInMemory).
  */
 function handleNewTopic(app: AppContext, text: string, input: CommandInput): CommandResult {
   const agent = commandAgent(app);
@@ -2020,30 +2025,81 @@ function handleNewTopic(app: AppContext, text: string, input: CommandInput): Com
   // summary a bare /newtopic gives back there is to be passed as it.
   const userContext = text.trim() || undefined;
   const metadata = asOwnRow(undefined, agent.name);
+  const ending = app.topicMemory?.()?.end(agent.name, {
+    ...(userContext !== undefined ? { words: userContext, store: () => storeWords(cm, userContext, metadata) } : {}),
+  });
+  if (ending) return endTopicInMemory(app, agent.name, cm, ending, { userContext, metadata }, input);
+  const reset = resetTopic(app, agent.name, cm, { userContext, metadata }, input);
+  return {
+    lines: [{ text: userContext
+      ? 'Resetting topic with provided context...'
+      : 'Generating transition summary...', style: 'system' }],
+    asyncWork: reset.then((lines) => ({ lines })),
+  };
+}
+
+interface TopicWords { userContext: string | undefined; metadata: MessageMetadata }
+
+/** context-manager's own reset of the topic, and its answer, a failed one's too. */
+function resetTopic(app: AppContext, agentName: string, cm: ContextManager, { userContext, metadata }: TopicWords, input: CommandInput): Promise<Line[]> {
   const reset = userContext !== undefined
     ? storeTransition(cm, userContext, metadata)
-    : bareTransition(app, agent.name, cm, metadata, input);
-  const asyncWork = reset.then(summary => ({
-    lines: [
-      { text: 'Topic reset. Transition summary:', style: 'system' as const },
-      { text: summary.slice(0, 300) + (summary.length > 300 ? '...' : ''), style: 'system' as const },
-    ],
-  })).catch(err => {
+    : bareTransition(app, agentName, cm, metadata, input);
+  return reset.then((summary): Line[] => [
+    { text: 'Topic reset. Transition summary:', style: 'system' },
+    { text: summary.slice(0, 300) + (summary.length > 300 ? '...' : ''), style: 'system' },
+  ]).catch((err): Line[] => {
     const said = err instanceof Error ? err.message : String(err);
     // A bare /newtopic's refusal for the stop (bareTransition) names it
     // already.
     const text = !app.stopping ? `Topic reset failed: ${said}`
       : said.startsWith('the host is stopping') ? `Topic reset stopped: ${said}`
       : `Topic reset stopped: the host is stopping. What the reset said: ${said}`;
-    return { lines: [{ text, style: 'system' as const }] };
+    return [{ text, style: 'system' }];
   });
+}
 
-  return {
-    lines: [{ text: userContext
-      ? 'Resetting topic with provided context...'
-      : 'Generating transition summary...', style: 'system' }],
-    asyncWork,
-  };
+/**
+ * /newtopic where an extension keeps the agent's memory (TopicMemory): it
+ * writes the old topic there, which can take minutes, and the agent's next
+ * window opens without it. Where the agent's context is context-manager's
+ * own (TopicEnd.resetsWindow), its head window is reset after that, whatever
+ * the memory said: what it couldn't write now it still has to write later.
+ * A turn can have started meanwhile (a message that waited for the memory),
+ * and then that window stays, as a row stored now would stand inside the turn.
+ */
+function endTopicInMemory(
+  app: AppContext, agentName: string, cm: ContextManager, ending: Promise<TopicEnd>, topic: TopicWords, input: CommandInput,
+): CommandResult {
+  const framework = app.framework;
+  const line = (text: string): Line => ({ text, style: 'system' });
+  const asyncWork = ending.catch((err): TopicEnd => ({ failed: messageOf(err), lines: [] })).then(async (end): Promise<CommandResult> => {
+    const lines: Line[] = [];
+    if (end.failed !== undefined) {
+      // What failed can quote the provider: a fleet parent is told only that it did, as of a failed summary.
+      const fleet = input.requester?.via === 'fleet';
+      const why = end.failed.replace(/\s*[\r\n]+\s*/g, ' ');
+      if (fleet) process.stderr.write(`[${new Date().toISOString()}] [host] /newtopic couldn't write the topic into the memory: ${why}\n`);
+      lines.push(line(app.stopping ? 'The old topic was not written into memory: the host is stopping.'
+        : `The old topic was not written into memory${fleet ? '.' : `: ${why}`}`));
+    }
+    lines.push(...end.lines.map(line));
+    if (!end.resetsWindow) return { lines };
+    if (app.stopping || app.switching || app.framework !== framework || framework.getAgent(agentName)?.getContextManager() !== cm) {
+      return { lines: [...lines, line('The topic was not reset: the host is stopping, or the session was switched.')] };
+    }
+    if (!idleWithNoTurn(framework, agentName)) {
+      return { lines: [...lines, line(`The topic was not reset: a turn of ${agentName}'s started meanwhile. Run /newtopic again once it has ended.`)] };
+    }
+    return { lines: [...lines, ...await resetTopic(app, agentName, cm, topic, input)] };
+  });
+  return { lines: [line('Writing the old topic into memory. This is a Memory Review and can take a few minutes; messages that come meanwhile wait for it...')], asyncWork };
+}
+
+/** The words given with /newtopic, as the agent's own row that opens what follows (TopicMemory.end). In the window at once, as context-manager's own transition is. */
+function storeWords(cm: ContextManager, words: string, metadata: MessageMetadata): void {
+  const id = cm.addMessage('Context Manager', [{ type: 'text', text: `[Topic Transition]\n\n${words}` }], metadata);
+  if (cm.windowMode() === 'presented') cm.presentRows([id]);
 }
 
 /** Whether the agent is idle with no turn alive: no turn token, and no

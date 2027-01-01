@@ -12,6 +12,7 @@ import type {
   PrivateProviderAttempts as HostPrivateProviderAttempts,
   RecipeValidatorContext as HostRecipeValidatorContext,
   StrategyFactoryContext as HostStrategyFactoryContext,
+  TopicMemory as HostTopicMemory,
 } from '../src/extensions.js';
 import { GATE_VIOLATIONS } from '../src/private-messages-gate.js';
 import { PRIVATE_CALL_CAUSE_TOKEN } from '../src/private-provider-attempt.js';
@@ -29,6 +30,7 @@ export const fits = {
   strategy: (ctx: HostStrategyFactoryContext): Ext.StrategyFactoryContext => ctx,
   validator: (ctx: HostRecipeValidatorContext): Ext.RecipeValidatorContext => ctx,
   attempts: (attempts: HostPrivateProviderAttempts): Ext.PrivateProviderAttempts => attempts,
+  topic: (memory: Ext.TopicMemory): HostTopicMemory => memory,
 };
 
 const CONFIG = {
@@ -57,6 +59,14 @@ function recordingApi() {
   };
   return { api, seen };
 }
+
+test('register: /newtopic asks the memory of its own agent, and no other', () => {
+  const { api } = recordingApi();
+  let topics: Ext.TopicMemory | undefined;
+  register({ ...api, registerTopicMemory: (memory) => { topics = memory; } }, CONFIG);
+  // No strategy yet, and another agent of the Host: the command goes on as without the extension.
+  expect(topics!.end('PilotAgent', {})).toBeNull();
+});
 
 describe('register: the hooks that replaced the host\'s bundle-memory code', () => {
   test('two strategies, one module, two request guards, a tool isolation, two recipe validators, a store check, the Memory Review notices and hold routes', () => {
