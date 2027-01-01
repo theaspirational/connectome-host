@@ -18,6 +18,8 @@ import type { ReviewMemory } from './okfy.js';
 import { MemoryToolsModule, type MemoryReads } from './memory-tools.js';
 import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
+import { MainReads } from './main-reads.js';
+import { REMINDER_EVENT, REMINDER_KIND, RuleReminders } from './reminders.js';
 import { CONTEXT_BUDGET_EVENT, CONTEXT_BUDGET_KIND, budgetTooLargeNote } from './own-budget.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 
@@ -80,6 +82,7 @@ export class BundleMemoryModule implements Module {
   private budgetNotes: string[] = [];
   private requestTooLong = false;
   private endTraces: (() => void) | undefined;
+  private reminders: RuleReminders | undefined;
 
   constructor(
     private readonly coordinator: BundleMemoryCoordinator,
@@ -281,6 +284,35 @@ export class BundleMemoryModule implements Module {
     return this.tailCompactor;
   }
 
+  /** The `rules` option: the clock of the reminders, over the facts of the bundle in use. */
+  private openReminders(): RuleReminders | undefined {
+    const { facts } = this.coordinator;
+    if (!facts?.rules) return undefined;
+    let reads: { root: string; main: MainReads } | undefined;
+    return new RuleReminders({
+      root: () => this.coordinator.config.bundlePath,
+      facts: (known) => {
+        const root = this.coordinator.config.bundlePath;
+        if (reads?.root !== root) reads = { root, main: new MainReads(root, this.coordinator.facts) };
+        return reads.main.factsNow(known);
+      },
+      ask: () => { this.ctx?.pushEvent({ type: REMINDER_EVENT } as unknown as ProcessEvent); },
+      now: Date.now,
+    });
+  }
+
+  /** REMINDER_EVENT: one message with all that is due, and one turn for it. */
+  private tellReminders(): EventResponse {
+    const due = this.reminders?.take();
+    if (!due) return {};
+    const p = this.coordinator.reviewPrompts;
+    const text = [...(due.due ? [p.text('reminder', { due: due.due, timeZone: due.zone })] : []), ...(due.broken ? [p.text('reminderBroken', { rules: due.broken })] : [])].join('\n\n');
+    return {
+      addMessages: [{ participant: 'user', content: [{ type: 'text', text }], metadata: { system: true, kind: REMINDER_KIND } }],
+      requestInference: [this.coordinator.getAgentName()],
+    };
+  }
+
   /** The framework this module was given, until it stops (the Memory Review hold routes read the agents through it). */
   get currentFramework(): AgentFramework | null {
     return this.framework;
@@ -380,9 +412,13 @@ export class BundleMemoryModule implements Module {
     this.bindCoordinator(this.ownerName());
     // Not waited for: the stop it may lift holds Review only, and the resident can speak meanwhile.
     void this.coordinator.releasePublications?.();
+    this.reminders = this.openReminders();
+    this.reminders?.start();
   }
 
   async stop(): Promise<void> {
+    this.reminders?.stop();
+    this.reminders = undefined;
     this.coordinator.setStopped(true);
     this.coordinator.reviewOpener = undefined;
     this.ctx = null;
@@ -427,6 +463,7 @@ export class BundleMemoryModule implements Module {
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
     // Nothing in the event is read: what there is to do is the module's own.
     if ((event.type as string) === CONTEXT_BUDGET_EVENT) return this.settleBudget();
+    if ((event.type as string) === REMINDER_EVENT) return this.tellReminders();
     // nativeReview.v1HandoffWake: the one event this module answers. The row is stored and the turn asked
     // for only when the bound strategy says this is the wake it asked for and nobody took it yet, so an
     // event that names another move, comes twice, comes from elsewhere or comes with the option off

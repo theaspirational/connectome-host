@@ -10,6 +10,7 @@ import { isolateMemoryTools, offersHistorySearch } from './dispatch.js';
 import { carryRenamedTools } from './agent-tool-names.js';
 import type { MemoryReads } from './memory-tools.js';
 import { openReviewMemory, publicationScratchPath, withFactsDeadline } from './okfy.js';
+import { ownTypes } from './rules-language.js';
 import { lostConversation } from './publication-link.js';
 import { BundleStore } from './bundle-store.js';
 import { makeSessionBundle, sessionBundlePath, sessionBundles, sessionBundleRefusal } from './session-bundle.js';
@@ -137,7 +138,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       folder: memory => sessionBundlePath(recipeBundle.bundlePath, memory),
       make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
-      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, resolved.facts === true),
+      refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, ownTypes(resolved)),
     });
   }
   // Review budget/exposure, pass-failure and episode notices reach the Web UI's clients as fixed text, figures and codes only.

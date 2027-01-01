@@ -1,5 +1,6 @@
 import type { ContextLimits } from './context-limits.js';
 import { FACTS_PREFIX, inFactsFolder, type Facts } from './facts.js';
+import { inRulesFolder, RULES_PREFIX } from './rules-language.js';
 import type { FactsOption } from './facts-read.js';
 import { factsOnDisk, FactsKept } from './notes-scope.js';
 import type { StandingWindow } from './types.js';
@@ -403,27 +404,28 @@ export class BundleMemoryCoordinator {
   /** The Review texts: the recipe's prompts over the Host's defaults. */
   /** The `facts` option as it runs, or undefined when it is off. */
   get facts(): FactsOption | undefined {
-    return this.config.facts ? { timeZone: this.timeZone } : undefined;
+    return this.config.facts ? { timeZone: this.timeZone, ...(this.config.rules ? { rules: true as const } : {}) } : undefined;
   }
   private factsKept: FactsKept | null = null;
   /** The facts of the pages as they are on disk, with the `facts` option on. Throws where the notes cannot be read. */
   diskFacts(): Facts {
-    if (this.factsKept?.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.timeZone);
+    if (this.factsKept?.option.timeZone !== this.timeZone) this.factsKept = new FactsKept(this.facts ?? { timeZone: this.timeZone });
     return factsOnDisk(this.config.bundlePath, this.factsKept!);
   }
-  /** The pages of facts with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
+  /** The pages of facts, and of rules with that option on, with a change that is not committed: somebody is at work on them, and OKFy writes on none of them. */
   changedFacts(): string[] {
     if (!this.config.gitPublication) return [];
     // The folder, and the pages of the type that stand elsewhere. A page that Git does not have yet is no less somebody's.
-    const at = [FACTS_PREFIX, ...this.diskFacts().pages.flatMap(({ id }) => (inFactsFolder(id) ? [] : [`${id}.md`]))];
+    const { pages, rules } = this.diskFacts();
+    const at = [FACTS_PREFIX, ...(this.config.rules ? [RULES_PREFIX] : []), ...[...pages, ...rules].flatMap(({ id }) => (inFactsFolder(id) || inRulesFolder(id) ? [] : [`${id}.md`]))];
     return [['diff', '--name-only', '--no-renames', '--no-ext-diff', '--no-textconv', '-z', 'HEAD'], ['ls-files', '--others', '-z']].flatMap(command => {
       const { status, stdout } = this.store.gitAnswer([...command, '--', ...at]);
       return status !== 0 ? [] : stdout.toString('utf8').split('\0').filter(path => path.endsWith('.md')).map(path => path.slice(0, -3));
     });
   }
-  /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last. */
+  /** Whether a page is the Host's by the `facts` option: one in its folder, or of the type of facts as they were read last; so with `rules`. */
   isFactsPage(id: string): boolean {
-    return this.config.facts === true && (inFactsFolder(id) || this.factsKept?.has(id) === true);
+    return this.config.facts === true && (inFactsFolder(id) || (this.config.rules === true && inRulesFolder(id)) || this.factsKept?.has(id) === true);
   }
 
   get reviewPrompts(): ReviewPrompts {

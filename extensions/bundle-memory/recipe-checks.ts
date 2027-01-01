@@ -203,7 +203,7 @@ export function refuseV1ReviewRoomOverCeiling(figures: RoomFigures): void {
 /** `agent.strategy.type` for Bundle Memory beside summaries of the older conversation (with-summaries.ts). */
 export const WITH_SUMMARIES = 'bundle-memory-autobiographical';
 
-/** Beside summaries nothing of the timeline is written, read or handed over: they hold what it would. */
+/** Beside summaries nothing of the timeline is written, read or handed over: they hold what it would. Facts, and the rules over them, are written by the Reviews of a timeline. */
 export function refuseTimelineBesideSummaries(strategy: string | null | undefined, config: Record<string, unknown>): void {
   if (strategy !== WITH_SUMMARIES) return;
   const native = (config.nativeReview ?? {}) as Record<string, unknown>;
@@ -212,6 +212,7 @@ export function refuseTimelineBesideSummaries(strategy: string | null | undefine
     .filter(key => native[key] !== undefined && native[key] !== false).map(key => `nativeReview.${key}`);
   if (fold) on.push('nativeReview.v1IdleReview.fold');
   if (config.facts === true) on.push('facts');
+  if (config.rules === true) on.push('rules');
   if (on.length > 0) {
     throw new Error(`Recipe bundle-memory: ${on.join(', ')} ${on.length > 1 ? 'are' : 'is'} for a timeline, and the strategy "${WITH_SUMMARIES}" writes none: ` +
       'the summaries hold the older conversation. Leave them out, or use the strategy "bundle-memory".');

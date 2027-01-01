@@ -16,6 +16,7 @@ import {
   FACTS_PREFIX, FACTS_TYPE, type FactRow, type Facts, type FactsPage, type TableRow,
 } from './facts.js';
 import { noteBytes } from './note-size.js';
+import type { GivenRules } from './rules-write.js';
 
 /** The most rows and names of one decision. */
 export const MAX_GIVEN_FACTS = 250;
@@ -32,7 +33,8 @@ const MAX_NAMES_PAGE_BYTES = 64_000;
 /** A row as a decision gives it; `remove`: the row was never true. */
 export interface GivenFact { subject: string; property: string; value: string; from: string; to: string; basis: string; remove?: true }
 export interface GivenName { name: string; also: string[] }
-export interface GivenFacts { facts: GivenFact[]; names: GivenName[] }
+/** `rules`: the events and rules given with them (the `rules` option, rules-write.ts). */
+export interface GivenFacts { facts: GivenFact[]; names: GivenName[]; rules?: GivenRules }
 /** The pages of facts as texts, or as they are read already. */
 type From = Facts | ReadonlyArray<{ id: string; text: string }>;
 const readIt = (from: From, zone: string): Facts => 'lines' in from ? from : readFacts(from, zone);
@@ -190,16 +192,17 @@ export function faultsText({ unusable, open }: GivenFaults): string | null {
 // ---------------------------------------------------------------- pages
 const escape = (cell: string): string => cell.replace(/\|/g, '\\|');
 const HEAD = [`| ${FACT_COLUMNS.join(' | ')} |`, `|${' --- |'.repeat(FACT_COLUMNS.length)}`];
-const rendered = (row: Record<string, string>, columns: readonly string[] = FACT_COLUMNS): string => `| ${columns.map(name => escape(row[name] ?? '')).join(' | ')} |`;
+/** A row as a line of a table with these columns. */
+export const tableLine = (row: Record<string, string>, columns: readonly string[] = FACT_COLUMNS): string => `| ${columns.map(name => escape(row[name] ?? '')).join(' | ')} |`;
 /** A text as a YAML value of one line. */
 const scalar = (text: string): string => /^\p{L}[\p{L}\p{M}\p{N} ._,ʼ'’()&+/-]*$/u.test(text) && !/^(?:true|false|yes|no|on|off|null|y|n)$/i.test(text) ? text : JSON.stringify(text);
-const front = (title: string, description: string): string => `---\ntype: ${FACTS_TYPE}\ntitle: ${scalar(title)}\ndescription: ${scalar(description)}\n---\n`;
+export const frontmatter = (title: string, description: string, type = FACTS_TYPE): string => `---\ntype: ${type}\ntitle: ${scalar(title)}\ndescription: ${scalar(description)}\n---\n`;
 const HOW_TO_READ = 'Of one property, the row with the latest `from` that has come holds now; a row with a `to` holds only through that day. ' +
   'A change is a new row, so older rows are history.';
 /** `after`: the full page of the subject, beside which this one takes the rows of a year. */
 const subjectPage = (subject: string, after?: { id: string; year: string }): string =>
-  `${front(subject, `Values of ${subject} that change, a dated row for each change${after ? `; rows of ${after.year}, more are on ${after.id}` : ''}`)}${HOW_TO_READ}\n\n${HEAD.join('\n')}\n`;
-const NAMES_PAGE = `${front('Names in facts', 'Words that mean the same property in the tables of facts')}One line for each name: the first is the one the tables use, the others mean the same. ` +
+  `${frontmatter(subject, `Values of ${subject} that change, a dated row for each change${after ? `; rows of ${after.year}, more are on ${after.id}` : ''}`)}${HOW_TO_READ}\n\n${HEAD.join('\n')}\n`;
+const NAMES_PAGE = `${frontmatter('Names in facts', 'Words that mean the same property in the tables of facts')}One line for each name: the first is the one the tables use, the others mean the same. ` +
   'Other words for a subject are the aliases of its page.\n\n';
 
 /** The text of a page with these words after its `aliases`, whose own lines stay as they are, or null where that cannot be done or would not give them back. */
@@ -255,7 +258,7 @@ class Sheet {
 
   /** The row after the last one of its property, else after the last of its subject, or false where it does not fit or no table gives it back as it is. */
   add(row: Cells, limit = Number.POSITIVE_INFINITY): boolean {
-    if (this.bytes + Buffer.byteLength(rendered(row)) + 1 > limit) return false;
+    if (this.bytes + Buffer.byteLength(tableLine(row)) + 1 > limit) return false;
     const was = this.text;
     const count = this.rows.length;
     const lines = was.split('\n');
@@ -266,8 +269,8 @@ class Sheet {
     const after = fits.filter(one => own(one) && this.names.properties.key(one.cell('property')) === property).at(-1) ?? fits.filter(own).at(-1) ?? fits.at(-1);
     const heads = lines.flatMap((line, i) => line.trim() === HEAD[0] && lines[i + 1]?.trim() === HEAD[1] ? [i + 2] : []);
     const places: Array<[at: number, lines: string[]]> = [
-      ...(after ? [[after.at + 1, [rendered(row, after.columns)]] as [number, string[]]] : heads.map((at): [number, string[]] => [at, [rendered(row)]])),
-      [lines.at(-1)!.trim() === '' ? lines.length - 1 : lines.length, ['', ...HEAD, rendered(row)]],
+      ...(after ? [[after.at + 1, [tableLine(row, after.columns)]] as [number, string[]]] : heads.map((at): [number, string[]] => [at, [tableLine(row)]])),
+      [lines.at(-1)!.trim() === '' ? lines.length - 1 : lines.length, ['', ...HEAD, tableLine(row)]],
     ];
     for (const [at, added] of places) {
       this.text = [...lines.slice(0, at), ...added, ...lines.slice(at)].join('\n');

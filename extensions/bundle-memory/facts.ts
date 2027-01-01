@@ -91,11 +91,12 @@ function dayStart(year: number, month: number, day: number, zone: string): numbe
   let start = dayStarts.get(key);
   if (start === undefined) {
     if (dayStarts.size >= MAX_DAY_STARTS) dayStarts.clear();
-    dayStarts.set(key, start = firstInstant(wall, zone));
+    dayStarts.set(key, start = instantAt(wall, zone));
   }
   return start;
 }
-function firstInstant(wall: number, zone: string): number {
+/** The instant at which the clocks of the zone show `wall`, given as if it were UTC. */
+export function instantAt(wall: number, zone: string): number {
   // The offset at the guess, then at what it gives: the clocks may change in between.
   const guess = wall - (wallClock(wall, zone) - wall);
   return wall - (wallClock(guess, zone) - guess);
@@ -374,7 +375,7 @@ export interface FactsPage {
 }
 
 /** What OKFy asks of every page it writes, or null. */
-function closedFor(text: string): string | null {
+export function closedFor(text: string): string | null {
   if (text.includes('\r')) return 'its lines end in CR';
   if (!text.startsWith('---\n')) return 'it does not start with ---';
   const front = frontmatterOf(text);
@@ -427,6 +428,9 @@ function headOf(text: string): Pick<FactsPage, 'title' | 'also'> {
   }
 }
 
+/** The title of a page, or undefined. */
+export const titleOf = (text: string): string | undefined => headOf(text).title;
+
 export function factsPage({ id, text }: { id: string; text: string }, zone: string): FactsPage {
   const why = closedFor(text);
   const closed = why === null ? {} : { closed: why };
@@ -473,13 +477,14 @@ export class MemoryNames {
   }
 }
 
-export interface Facts { lines: FactLine[]; faults: FactFault[]; zone: string; names: MemoryNames; pages: readonly FactsPage[] }
+/** `rules`: the pages of rules over them (the `rules` option, rules.ts); none with it off. */
+export interface Facts { lines: FactLine[]; faults: FactFault[]; zone: string; names: MemoryNames; pages: readonly FactsPage[]; rules: ReadonlyArray<{ id: string; text: string }> }
 
 /** The facts of a memory's pages of facts, the names page among them. */
 export const readFacts = (pages: ReadonlyArray<{ id: string; text: string }>, zone: string): Facts => allFacts(pages.map(page => factsPage(page, zone)), zone);
 
 /** The same of pages that are read already. The order of the pages says nothing. */
-export function allFacts(read: readonly FactsPage[], zone: string): Facts {
+export function allFacts(read: readonly FactsPage[], zone: string, rules: Facts['rules'] = []): Facts {
   const pages = [...read].sort((a, b) => (a.id < b.id ? -1 : 1));
   const names = new MemoryNames(pages);
   const rows = pages.flatMap(page => page.rows).sort((a, b) => a.at.start - b.at.start);
@@ -493,5 +498,5 @@ export function allFacts(read: readonly FactsPage[], zone: string): Facts {
     const propertyNames = spelled(property, own.map(row => row.property), names.properties);
     return { subject: subjectNames[0]!, property: propertyNames[0]!, rows: own, subjectNames, propertyNames };
   });
-  return { lines, faults: pages.flatMap(page => page.faults), zone, names, pages };
+  return { lines, faults: pages.flatMap(page => page.faults), zone, names, pages, rules: [...rules].sort((a, b) => (a.id < b.id ? -1 : 1)) };
 }

@@ -51,6 +51,8 @@ import { bindConfirmedReads, type ConfirmedRead } from './confirmed-reads.js';
 import { GIT_ID_RE } from './digests.js';
 import type { FactsOption } from './facts-read.js';
 import { askFacts, FACTS_TOOL_NAME } from './facts-tool.js';
+import { askRules, RULES_TOOL_NAME } from './rules-read.js';
+import type { Facts } from './facts.js';
 import { FactsKept } from './notes-scope.js';
 import type { OkfyQuery } from './notes-scope.js';
 
@@ -80,7 +82,7 @@ export class MainReads {
 
   /** `facts`: the option of that name, for a search (searchNotes) and the facts tool. */
   constructor(root: string, facts?: FactsOption) {
-    this.facts = facts && new FactsKept(facts.timeZone);
+    this.facts = facts && new FactsKept(facts);
     // The DNA is neither read nor served here.
     this.bundle = new BundleStore({ bundlePath: root, dnaSha256: '' });
   }
@@ -124,12 +126,12 @@ export class MainReads {
     if (asked === undefined && nextPage) return restart('commit-missing', epoch);
     const bound = bindConfirmedReads(this.bundle, { commit, tree }, this.facts !== undefined);
     if (bound.status !== 'bound') return { text: bound.reason, isError: true };
-    if (tool === FACTS_TOOL_NAME && this.facts) {
+    if ((tool === FACTS_TOOL_NAME || (tool === RULES_TOOL_NAME && this.facts?.option.rules)) && this.facts) {
       const facts = bound.reads.facts(this.facts);
       bound.reads.end();
       if (facts.status !== 'answered') return { text: facts.reason, isError: true };
-      const answer = askFacts(facts.answer, input, Date.now());
-      return typeof answer === 'string' ? failed(`facts: ${answer}`) : { text: JSON.stringify({ ...answer, commit }), isError: false };
+      const answer = (tool === RULES_TOOL_NAME ? askRules : askFacts)(facts.answer, input, Date.now());
+      return typeof answer === 'string' ? failed(`${tool}: ${answer}`) : { text: JSON.stringify({ ...answer, commit }), isError: false };
     }
     const read: ConfirmedRead = tool === 'okfy_query' ? await bound.reads.search(args, okfy, timelineTool, this.facts) : bound.reads.read(tool, args);
     bound.reads.end();
@@ -138,6 +140,25 @@ export class MainReads {
     }
     if (read.status === 'absent') return failed(`there is no note ${read.id} in commit ${commit} of ${branch} (epoch: ${epoch.status})`);
     return { text: read.reason, isError: true };
+  }
+
+  /** The facts of the commit that the checked-out branch names now, left out where it is still `known`; null where the notes cannot be read now. */
+  factsNow(known?: string): { commit: string; facts?: Facts } | null {
+    if (!this.facts) return null;
+    try {
+      const head = this.head();
+      const commit = head?.startsWith(BRANCHES) ? this.refs(head).get(head) : undefined;
+      if (!commit) return null;
+      if (commit === known) return { commit };
+      const tree = this.treeOf(commit);
+      const bound = tree && bindConfirmedReads(this.bundle, { commit, tree }, true);
+      if (!bound || bound.status !== 'bound') return null;
+      const read = bound.reads.facts(this.facts);
+      bound.reads.end();
+      return read.status === 'answered' ? { commit, facts: read.answer } : null;
+    } catch {
+      return null;
+    }
   }
 
   /** The full name of the ref HEAD stands for; null when HEAD is detached. Throws when Git cannot say. */

@@ -748,8 +748,8 @@ export interface ResolvedIdleReviewConfig {
 
 /** nativeReview.v1IdleReview.fold: the most timeline pages one idle plan may list in "folded". */
 export const MAX_IDLE_REVIEW_FOLDED = 20;
-/** facts: the most pages of facts one plan may write: one for each row and each name a Review may give (facts-write.ts), and the names page. */
-export const MAX_FACTS_WRITES = 301;
+/** facts: the most pages of facts one plan may write: one for each row and each name a Review may give (facts-write.ts), and the names page; with `rules` one for each event and each rule too (rules-write.ts). */
+export const MAX_FACTS_WRITES = 591;
 /**
  * The most operations one write journal records: the updates of the largest plan, its timeline page, its folds and its pages of
  * facts. A journal with more is not read back, and the plan it stands for, cut off by a crash or a stop, is then never settled.
@@ -904,6 +904,14 @@ export interface BundleMemoryConfig {
    * those pages are notes like any other. Default false.
    */
   facts?: boolean;
+  /**
+   * Rules over the facts (rules.ts; needs `facts`): a Review also gives events, dated rows of what happened, and rules, Datalog with the
+   * words of the Event Calculus, and the Host writes both: events on the pages of facts, rules in code blocks on pages of the type `rules`,
+   * one for each topic under notes/rules/. The Host works out what follows, tells it beside the facts of a search, answers the tool
+   * memory--rules, and at the time that a rule `remind(...) on T` or `alarm(...) on T` gives wakes the agent, who tells the person
+   * (reminders.ts). A conclusion permits nothing. The bundle has to declare the type `rules` too. Default false.
+   */
+  rules?: boolean;
 }
 
 /**
@@ -952,6 +960,7 @@ export interface ResolvedBundleMemoryConfig {
   gitPublication?: true;
   /** Present only when it is turned on. */
   facts?: true;
+  rules?: true;
 }
 
 export const DEFAULT_DNA_ALERT_KIND = 'bundle-dna-unavailable';
@@ -1638,6 +1647,8 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   if (raw.facts === true && raw.gitPublication !== true) {
     throw new Error('bundle-memory facts requires gitPublication: true (the pages of facts are written with the whole Review, or not at all)');
   }
+  if (raw.rules !== undefined && typeof raw.rules !== 'boolean') throw new Error('bundle-memory rules must be true or false');
+  if (raw.rules === true && raw.facts !== true) throw new Error('bundle-memory rules requires facts: true (rules say what follows from facts)');
   if (nativeReview.pilotItinerary && reviewInstructions) {
     throw new Error('bundle-memory pilotItinerary requires review guidance off');
   }
@@ -1663,6 +1674,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
     ...(ownerAdoption ? { ownerAdoption } : {}),
     ...(raw.gitPublication === true ? { gitPublication: true as const } : {}),
     ...(raw.facts === true ? { facts: true as const } : {}),
+    ...(raw.rules === true ? { rules: true as const } : {}),
   };
 }
 

@@ -200,8 +200,8 @@ describe('facts in a Review', () => {
   test('a conversation whose memory does not declare the type is not switched to with facts on', () => {
     const [s, declared] = [scene(), scene({ pages: { 'meta/extraction-plan': '---\ntype: ExtractionPlan\ntypes: [Memory, timeline, facts]\n---\nP.\n' } })];
     const { store } = s.coordinator;
-    expect([sessionBundleRefusal(s.bundle, store), sessionBundleRefusal(declared.bundle, store, true)]).toEqual([null, null]);
-    expect(sessionBundleRefusal(s.bundle, store, true)).toContain('does not declare the type facts');
+    expect([sessionBundleRefusal(s.bundle, store), sessionBundleRefusal(declared.bundle, store, ['facts'])]).toEqual([null, null]);
+    expect(sessionBundleRefusal(s.bundle, store, ['facts'])).toContain('does not declare the type facts');
   });
   test('a page that Git does not have, and one of the type outside the folder, are let be as changed ones are', async () => {
     const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);

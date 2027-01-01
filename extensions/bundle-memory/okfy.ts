@@ -133,7 +133,7 @@ export async function queryMemory(
   callTool: CallTool,
   text: string,
   /** `facts`: the `facts` option is on, and its pages are no hits. */
-  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean },
+  options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean | { rules?: true } },
   /** The version to read (ReviewPublications.head); absent: the files. Here and in the two reads below. */
   commit?: string,
 ): Promise<ReviewQueryResult> {
@@ -798,7 +798,7 @@ function reviewWritePlan(plan: PublicationPlan, ledgerBeforePublication: LedgerB
 export interface ReviewMemory {
   readNote(note: SharedNote): Promise<string>;
   /** `type: 'timeline'`: the Host's timeline records alone; without it they are left out (queryMemory). */
-  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean }): Promise<ReviewQueryResult>;
+  query?(text: string, options?: { n?: number; maxTokens?: number; type?: 'timeline'; facts?: boolean | { rules?: true } }): Promise<ReviewQueryResult>;
   show?(conceptId: string, options?: { maxChars?: number }): Promise<ReviewShowResult>;
   /** The core/ and notes/ concepts on disk now (listMemory), for a lookup's "tree"; `without`: a type left out. Absent: no tree is served. */
   list?(without?: string): Promise<ReviewListing>;
