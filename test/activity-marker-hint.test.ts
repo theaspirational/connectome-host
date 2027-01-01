@@ -34,9 +34,9 @@ async function setUp() {
 // The metadata zulip_mcp gives each marker, less the keys no hint is read from.
 const markers: Array<[string, Record<string, unknown>]> = [
   ['a reaction', { reaction: true, action: 'add', emoji: 'tada', targetMessageId: '3', isDM: false }],
-  ['an edit', { change: 'edit', targetMessageId: '3', topic: 'last week', isDM: false }],
+  ['an edit', { change: 'edit', targetMessageId: '3', targetMessageIds: ['3'], topic: 'last week', isDM: false }],
   ['a move', { change: 'move', targetMessageId: '3', targetMessageIds: ['3', '4'], topic: 'last week', previousTopic: 'older', isDM: false }],
-  ['a deletion', { change: 'delete', targetMessageId: '3', topic: 'last week', isDM: false }],
+  ['a deletion', { change: 'delete', targetMessageId: '3', targetMessageIds: ['3'], topic: 'last week', isDM: false }],
   ['a system notice', { system: true, kind: 'reconnected' }],
 ];
 
@@ -103,11 +103,13 @@ test('moving the message an addressed push brought takes typing along', async ()
   expect(nextHint()).toEqual({ ...origin, topic: '✔ standup', threadId: '✔ standup' });
 });
 
-test('a topic named by an addressed push stays when the message before it is moved', async () => {
-  const { module, nextHint, incoming } = await setUp();
-  await incoming({ topic: 'standup' }, 'standup');
-  const origin = { mcplChannelId: 'zulip:general', topic: 'pushed' };
-  await module.onProcess({ type: 'mcpl:push-event', tags: ['chat:addressed', 'chat:from-human'], origin } as never, {} as never);
-  await incoming(moved);
-  expect(nextHint()).toEqual(origin);
-});
+for (const [name, id] of [['an addressed push', { messageId: '9' }], ['an addressed push without a message id', {}]] as const) {
+  test(`a topic named by ${name} stays when the message before it is moved`, async () => {
+    const { module, nextHint, incoming } = await setUp();
+    await incoming({ topic: 'standup' }, 'standup');
+    const origin = { mcplChannelId: 'zulip:general', ...id, topic: 'pushed' };
+    await module.onProcess({ type: 'mcpl:push-event', tags: ['chat:addressed', 'chat:from-human'], origin } as never, {} as never);
+    await incoming(moved);
+    expect(nextHint()).toEqual(origin);
+  });
+}
