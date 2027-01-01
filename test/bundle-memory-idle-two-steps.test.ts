@@ -106,7 +106,7 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
     }
   }
   const pages = (at = 'notes'): string[] => readdirSync(join(bundlePath, at), { withFileTypes: true }).flatMap((entry) =>
-    (entry.isDirectory() ? pages(join(at, entry.name)) : [join(at, entry.name).replace(/\.md$/, '')])).sort();
+    (entry.isDirectory() ? pages(`${at}/${entry.name}`) : [`${at}/${entry.name}`.replace(/\.md$/, '')])).sort();
   const written: string[] = [];
   const refuse = { next: null as string | null };
   const memory: ReviewMemory = {

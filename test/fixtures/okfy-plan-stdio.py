@@ -34,8 +34,9 @@ class Refused(Exception):
 
 
 def git(*args, data=None, env=None):
-    return subprocess.run(["git", "-C", str(root), *args], input=data, check=True, capture_output=True,
-                          env={**os.environ, **(env or {})}).stdout
+    # Never this process's own input: on Windows a child that gets it waits as long as it is read.
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env={**os.environ, **(env or {})},
+                          **({"stdin": subprocess.DEVNULL} if data is None else {"input": data})).stdout
 
 
 def text(*args, **kw):
