@@ -18,11 +18,12 @@ export interface Atom { name: string; args: Term[]; on?: Term }
 export type Aggregate = 'sum' | 'count' | 'min' | 'max';
 export type Literal = { l: 'atom'; not: boolean; atom: Atom } | { l: 'cmp'; op: string; a: Term; b: Term } | { l: 'agg'; op: string; a: Term; fn: Aggregate; of?: Term; body: Literal[] };
 export interface Rule { page: string; text: string; head: 'rule' | 'starts' | 'ends' | 'never'; atom: Atom; body: Literal[] }
-export interface About { name: string; args: string[]; text: string }
+export interface About { name: string; args: string[]; text: string; page: string; source: string }
 /** A name that no row and no rule gives yet, and the words in quotes that none has. */
 export interface Expected { expects: string; words: string[] }
 
-export class RuleFault extends Error {}
+/** `expects`: the statement that would make it right, where a name is only not known yet. */
+export class RuleFault extends Error { constructor(message: string, readonly expects?: string) { super(message); } }
 export const fail = (why: string): never => { throw new RuleFault(why); };
 
 // ---------------------------------------------------------------- names
@@ -32,7 +33,7 @@ export const TODAY = 'today';
 export const NOW = 'now';
 /** The names of conclusions that the Host tells the person by itself (reminders.ts). */
 export const REMINDERS = ['remind', 'alarm'] as const;
-const RESERVED: ReadonlySet<string> = new Set(['value', 'day_off', ...REMINDERS]);
+const RESERVED: ReadonlySet<string> = new Set(['value', ...REMINDERS]);
 /** The words for subjects and objects, and those for properties and events (MemoryNames). */
 export interface RuleNames { subjects: FactNames; properties: FactNames }
 export const noNames = (): RuleNames => ({ subjects: new FactNames(), properties: new FactNames() });
@@ -76,8 +77,8 @@ const isVariable = (word: string): boolean => /^(?:_|\p{Lu})/u.test(word);
 export const isWild = (name: string): boolean => name.startsWith('_');
 const AGGREGATES: ReadonlySet<string> = new Set(['sum', 'count', 'min', 'max']);
 /** What each function takes. */
-const CALLS: Record<CallName, { takes: number; like: string }> = {
-  workday: { takes: 2, like: 'workday(D, 2)' }, time: { takes: 2, like: 'time(D, 08:00)' }, day: { takes: 1, like: 'day(now)' },
+const CALLS: Record<CallName, { takes: number; also?: number; like: string }> = {
+  workday: { takes: 2, also: 3, like: 'workday(D, 2), or workday(D, 2, "exchange") to leave out the days off of the exchange too' }, time: { takes: 2, like: 'time(D, 08:00)' }, day: { takes: 1, like: 'day(now)' },
   clock: { takes: 1, like: 'clock(now)' }, weekday: { takes: 1, like: 'weekday(today)' },
 };
 const isCall = (word: string): word is CallName => Object.hasOwn(CALLS, word);
@@ -144,7 +145,7 @@ class Parser {
       const said = this.t[this.at++];
       if (said?.k !== 'str') return fail(form);
       this.end();
-      return { name, args, text: said.text };
+      return { name, args, text: said.text, page, source: text };
     }
     if (this.is('expects', 'word') && this.t[this.at + 1]?.k !== 'sym') {
       this.at++;
@@ -186,7 +187,8 @@ class Parser {
     if (this.take('not', 'word')) return { l: 'atom', not: true, atom: this.atom() };
     const [t, next] = [this.t[this.at], this.t[this.at + 1]];
     const opens = next?.k === 'sym' && next.text === '(';
-    if (t && (t.k === 'word' && !isVariable(t.text) && t.text !== TODAY && t.text !== NOW && !(isCall(t.text) && opens) && !(AGGREGATES.has(t.text) && next?.text === '{') || t.k === 'str' && opens)) {
+    const compared = next?.k === 'sym' && ['=', '!=', '<', '<=', '>', '>='].includes(next.text);
+    if (t && !compared && (t.k === 'word' && !isVariable(t.text) && t.text !== TODAY && t.text !== NOW && !(isCall(t.text) && opens) && !(AGGREGATES.has(t.text) && next?.text === '{') || t.k === 'str' && opens)) {
       return { l: 'atom', not: false, atom: this.atom() };
     }
     const a = this.aggregate() ?? this.term();
@@ -237,7 +239,7 @@ class Parser {
         const args = [this.term()];
         while (this.take(',')) args.push(this.term());
         this.need(')');
-        if (args.length !== CALLS[t.text].takes) fail(`${t.text} is written ${CALLS[t.text].like}`);
+        if (args.length !== CALLS[t.text].takes && args.length !== CALLS[t.text].also) fail(`${t.text} is written ${CALLS[t.text].like}`);
         return { t: 'call', fn: t.text, args };
       }
     }
@@ -309,7 +311,9 @@ export function statementName(text: string, names: RuleNames = noNames()): strin
 /** Every name that a statement gives, also one that ran together with the next because its dot is missing. */
 export function headsOf(text: string, names: RuleNames): string[] {
   const own = statementName(text, names);
-  const more = [...text.matchAll(new RegExp(String.raw`${HEAD_NAME}\s*\((?:[^()"]|"[^"]*"|\([^()]*\))*\)?\s*(?:on\s+[^:]+?)?:-`, 'gu'))].map(([, name]) => knownName(name!.replace(/"/g, ''), names));
+  // Also where what follows the name is the slip: `late W) :- ...`.
+  const lead = /:-/.test(text) ? new RegExp(String.raw`^\s*(?:(?:starts|ends)\s+)?(?!(?:starts|ends|never|about|expects)\b)${HEAD_NAME}`, 'u').exec(text)?.[1] : undefined;
+  const more = [...(lead ? [[text, lead]] : []), ...text.matchAll(new RegExp(String.raw`${HEAD_NAME}\s*\((?:[^()"]|"[^"]*"|\([^()]*\))*\)?\s*(?:on\s+[^:]+?)?:-`, 'gu'))].map(([, name]) => knownName(name!.replace(/"/g, ''), names));
   return [...new Set([...(own && !/^\s*(?:about|expects)\b/.test(text) ? [own] : []), ...more])];
 }
 

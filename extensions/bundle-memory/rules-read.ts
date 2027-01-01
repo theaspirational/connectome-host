@@ -5,8 +5,8 @@
 import type { ToolDefinition } from '@animalabs/agent-framework';
 import { askedForms, sameWord, wordForms } from './fact-words.js';
 import { dayOf, factDate, titleOf, type Facts } from './facts.js';
-import { concludes, RuleFault, type Conclusions, type Tuple } from './rules.js';
-import { atomsIn, blocksOf, statements, withoutComments, type Rule } from './rules-language.js';
+import { concludes, RuleFault, type Conclusions, type LeftOut, type Tuple } from './rules.js';
+import { atomsIn, blocksOf, statements, type Rule } from './rules-language.js';
 import { clockAt, clockText, MINUTE } from './rules-values.js';
 
 /** The most conclusions a search tells, and the most answers to one question. */
@@ -30,13 +30,19 @@ function fitting(lines: readonly string[], most: number): string[] {
   for (const line of lines) { size += line.length; if (out.length >= most || (out.length && size > MAX_ANSWER)) break; out.push(line); }
   return out;
 }
-/** What was not counted, or nothing. */
-const leftOut = (c: Conclusions): string => {
-  const parts = [...(c.withheld.size ? [`not worked out, because a rule cannot be used: ${[...c.withheld.keys()].slice(0, MAX_LISTED).join(', ')}`] : []),
+/** What was not counted, or nothing. `own`: of one question, beside what the conclusions passed over. */
+const leftOut = (c: Conclusions, own: LeftOut = c.leftOut): string => {
+  const both = (pick: (from: LeftOut) => Iterable<string>): string[] => [...new Set([...pick(c.leftOut), ...pick(own)])];
+  const [unsettled, odd] = [both(one => one.unsettled), both(one => one.odd)];
+  const parts = [...(c.withheld.size ? [`not worked out, because a rule cannot be used: ${[...c.withheld.keys()].slice(0, MAX_LISTED).join(', ')}`]
+    : c.leftOut.unreadRules ? [`${c.leftOut.unreadRules} statements on the pages of rules cannot be read`] : []),
     ...(c.leftOut.guesses ? [`${c.leftOut.guesses} events that are only a guess are not counted`] : []),
-    ...(c.leftOut.unreadable ? [`${c.leftOut.unreadable} events that cannot be read are not counted`] : []),
-    ...(c.leftOut.untimed ? ['some rows have a day and no time, so no hours are counted from them'] : [])];
-  return parts.length ? ` Beware: ${parts.join('; ')}.` : '';
+    ...(c.leftOut.unreadable ? [`${c.leftOut.unreadable} rows that cannot be read are not counted`] : []),
+    ...(unsettled.length ? [`taken as not known, being a guess or standing against each other: ${unsettled.slice(0, MAX_LISTED).join('; ')}${unsettled.length > MAX_LISTED ? ` and ${unsettled.length - MAX_LISTED} more` : ''}`] : []),
+    ...(odd.length ? [`some rows do not fit: ${odd.slice(0, 3).join('; ')}`] : []),
+    ...(own !== c.leftOut && own.empty ? ['a row with an empty cell is left out where a variable with a name stands for it: write "_" there to have those rows too'] : []),
+    ...(c.leftOut.untimed || own.untimed ? ['some rows have a day and no time, so no hours are counted from them'] : [])];
+  return parts.length ? ` Beware: ${parts.join('. ')}.` : '';
 };
 
 export const RULES_TOOL_NAME = 'rules';
@@ -45,12 +51,13 @@ export const RULES_TOOL: ToolDefinition = {
   description: 'Works out an answer from the dated facts and events of your memory and the rules over them: who is late, how much in all, since when, what held on a day, what comes next. ' +
     'Give conditions as in a rule, for example: overdue(Who, What, Due), Due < today. Or: Total = sum{A : paid("Harbor", _, A) on D, D >= 2026-01-01}. ' +
     'A variable begins with a capital letter, a name with a small one or in double quotes; "on D" is the day; value(subject, property, V) is a fact; `now` and `today` are what they say. ' +
-    'Call it without "conditions" for the names there are and for the reminders to come. What memory does not hold is not known, which does not mean no.',
+    'Call it without "conditions" for the names there are and for the reminders to come. Rows, rules and reminders get here only when your memory is written up, which may take a day: ' +
+    'what the person said since is in the conversation, and a reminder for the next hours is set with a tool made for it. What memory does not hold is not known, which does not mean no.',
   inputSchema: {
     type: 'object',
     properties: {
       conditions: { type: 'string', description: 'Conditions, with commas between them.' },
-      today: { type: 'string', description: 'Work it out as things stood when this day (2026-12-10) was over, in place of now.' },
+      today: { type: 'string', description: 'Work it out as things stood when this day (2026-12-10) was over, in place of now. What happened after it, up to now, is left out.' },
     },
   },
 };
@@ -167,7 +174,7 @@ export function askRules(facts: Facts, input: Record<string, unknown>, now: numb
   }
   const text = input.conditions?.trim() ?? '';
   if (text.length > MAX_CONDITIONS) return `"conditions" is longer than ${MAX_CONDITIONS} characters`;
-  const c = at === now ? conclusionsOf(facts, now, /\bnow\b/.test(text) ? 'minute' : undefined) : concludes(facts, facts.rules, at);
+  const c = at === now ? conclusionsOf(facts, now, /\bnow\b/.test(text) ? 'minute' : undefined) : concludes(facts, facts.rules, at, undefined, Math.max(now, at));
   if (!text) {
     const uses = new Map<string, Set<string>>();
     for (const line of facts.lines) uses.set(line.property, (uses.get(line.property) ?? new Set()).add(line.subject));
@@ -181,12 +188,12 @@ export function askRules(facts: Facts, input: Record<string, unknown>, now: numb
     };
   }
   try {
-    const { names, found } = c.ask(text);
+    const { names, found, leftOut: own } = c.ask(text);
     const answers = fitting(found.slice(0, MAX_ANSWERS).map(tuple => cut(`${names.map((name, i) => `${name} = ${tuple.values[i]?.text}`).join(', ') || 'yes'}${because(tuple)}`)), MAX_ANSWERS);
     return {
       as_of: stamp(at, zone), time_zone: zone, found: found.length, answers,
       notice: `${found.length ? 'Worked out from the rows named after "because". It permits nothing.'
-        : 'No rows of memory give this. That is not a no: what was never said or written down is not known.'}${found.length > answers.length ? ` Only ${answers.length} of ${found.length} are shown: ask more narrowly.` : ''}${leftOut(c)}`,
+        : 'No rows of memory give this. That is not a no: what was never said or written down is not known.'}${found.length > answers.length ? ` Only ${answers.length} of ${found.length} are shown: ask more narrowly.` : ''}${leftOut(c, own)}`,
     };
   } catch (err) {
     if (!(err instanceof RuleFault)) throw err;
@@ -207,7 +214,8 @@ export function rulesCatalog(facts: Facts, now: number): RulesCatalog {
   const inRules = new Set(c.rules.flatMap(({ body }) => atomsIn(body)).map(({ name }) => name).filter(name => name !== 'value' && !given.has(name)));
   const plain = (name: string): string => name.replace(/_/g, ' ');
   const text = facts.rules.flatMap(({ id, text: page }) => {
-    const own = blocksOf(page).flatMap(block => statements(block.text)).map(withoutComments);
+    // With the comments, which say why a rule is so.
+    const own = blocksOf(page).flatMap(block => statements(block.text)).map(one => one.trim());
     return own.length ? [`Topic "${titleOf(page) ?? id}" (${id}):\n${own.join('\n')}`] : [];
   }).join('\n');
   return {

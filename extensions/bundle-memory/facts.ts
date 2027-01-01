@@ -95,11 +95,12 @@ function dayStart(year: number, month: number, day: number, zone: string): numbe
   }
   return start;
 }
-/** The instant at which the clocks of the zone show `wall`, given as if it were UTC. */
+/** The instant at which the clocks of the zone show `wall`, given as if it were UTC; where they leap over it, as much later as they leap. */
 export function instantAt(wall: number, zone: string): number {
   // The offset at the guess, then at what it gives: the clocks may change in between.
   const guess = wall - (wallClock(wall, zone) - wall);
-  return wall - (wallClock(guess, zone) - guess);
+  const at = wall - (wallClock(guess, zone) - guess);
+  return wallClock(at, zone) < wall ? Math.max(at, guess) : at;
 }
 
 /** The day of the zone that `ms` falls on, as 2026-12-28. */

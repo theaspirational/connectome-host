@@ -114,7 +114,7 @@ describe('a name with a slip is an error that names the right one', () => {
     expect(fault('a(T) :- remind(T).')).toContain('told by the host');
   });
   test('what is expected is no slip, and an event that nobody knows a word like is asked about too', () => {
-    expect(fault('a(T) :- зупинено(T).')).toContain('expects зупинено(...)');
+    expect(fault('a(T) :- зупинено(T).')).toContain('expects зупинено.');
     expect(fault('expects зупинено(препарат).\na(T) :- зупинено(T).')).toBe('');
     expect(fault('expects value("таблетки", "запас").\na(V) :- value("таблетки", "запас", V).')).toBe('');
     expect(fault('a(D) :- приймає("мазь") on D.')).toBe('');

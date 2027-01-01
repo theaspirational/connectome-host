@@ -95,7 +95,7 @@ describe('no wrong conclusion without a word', () => {
   });
   test('what is left out is said', () => {
     const pages = world([row('paid', 'Harbor', '', '5'), row('paid', 'Harbor', '', '50', '2026-12-11', '', 'guess'), row('paid', 'Harbor', '', 'much')], 'late(W) :- paid(W, .');
-    expect(ask(pages, { conditions: 'S = sum{A : paid(W, _, A)}' })).toMatchObject({ answers: [expect.stringContaining('S = 5')], notice: expect.stringMatching(/late.*1 events that are only a guess.*1 events that cannot be read/) });
+    expect(ask(pages, { conditions: 'S = sum{A : paid(W, _, A)}' })).toMatchObject({ answers: [expect.stringContaining('S = 5')], notice: expect.stringMatching(/late.*1 events that are only a guess.*1 rows that cannot be read/) });
     expect(rulesAnswer(memoryOf(pages), 'who is late', NOW)).toMatchObject({ concluded_notice: expect.stringContaining('late') });
   });
   test('the day asked about is a day of the zone, and a state rests on no order of rows', () => {
@@ -180,7 +180,7 @@ describe('what the second review found', () => {
     expect([c.faults, said(c, 'total'), said(c, 'fee'), said(c, 'short')]).toEqual([[], ['Harbor, $100', 'Linden, 1000'], ['Harbor, $10, $90'], []]);
   });
   test('words about a name are no rule that gives it', () => {
-    expect(mended({ rules: change(['about answered(who): "an answer came".', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([expect.stringContaining('expects answered(...)')]);
-    expect(mended({ rules: change(['about answered(who): "an answer came".', 'expects answered(who).', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([]);
+    expect(mended({ rules: change(['about answered(who): "an answer came".', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([expect.stringContaining('expects answered.')]);
+    expect(mended({ rules: change(['about answered(who): "an answer came".', 'expects answered.', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([]);
   });
 });

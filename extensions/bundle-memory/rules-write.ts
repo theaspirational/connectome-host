@@ -11,7 +11,7 @@ import { FACTS_PAGE_BYTES, frontmatter, tableLine, type WriteOptions } from './f
 import { noteBytes } from './note-size.js';
 import { concludes, eventRows, isEventHead, NOT_REACHED, type Conclusions } from './rules.js';
 import { blocksOf, knownName, readRules, readStatement, REMINDERS, ruleName, RULES_MARK, RULES_PREFIX, RULES_TYPE, statementName, statements, withoutComments, type RuleNames } from './rules-language.js';
-import { readDay } from './rules-values.js';
+import { readDay, readValue } from './rules-values.js';
 
 export const EVENT_COLUMNS = ['event', 'subject', 'object', 'amount', 'on', 'until', 'basis'] as const;
 const ROW_COLUMNS = EVENT_COLUMNS.filter(name => name !== 'subject');
@@ -55,7 +55,7 @@ export function parseGivenRules(events: unknown, rules: unknown, late = false): 
 // ---------------------------------------------------------------- events
 /** One event is known by what it says, however it is spelt; `until` and the basis may be put right by a later row. */
 const eventKey = (names: RuleNames, zone: string, row: EventCells): string =>
-  JSON.stringify([knownName(row.event, names), names.subjects.key(row.subject), names.subjects.key(row.object), row.amount.replace(/[\s,]/g, '').toUpperCase(), readDay(row.on, zone)?.key ?? row.on]);
+  JSON.stringify([knownName(row.event, names), names.subjects.key(row.subject), names.subjects.key(row.object), row.amount && readValue(row.amount, zone).key, readDay(row.on, zone)?.key ?? row.on]);
 const cellsOf = (row: TableRow, title?: string): EventCells => { const cell = cellOf(row, title); return Object.fromEntries(EVENT_COLUMNS.map(name => [name, cell(name)])) as EventCells; };
 const shown = (row: GivenEvent): string => `event ${EVENT_COLUMNS.map(name => row[name]).join(' | ')}`;
 const head = (columns: readonly string[]): string[] => [`| ${columns.join(' | ')} |`, `|${' --- |'.repeat(columns.length)}`];
@@ -91,12 +91,14 @@ const subjectPage = (subject: string, after?: { id: string; year: string }): str
 export interface RulesWritten {
   writes: Array<{ id: string; mode: 'create' | 'update'; content: string }>;
   added: number; known: number; removed: number; unusable: number; rulesAdded: number; rulesRemoved: number;
+  /** Rules that wait because the one they replace cannot be removed now. */
+  rulesHeld: number;
 }
 
 /** The pages with the given events and rules on them. `given` has to be what `mendRules` left. */
 export function writeRules(given: GivenRules, facts: Facts, { taken = () => false, still = new Set(), limit = FACTS_PAGE_BYTES }: WriteOptions = {}): RulesWritten {
   const { zone, names } = facts;
-  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0 };
+  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0, rulesHeld: 0 };
   const sheets: Sheet[] = facts.pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(page => ({ id: page.id, title: page.title, before: page.text, text: page.text, closed: !isOpen(page, still) }));
   const topics: Sheet[] = facts.rules.map(page => ({ ...page, title: titleOf(page.text), before: page.text, closed: !isOpen(page, still) || (blocksOf(page.text).some(({ end }) => end === null) && readRules(page.id, page.text, zone, names).faults.length > 0) }));
   const there = (id: string): boolean => [...sheets, ...topics].some(sheet => sheet.id === id) || taken(id);
@@ -138,23 +140,38 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     sheets.push(made);
     return made;
   };
-  /** The row in the place of the one that says less, where its table has a column for all of it. */
+  /** The row in the place of the one that says less. What a person wrote in columns of their own stays, and a column that the table lacks is added. */
   const replaced = (sheet: Sheet, row: EventCells): boolean => {
-    const at = tableRows(sheet.text, isEventHead).filter(one => key(cellsOf(one, sheet.title)) === key(row));
+    const mine = (text: string): TableRow[] => tableRows(text, isEventHead).filter(one => key(cellsOf(one, sheet.title)) === key(row));
+    const at = mine(sheet.text);
+    if (at.length !== 1) return false;
+    const old = at[0]!;
+    const lacks = EVENT_COLUMNS.filter(name => row[name] && name !== 'subject' && !old.columns.includes(name));
+    const cells = { ...Object.fromEntries(old.columns.map(name => [name, old.cell(name)])), ...Object.fromEntries(Object.entries(row).filter(([name]) => old.columns.includes(name) || lacks.some(one => one === name))) };
     const lines = sheet.text.split('\n');
-    if (at.length !== 1 || !EVENT_COLUMNS.every(name => !row[name] || at[0]!.columns.includes(name) || name === 'subject')) return false;
-    lines[at[0]!.at] = tableLine(row, at[0]!.columns);
-    if (noteBytes(lines.join('\n')) > limit) return false;
-    sheet.text = lines.join('\n');
+    lines[old.at] = tableLine(cells, [...old.columns, ...lacks]);
+    if (lacks.length) {
+      const more = (i: number, added: string): void => { const own = lines[i]!.trimEnd(); lines[i] = `${own}${own.endsWith('|') && !own.endsWith('\\|') ? '' : ' |'} ${added} |`; };
+      let head = old.at;
+      while (lines[head - 1]?.includes('|')) head--;
+      for (let i = head; lines[i]?.includes('|'); i++) if (i !== old.at) for (const name of lacks) more(i, i === head ? name : i === head + 1 ? '---' : '');
+    }
+    const text = lines.join('\n');
+    const now = mine(text);
+    if (noteBytes(text) > limit || tableRows(text, isEventHead).length !== tableRows(sheet.text, isEventHead).length || now.length !== 1 || EVENT_COLUMNS.some(name => cellsOf(now[0]!, sheet.title)[name] !== (name === 'subject' ? cellsOf(old, sheet.title).subject : row[name]))) return false;
+    sheet.text = text;
     return true;
   };
-  for (const { remove, ...row } of given.events) {
+  for (const { remove, ...own } of given.events) {
     if (remove) continue;
+    let row: EventCells = own;
     if (eventFault(row, zone, names) !== null) { out.unusable++; continue; }
     const had = known.get(key(row));
     const [oldGuess, newGuess] = [/^guess/i.test(had?.cells.basis ?? ''), /^guess/i.test(row.basis)];
     // A guess takes nothing from what was said, and a pass over older messages changes no row that is there.
     if (had && (had.sheet.closed || (newGuess && !oldGuess) || (given.late && !(oldGuess && !newGuess)) || ((nameKey(had.cells.until) === nameKey(row.until) || !row.until) && !(oldGuess && !newGuess)))) { out.known++; continue; }
+    // What the row said beside that still holds.
+    if (had && !row.until) row = { ...row, until: had.cells.until };
     // The same event with what was not known of it before: its row says it now.
     if (had && replaced(had.sheet, row)) { known.set(key(row), { sheet: had.sheet, cells: row }); out.added++; continue; }
     if (had) drop(had.sheet, tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)));
@@ -172,11 +189,14 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     out.rulesRemoved += count;
   }
   const have = new Set(topics.flatMap(({ text }) => statementsOn(text)));
+  // A rule that could not be removed, as on a page that somebody is changing, would stand beside the one that was to replace it: then the new one waits.
+  const stuck = new Set(topics.filter(({ closed }) => closed).flatMap(({ text }) => statementsOn(text)).filter(own => removals.some(goes => goes(own))).flatMap(own => statementName(own, names) ?? []));
   for (const { remove, rule, topic, note } of given.rules) {
     if (remove || have.has(rule)) continue;
+    if (stuck.has(statementName(rule, names) ?? '')) { out.rulesHeld++; continue; }
     const added = [...(note ? [`% ${note}`] : []), rule];
     const own = topics.filter(({ title, closed }) => title && !closed && nameKey(title) === nameKey(topic)).sort((a, b) => a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
-    const fits = (sheet: Sheet): boolean => { const text = withRule(sheet.text, added); if (noteBytes(text) > limit) return false; sheet.text = text; return true; };
+    const fits = (sheet: Sheet): boolean => { const text = withRule(sheet.text, added); if (text === null || noteBytes(text) > limit) return false; sheet.text = text; return true; };
     if (!own.some(fits)) {
       const made: Sheet = { id: free(`${RULES_PREFIX}/${factSlug(topic)}`), title: topic, before: undefined, text: rulesPage(topic), closed: false };
       fits(made);
@@ -204,9 +224,17 @@ function removes(rule: string, names: RuleNames): (own: string) => boolean {
   const whole = name !== undefined && !(REMINDERS as readonly string[]).includes(name) ? name : undefined;
   return own => own === rule || (whole !== undefined && statementName(own, names) === whole);
 }
-/** The text with some lines before the end of its last block of rules, or in one of their own. */
-function withRule(text: string, added: readonly string[]): string {
+/** The text with a rule (`added`: its note, if it has one, and the rule) at the end of its last block of rules, or in one of its own; null where it would not be read there as it is. */
+function withRule(text: string, added: readonly string[]): string | null {
+  const next = placed(text, added);
+  return sameLists(statementsOn(next), [...statementsOn(text), added.at(-1)!]) ? next : null;
+}
+const sameLists = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((one, i) => one === b[i]);
+function placed(text: string, rule: readonly string[]): string {
   const block = blocksOf(text).at(-1);
+  // A comment of its own at the end of a block stays what it is, and becomes no note of the rule.
+  const last = block?.text.trimEnd().split('\n').at(-1) ?? '';
+  const added = last.trim().startsWith('%') ? ['', ...rule] : rule;
   // A block that goes to the end of the page is closed there.
   if (block?.end === null) return `${text.trimEnd()}\n${added.join('\n')}\n${block.fence}\n`;
   const at = block?.end;
@@ -221,12 +249,16 @@ function withoutRules(text: string, goes: (own: string) => boolean): { text: str
     const end = block.end ?? lines.length;
     const all = statements(block.text);
     const rest = block.text.slice(all.join('').length);
-    const kept = all.map(own => {
-      if (!goes(statement(own))) return own;
+    // A comment on the line of a statement's dot is that statement's, though it is read before the next one.
+    const beside = all.map((_, i) => /^[ \t]*%[^\n]*(?=\n|$)/.exec(all[i + 1] ?? rest)?.[0] ?? '');
+    const kept = all.map((own, i) => {
+      const text = own.slice(i === 0 ? 0 : beside[i - 1]!.length);
+      if (!goes(statement(own))) return text + beside[i]!;
       count++;
-      const above = own.lastIndexOf('\n\n');
-      return above < 0 ? '' : own.slice(0, above + 1);
-    }).join('') + rest;
+      // The one line above it is its note, as the Host writes it. What stands higher may be about more than this.
+      const above = text.slice(0, text.search(/^[ \t]*[^\s%]/m)).replace(/[ \t]*%[^\n]*\n$/, '');
+      return /%/.test(above) ? above : '';
+    }).join('') + rest.slice(beside.at(-1)?.length ?? 0);
     if (kept !== block.text) lines.splice(block.open + 1, end - block.open - 1, ...kept.replace(/^\n+/, '').split('\n').filter((own, i, every) => own !== '' || i < every.length - 1));
   }
   return { text: lines.join('\n'), count };
@@ -253,10 +285,16 @@ export function mendRules(given: GivenRules, facts: Facts, now: number, options:
   const key = (row: EventCells): string => eventKey(names, zone, row);
   const rows = given.events.length ? facts.pages.flatMap(({ text, title }) => tableRows(text, isEventHead).map(row => cellsOf(row, title))) : [];
   const have = new Set(rows.map(key));
+  const still = options.still ?? new Set<string>();
+  const closed = (page: { id: string; text: string }): boolean => !isOpen(page, still);
+  const held = new Map(given.events.some(({ remove }) => remove) ? facts.pages.filter(closed).flatMap(({ id, text, title }) => tableRows(text, isEventHead).map((row): [string, string] => [key(cellsOf(row, title)), id])) : []);
+  const notNow = (ids: readonly string[]): string => ids.some(id => still.has(id)) ? 'somebody is changing that page now, so nothing on it can be removed: leave it out, and give it again in a later Review'
+    : 'the page takes no change from the host, so nothing on it can be removed: leave it out, and say so on a note';
   const said = new Set<string>();
   for (const row of given.events) {
     if (row.remove) {
-      if (have.has(key(row))) own.events.push(row);
+      if (held.has(key(row))) faults.push(`${shown(row)}: ${notNow([held.get(key(row))!])}`);
+      else if (have.has(key(row))) own.events.push(row);
       // What was told and taken back between two Reviews never stood on a page: only a row that is much like one of the page is asked about.
       else if (rows.some(one => knownName(one.event, names) === knownName(row.event, names) && names.subjects.key(one.subject) === names.subjects.key(row.subject))) {
         faults.push(`${shown(row)}: there is no such row to remove: give its event, subject, object, amount and on as they stand on the page`);
@@ -271,13 +309,16 @@ export function mendRules(given: GivenRules, facts: Facts, now: number, options:
     said.add(key(row));
   }
 
-  const standing = facts.rules.flatMap(({ text }) => statementsOn(text).map(rule => ({ rule, title: titleOf(text) ?? '' })));
+  const standing = facts.rules.flatMap(page => statementsOn(page.text).map(rule => ({ rule, title: titleOf(page.text) ?? '', id: page.id, closed: closed(page) })));
   const nameOf = (rule: string): string | null => /^\s*(?:about|expects)\b/.test(rule) ? null : statementName(rule, names);
   // ---- each by itself
   for (const row of given.rules) {
     const shownRule = row.rule.slice(0, 300);
     if (row.remove) {
-      if (standing.some(({ rule }) => removes(row.rule, names)(rule))) own.rules.push(row);
+      const meant = standing.filter(({ rule }) => removes(row.rule, names)(rule));
+      // The one that stays would stand beside what was to take its place, so that waits too (`kept` and writeRules see to it).
+      if (meant.some(one => one.closed)) faults.push(`"remove" ${shownRule}: ${notNow(meant.filter(one => one.closed).map(({ id }) => id))}, with what was to take its place`);
+      if (meant.length) own.rules.push(row);
       else faults.push(`"remove" ${shownRule}: there is no such rule${NAME_ALONE.test(row.rule) ? '' : '. Give it as it stands, or the name of its conclusion'}`);
       continue;
     }
@@ -305,7 +346,19 @@ export function mendRules(given: GivenRules, facts: Facts, now: number, options:
     const wrong = clashing();
     for (const row of wrong) faults.push(`${shown(row)}: ${knownName(row.event, names)} is what a rule concludes: give the event another name`);
     own.events = own.events.filter(row => !wrong.has(row));
+    if (own.events.length && standing.length) expectNames();
     return { faults, given: own };
+  };
+  /** An event that goes, or one with a name much like another's, makes a name in a standing rule look like a slip. It was none before, so the rule's page says that it is expected. */
+  const expectNames = (): void => {
+    const was = new Set(concludes(facts, facts.rules, now).faults.map(({ line: text }) => text));
+    for (let turns = 0; turns < 5; turns++) {
+      const after = withWrites(facts, writeRules(own, facts, options).writes);
+      const fresh = new Map(concludes(after, after.rules, now).faults.filter(({ line: text, expects }) => expects && !was.has(text)).map(({ page, expects }) => [expects!, titleOf(after.rules.find(({ id }) => id === page)?.text ?? '')]));
+      const before = own.rules.length;
+      for (const [rule, topic] of fresh) if (topic && !own.rules.some(one => one.rule === rule)) own.rules.push({ topic, rule, note: '' });
+      if (own.rules.length === before) return;
+    }
   };
   /** A rule that cannot be written does not take the one it was to replace with it. */
   const wanted = givenBy(given.rules.filter(({ remove }) => !remove).map(({ rule }) => rule));

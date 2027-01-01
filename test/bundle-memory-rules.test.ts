@@ -34,12 +34,12 @@ describe('events, states and conclusions', () => {
     const events = ['| margin call | Ann Poole | ZQTR | $5,000 | 2026-03-13 | | seen |', '| funds credited | Ann Poole | | 2,000 | 2026-03-16 | | seen |', '| funds credited | Ann Poole | | 1000.50 | 2026-03-17 | | seen |',
       '| funds credited | Ann Poole | | 9000 | 2026-03-19 | | seen |', '| closed | Ann Poole | ZQTR | | 2026-03-18 | | seen |', '| margin call | Bo Reed | LMNO | $700 | 2026-03-13 | | seen |', '| funds credited | Bo Reed | | 700 | 2026-03-17 | | seen |',
       '| day off | market | | | 2026-03-16 | | said desk |'];
-    const rules = `due(C, S, M, workday(D, N)) :- margin_call(C, S, M) on D, value("margin call", "days", N) on D.
+    const rules = `due(C, S, M, workday(D, N, "market")) :- margin_call(C, S, M) on D, value("margin call", "days", N) on D.
 paid(C, S, P) :- due(C, S, _, T), margin_call(C, S) on D, P = sum{A : funds_credited(C, _, A) on E, E >= D, E <= T}.
 missed(C, S, M - P) :- due(C, S, M, T), paid(C, S, P), P < M, T < today.`;
     const c = work(world(events, rules, ['| margin call | days | 2 | 2026-01-01 | | said desk |']), '2026-03-25');
     expect(c.faults).toEqual([]);
-    // The 16th is a day off, so two working days after Friday the 13th end on the 18th.
+    // The 16th is a day off of the market, so two working days after Friday the 13th end on the 18th.
     expect(said(c, 'due')).toEqual(['Ann Poole, ZQTR, $5,000, 2026-03-18', 'Bo Reed, LMNO, $700, 2026-03-18']);
     expect(said(c, 'missed')).toEqual(['Ann Poole, ZQTR, $1999.5']);
   });
