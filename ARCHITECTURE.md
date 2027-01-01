@@ -191,8 +191,9 @@ conditions are required so the headers can never reach a vendor endpoint.
   `AutobiographicalStrategy`. The host turns on **adaptive resolution** and
   **kv-unified folding** unless the recipe says otherwise: the raw tail stays
   verbatim, and the middle is folded — each stretch rendered raw or as an
-  L1…L8 memory — just enough to fit the context budget, by a solver that
-  weighs budget fit, cache cost and continuity. Memories are written by the agent's own model
+  L1…L8 memory — by a solver that weighs fitting the context budget against
+  cache cost and continuity. Folding can begin before the budget is full and go
+  well below it. Memories are written by the agent's own model
   (`compressionModel` defaults to `agent.model`) in the agent's own voice
   by default; see [compression instructions](docs/compression-instructions.md)
   for how to change the wording. `summaryParticipant` defaults to the agent's
@@ -226,8 +227,10 @@ Three keys are hot at runtime: `contextBudgetTokens`, `tailTokens` and
 can change them. Chronicle keeps each change, and a kept value wins over the recipe's.
 Raising the budget applies at once. Lowering it converges gradually under
 `foldingStrategy: "kv-stable"`; under the default `kv-unified` the decrease is refused
-unless it is sent as `immediate`. Operators can also **pin** ranges (keep raw, cap the
-fold level, or fix a level) from the WebUI. How this feels from the inside is in
+unless it is sent as `immediate`, and if the host then restarts before a turn has run at
+a budget below the recipe's, that budget is kept but not applied until it is sent again.
+Operators can also **pin** ranges (keep raw, cap the fold level, or fix a level) from the
+WebUI. How this feels from the inside is in
 [`docs/AGENT-MEMORY-GUIDE.md`](docs/AGENT-MEMORY-GUIDE.md). Sizing for long-lived agents
 is in the section "A resident's memory: sizing, folding and repair" of
 [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md).

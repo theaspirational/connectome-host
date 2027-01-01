@@ -223,7 +223,11 @@ impressionistic with age and depth.
   `"immediate": true` or it is refused, and the whole fold then lands at your
   next compile. A `reset` that would lower the budget is refused too, so make
   that change with such an `update`. On `kv-stable` a lowered budget converges
-  gradually unless you add `immediate`. Your changes persist across restarts.
+  gradually unless you add `immediate`. Your changes persist across restarts,
+  with one gap on `kv-unified`: if the host restarts before a turn of yours has
+  run at a budget below your recipe's, that budget is kept but not applied
+  (`effectiveContextBudgetTokens` in `get` stays higher). Send the same
+  `update` again.
 - **Operators can protect ranges.** A human looking after you can *pin* a range
   — keep it raw, or hold it at a given level. Pins are theirs to set, from the
   web console; you'll see their effect, not a tool.
