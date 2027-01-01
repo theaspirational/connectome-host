@@ -54,6 +54,10 @@ const FOLLOWED = 'has in full the first request of this kind that the log kept s
 const ofLineage = (name: string, content = 'x') => ({ model: 'claude-fable-5', system: [{ type: 'text', text: name }], messages: [{ role: 'user', content }] });
 const newAdapter = () => new LoggingAnthropicAdapter({ apiKey: 'test-key' }, logPath, () => ({ enabled: false, budgetTokens: 0 }));
 
+/** What holds the adapter's failing runs and its budget. */
+const copiesOf = (adapter: LoggingAnthropicAdapter) =>
+  (adapter as unknown as { failedRequests: { failedCopyBudget: number; failedCopyRoomNow(): number } }).failedRequests;
+
 /** Call `n` times on one adapter; the error records it wrote, in order. */
 async function errorRecords(kind: 'complete' | 'stream', n: number, adapter = newAdapter()): Promise<Record<string, unknown>[]> {
   const request = { model: 'claude-fable-5', messages: [] } as never;
@@ -234,9 +238,9 @@ test("a success ends its own lineage's run, and another lineage's success doesn'
 
 test('past its budget, a log notes even a new run\'s first failure', async () => {
   const adapter = newAdapter();
-  expect((adapter as unknown as { failedCopyBudget: number }).failedCopyBudget).toBe(64 * 1024 * 1024);
+  expect(copiesOf(adapter).failedCopyBudget).toBe(64 * 1024 * 1024);
   const size = JSON.stringify(ofLineage('a', 'x'.repeat(1000))).length;
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * size + 10;
+  copiesOf(adapter).failedCopyBudget = 2 * size + 10;
   const kept: boolean[] = [];
   for (const name of ['a', 'b', 'c']) {
     failWith(rateLimitError('429'), ofLineage(name, 'x'.repeat(1000)));
@@ -317,7 +321,7 @@ test("a request membrane's own check refuses before sending is kept from the err
 test('a request with no lineage is held to the budget alone', async () => {
   const adapter = newAdapter();
   // Room for two copies of it, not three.
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * JSON.stringify('not an object').length;
+  copiesOf(adapter).failedCopyBudget = 2 * JSON.stringify('not an object').length;
   failWith(rateLimitError('429'), 'not an object');
   const records = await errorRecords('stream', 3, adapter);
   expect(records.map((r) => [r.rawRequest, r.requestSummary?.lineage])).toEqual([['not an object', undefined], ['not an object', undefined], [undefined, undefined]]);
@@ -362,7 +366,7 @@ test('failures that each succeed on retry spend the budget, which refills over a
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
   // Room for three copies at once.
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 3 * size + 10;
+  copiesOf(adapter).failedCopyBudget = 3 * size + 10;
   let now = Date.parse('2026-10-24T09:00:00Z');
   const kept: boolean[] = [];
   try {
@@ -397,7 +401,7 @@ test('failures that each succeed on retry spend the budget, which refills over a
 test('the budget refills in proportion to the time passed, and the stderr line comes again only after a copy is written', async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * size;
+  copiesOf(adapter).failedCopyBudget = 2 * size;
   let now = Date.parse('2026-10-24T09:00:00Z');
   const keep = async (name: string) => {
     setSystemTime(new Date(now));
@@ -480,7 +484,7 @@ test("LLM_CALLS_FULL_PAYLOADS=1 keeps a cancelled call's request too", async () 
 test("a refusal's request, kept on a call that got a response, isn't charged to the budget for failing requests", async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = size + 10;
+  copiesOf(adapter).failedCopyBudget = size + 10;
   answerWith(ofLineage('b', 'x'.repeat(1000)), 'refusal');
   await adapter.complete({ model: 'claude-fable-5', messages: [] } as never);
   const refusal = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((r) => r.type === 'call')!;
@@ -492,7 +496,7 @@ test("a refusal's request, kept on a call that got a response, isn't charged to 
 test('however long the budget sits, it refills only to its whole', async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * size;
+  copiesOf(adapter).failedCopyBudget = 2 * size;
   let now = Date.parse('2026-10-24T09:00:00Z');
   const keep = async (name: string) => {
     setSystemTime(new Date(now));
@@ -535,7 +539,7 @@ test("a clock stepped back doesn't move a run's latest failure back, so the run 
 test('a clock stepped back from a full budget takes nothing from it', async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = size;
+  copiesOf(adapter).failedCopyBudget = size;
   let now = Date.parse('2026-10-25T12:00:00Z');
   const keep = async (name: string) => {
     setSystemTime(new Date(now));
@@ -547,7 +551,7 @@ test('a clock stepped back from a full budget takes nothing from it', async () =
       // The budget's first use, then a step back of two hours: the whole room
       // is still there for a copy of its whole size.
       setSystemTime(new Date(now));
-      expect((adapter as unknown as { failedCopyRoomNow(): number }).failedCopyRoomNow()).toBe(size);
+      expect(copiesOf(adapter).failedCopyRoomNow()).toBe(size);
       now -= 2 * 60 * 60_000;
       expect(await keep('a')).toBe(true);
     });
@@ -559,7 +563,7 @@ test('a clock stepped back from a full budget takes nothing from it', async () =
 test('a clock stepped back and forward again refills the stretch between once', async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * size;
+  copiesOf(adapter).failedCopyBudget = 2 * size;
   let now = Date.parse('2026-10-24T09:00:00Z');
   const keep = async (name: string) => {
     setSystemTime(new Date(now));
@@ -587,7 +591,7 @@ test('a clock stepped back and forward again refills the stretch between once', 
 test("a repeat while the budget has no room is noted as its run's repeat, naming its copy, with no stderr line", async () => {
   const adapter = newAdapter();
   const size = Buffer.byteLength(JSON.stringify(ofLineage('a', 'x'.repeat(1000))), 'utf8');
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = size;
+  copiesOf(adapter).failedCopyBudget = size;
   const told = await stderrOf(async () => {
     failWith(rateLimitError('429'), ofLineage('a', 'x'.repeat(1000)));
     const first = (await errorRecords('stream', 1, adapter)).at(-1)!;
@@ -616,7 +620,7 @@ test("after a first failure the budget had no room for, the run's copy is the fi
   const adapter = newAdapter();
   const small = ofLineage('a', 'x'.repeat(1000));
   const large = ofLineage('a', 'y'.repeat(10_000));
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = Buffer.byteLength(JSON.stringify(small), 'utf8') + 10;
+  copiesOf(adapter).failedCopyBudget = Buffer.byteLength(JSON.stringify(small), 'utf8') + 10;
   await stderrOf(async () => {
     failWith(rateLimitError('429'), large);
     const refused = (await errorRecords('stream', 1, adapter)).at(-1)!;
@@ -652,7 +656,7 @@ test("a run's place among the 256 counts from its first failure, even one the bu
   const small = (name: string, content = 'x') => ofLineage(name, content);
   const size = Buffer.byteLength(JSON.stringify(small('agent 255')), 'utf8');
   // Room for every small copy below, never for the large request.
-  (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 300 * size;
+  copiesOf(adapter).failedCopyBudget = 300 * size;
   await stderrOf(async () => {
     failWith(rateLimitError('429'), ofLineage('a', 'y'.repeat(400 * size)));
     expect((await errorRecords('stream', 1, adapter)).at(-1)!.rawRequest).toBeUndefined();

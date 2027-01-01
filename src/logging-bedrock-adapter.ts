@@ -2,12 +2,15 @@
 // reason, and any error to the same `llm-calls.<iso>.jsonl` file the
 // Anthropic path uses. Request summaries always include tool NAMES,
 // message/system sizes, and the stop sequences; the full raw request is
-// retained only on errors. Responses log stop_reason, usage, and
+// retained only on failures, as the Anthropic writer retains it
+// (logging-failed-requests.ts), or on every call with
+// LLM_CALLS_FULL_PAYLOADS=1. Responses log stop_reason, usage, and
 // content-block shape (type + size per block) on every call.
 //
 // Each line: { type: 'call'|'error', kind: 'complete'|'stream', timestamp,
-//   durationMs, requestSummary, response?, rawRequest?, error?, errorType?,
-//   httpStatus?, providerErrorCode?, retryable?, errorChars?, truncated? }
+//   durationMs, requestSummary, response?, rawRequest?, requestSha256?,
+//   rawRequestOmitted?, error?, errorType?, httpStatus?, providerErrorCode?,
+//   retryable?, errorChars?, truncated? }
 // A failure's `error` is { name, message } with its text bounded, or a
 // non-Error's text. A record whose request or response couldn't be
 // summarized keeps only the head fields and, for a failure, the error
@@ -15,7 +18,7 @@
 // shared 16 MiB UTF-8 cap: an oversized or unserializable record drops the
 // raw request first, then its summaries (`truncated` says what was dropped).
 
-import { BedrockAdapter } from '@animalabs/membrane';
+import { BedrockAdapter, cacheLineageKey } from '@animalabs/membrane';
 import type {
   ProviderRequest,
   ProviderResponse,
@@ -24,7 +27,9 @@ import type {
 } from '@animalabs/membrane';
 import { appendFileSync } from 'node:fs';
 import { describeErrorObject } from './logging-error-fields.js';
-import { serializeRecord } from './logging-record.js';
+import { failureKind, FailedRequestCopies, type Written } from './logging-failed-requests.js';
+import { envFlag } from './logging-adapter.js';
+import { serializeRecordOutcome } from './logging-record.js';
 
 type BedrockConfig = ConstructorParameters<typeof BedrockAdapter>[0];
 
@@ -68,18 +73,34 @@ function summarizeResponse(response: ProviderResponse): Record<string, unknown> 
   };
 }
 
+/** membrane's Bedrock request names its model `modelId`. */
+function lineageOf(rawRequest: unknown): string | undefined {
+  try {
+    const raw = rawRequest as Record<string, unknown>;
+    return cacheLineageKey({ ...raw, model: raw.modelId });
+  } catch {
+    return undefined;
+  }
+}
+
 export class LoggingBedrockAdapter extends BedrockAdapter {
   private readonly logPath: string;
+  private readonly fullPayloads = envFlag(process.env.LLM_CALLS_FULL_PAYLOADS);
+  private readonly failedRequests = new FailedRequestCopies(this.fullPayloads);
 
   constructor(config: BedrockConfig, logPath: string) {
     super(config);
     this.logPath = logPath;
   }
 
-  private log(record: Record<string, unknown>): void {
+  /** Whether the whole record was written. */
+  private log(record: Record<string, unknown>): boolean {
     try {
-      appendFileSync(this.logPath, serializeRecord(record));
+      const { line, kept } = serializeRecordOutcome(record);
+      appendFileSync(this.logPath, line);
+      return kept === 'whole';
     } catch {
+      return false;
     }
   }
 
@@ -97,15 +118,24 @@ export class LoggingBedrockAdapter extends BedrockAdapter {
         timestamp: new Date(started).toISOString(),
         durationMs: Date.now() - started,
       };
+      const lineage = lineageOf(rawRequest);
+      if ('response' in outcome) this.failedRequests.endFailingRun(lineage);
       let record: Record<string, unknown>;
+      let remember: Written | undefined;
       try {
-        record = 'response' in outcome
-          ? { ...head, requestSummary: summarizeRequest(request), response: summarizeResponse(outcome.response) }
-          : { ...head, requestSummary: summarizeRequest(request), rawRequest, ...errorFields };
+        const requestSummary = summarizeRequest(request);
+        if ('response' in outcome) {
+          record = { ...head, requestSummary, response: summarizeResponse(outcome.response), ...(this.fullPayloads ? { rawRequest } : {}) };
+        } else {
+          const kept = this.failedRequests.errorRequestFields(rawRequest, lineage, failureKind(errorFields), errorFields?.errorType === 'abort');
+          remember = kept.remember;
+          record = { ...head, requestSummary, ...kept.fields, ...errorFields };
+        }
       } catch {
         record = { ...head, summaryUnavailable: true, ...errorFields };
       }
-      this.log(record);
+      const whole = this.log(record);
+      if (whole && remember) this.failedRequests.rememberFailedRequest(remember);
     } catch {
     }
   }

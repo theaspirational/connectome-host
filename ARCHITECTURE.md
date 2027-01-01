@@ -392,7 +392,9 @@ queued.
   day, that an anomalous response's copy isn't charged to; a cancelled
   call's never; or always with `LLM_CALLS_FULL_PAYLOADS=1`, which alone
   keeps a cache-keepalive poke's, each within the 16 MiB a line may take).
-  That rule is the Anthropic writer's: the run's other failures carry the
+  All three writers keep failures by that rule
+  (`src/logging-failed-requests.ts`); a lineage is a request's model, system
+  and tools. The run's other failures carry the
   request's `requestSha256`, its size under `rawRequestOmitted`, and, once
   the run's copy of that kind is written, its hash as
   `rawRequestOmitted.copySha256`. A request at or over the 16 MiB line bound
@@ -402,9 +404,7 @@ queued.
   failure of that kind. The first failing
   request the budget has no room for, since the last one written, prints
   one stderr line. The generic wrapper (OpenAI, Codex, OpenRouter, the
-  compatible lane, mock) has a simpler rule: the raw request on every
-  non-cancelled failure, each retry attempt in full within the 16 MiB line
-  bound, with no run, no hash dedup and no budget; on refusals; on anomalous
+  compatible lane, mock) also keeps the raw request on refusals; on anomalous
   responses (the row's `anomaly` only; no stderr line), in a fixed order where
   the first that applies wins: a client tool call under another stop reason
   (`tool_use_with_stop_reason`), then one in a Responses response with status
@@ -416,7 +416,7 @@ queued.
   `max_output_tokens` as the second; and on
   a cancelled call only with
   `LLM_CALLS_FULL_PAYLOADS=1`, which keeps the request on every call.
-  Bedrock's keeps it on errors only.
+  Bedrock's keeps it on failures only, or on every call with that flag.
 - **Ops alerts** (agent-framework) — compression quarantine, refusal streaks,
   inference exhaustion, context refusals, GC closes: an `ops:alert` trace
   (shown as banners in both UIs), a record in `logs/failures.log`, and a

@@ -267,7 +267,8 @@ describe('LoggingProviderAdapter error records', () => {
 
   test('a record over the 16 MiB guard drops the raw bodies and keeps the bounded error and its classification (sw-ch216 I19)', async () => {
     const path = logFile();
-    const huge = { model: 'zz-model', maxTokens: 16, messages: [{ role: 'user', content: `zz ${'h'.repeat(17 * 1024 * 1024)}` }] } as unknown as ProviderRequest;
+    // Under the guard itself, over it with the record's other fields.
+    const huge = { model: 'zz-model', maxTokens: 16, messages: [{ role: 'user', content: `zz ${'h'.repeat(16 * 1024 * 1024 - 150)}` }] } as unknown as ProviderRequest;
     const error = membraneLike(`Bad request: ${echo}`);
     await expect(new LoggingProviderAdapter(failing(error), path).complete(huge)).rejects.toBe(error);
     const [record] = records(path);

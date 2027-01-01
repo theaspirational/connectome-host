@@ -8,7 +8,7 @@ import { LoggingProviderAdapter } from '../src/logging-provider-wrapper.js';
 // #341: the generic wrapper kept the raw request on every call. On the OpenAI
 // Responses path that is the whole compiled context (about 3 MB per call on a
 // Codex host). Now it keeps the request on a failure that isn't a cancellation
-// (every attempt, with no run dedup and no budget: #642), on a refusal, on an
+// (a run's repeats aside: logging-failed-requests.test.ts), on a refusal, on an
 // anomalous response (a client tool_use under another stop reason, a tool
 // call cut under a Responses `incomplete` status, or one whose arguments
 // didn't parse), and on every call, cancellations included, only with

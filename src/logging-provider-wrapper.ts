@@ -5,11 +5,11 @@
 // Contents: a request summary and a summarized-but-complete response record
 // (stop reason, usage, per-block shape, full text) on every call, plus the
 // raw provider response. The raw request is kept:
-//   - on every failure that isn't a cancellation (membrane's `abort`), each
-//     retry attempt included: unlike the Anthropic writer, this wrapper
-//     keeps no run of failures per lineage, dedups nothing by hash and has
-//     no copy budget, so a host whose calls fail repeatedly writes the full
-//     request once per attempt (#642 tracks sharing the Anthropic writer's policy);
+//   - on a failure, by the rule all three writers share
+//     (logging-failed-requests.ts): the first of each kind of error in a
+//     lineage's run of failures, within a budget per log, and never on a
+//     cancellation (membrane's `abort`); the run's other failures, each retry
+//     attempt included, carry its hash and size;
 //   - on a refusal, and on an anomalous response (responseAnomaly, and
 //     anomalousToolCall: a client tool call whose arguments didn't parse as
 //     an object, on any provider, or one in a Responses response whose
@@ -25,8 +25,9 @@
 //
 // Each line: { type: 'call'|'error', provider, kind: 'complete'|'stream',
 //   timestamp, durationMs, requestSummary?, response?, anomaly?, rawRequest?,
-//   rawResponse?, error?, errorType?, httpStatus?, providerErrorCode?,
-//   retryable?, errorChars?, truncated?, summaryUnavailable? }
+//   requestSha256?, rawRequestOmitted?, rawResponse?, error?, errorType?,
+//   httpStatus?, providerErrorCode?, retryable?, errorChars?, truncated?,
+//   summaryUnavailable? }
 // A record whose request or response couldn't be summarized keeps only the
 // head fields and, for a failure, the error (summaryUnavailable: true).
 //
@@ -43,8 +44,9 @@ import type {
 import { appendFileSync } from 'node:fs';
 import { summarizeCacheControls } from './call-ledger.js';
 import { envFlag, responseAnomaly } from './logging-adapter.js';
-import { describeError } from './logging-error-fields.js';
-import { serializeRecord } from './logging-record.js';
+import { describeError, describeErrorObject } from './logging-error-fields.js';
+import { failureKind, FailedRequestCopies, providerRequestLineage, type Written } from './logging-failed-requests.js';
+import { serializeRecordOutcome } from './logging-record.js';
 
 function summarizeRequest(request: ProviderRequest): Record<string, unknown> {
   const msgs = (request.messages ?? []) as Array<{ role?: string; content?: unknown }>;
@@ -148,6 +150,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
   /** Keep the raw request on successful calls too. Off unless the constructor
    *  says otherwise or LLM_CALLS_FULL_PAYLOADS is set to 1/true; read once. */
   private readonly fullPayloads: boolean;
+  private readonly failedRequests: FailedRequestCopies;
 
   constructor(
     private readonly inner: ProviderAdapter,
@@ -156,6 +159,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
   ) {
     this.name = inner.name;
     this.fullPayloads = options.fullPayloads ?? envFlag(process.env.LLM_CALLS_FULL_PAYLOADS);
+    this.failedRequests = new FailedRequestCopies(this.fullPayloads);
   }
 
   get usageCacheConvention(): ProviderAdapter['usageCacheConvention'] {
@@ -176,10 +180,14 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     return this.inner.supportsModel(modelId);
   }
 
-  private log(record: Record<string, unknown>): void {
+  /** Whether the whole record was written. */
+  private log(record: Record<string, unknown>): boolean {
     try {
-      appendFileSync(this.logPath, serializeRecord(record));
+      const { line, kept } = serializeRecordOutcome(record);
+      appendFileSync(this.logPath, line);
+      return kept === 'whole';
     } catch {
+      return false;
     }
   }
 
@@ -201,21 +209,28 @@ export class LoggingProviderAdapter implements ProviderAdapter {
       timestamp: new Date(started).toISOString(),
       durationMs: Date.now() - started,
     };
+    const lineage = providerRequestLineage(request);
+    if (!failed) this.failedRequests.endFailingRun(lineage);
     let record: Record<string, unknown>;
+    let remember: Written | undefined;
     try {
       const errorFields = failed ? describeError(outcome.error) : undefined;
       const anomaly = failed ? undefined : (responseAnomaly(outcome.response) ?? anomalousToolCall(outcome.response));
-      // Which calls keep the raw request (the header has the rule): every
-      // failure except a cancellation (membrane types it `abort`), which is
-      // never the request's doing; a refusal; an anomalous response; and,
-      // with the opt-in, every call, cancellations included, as the
-      // Anthropic writer's opt-in keeps them.
-      const keepRaw = this.fullPayloads
-        || (failed ? errorFields?.errorType !== 'abort' : anomaly !== undefined || isRefusal(outcome.response));
+      const requestSummary = summarizeRequest(request);
+      let kept: Record<string, unknown>;
+      if (failed) {
+        // describeErrorObject names an untyped error's class apart from its text.
+        const failure = failureKind(describeErrorObject(outcome.error, false));
+        const copy = this.failedRequests.errorRequestFields(request, lineage, failure, errorFields?.errorType === 'abort');
+        kept = copy.fields;
+        remember = copy.remember;
+      } else {
+        kept = this.fullPayloads || anomaly !== undefined || isRefusal(outcome.response) ? { rawRequest: request } : {};
+      }
       record = {
         ...head,
-        requestSummary: summarizeRequest(request),
-        ...(keepRaw ? { rawRequest: request } : {}),
+        requestSummary,
+        ...kept,
         ...('response' in outcome
           ? { response: summarizeResponse(outcome.response, this.usageCacheConvention), rawResponse: outcome.response.raw ?? null }
           : {}),
@@ -225,7 +240,8 @@ export class LoggingProviderAdapter implements ProviderAdapter {
     } catch {
       record = { ...head, summaryUnavailable: true, ...(failed ? describeError(outcome.error) : {}) };
     }
-    this.log(record);
+    const whole = this.log(record);
+    if (whole && remember) this.failedRequests.rememberFailedRequest(remember);
   }
 
   private recordSafely(
