@@ -873,11 +873,37 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s inference stage', () => {
     expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 25)} .* stop=end_turn$`, 'm'));
   });
 
-  test('so it is when the unit has started again since, and made no call yet', async () => {
+  test('a full file from before the unit\'s latest start isn\'t read, since it can be an earlier run\'s, and the newest isn\'t said to begin its run', async () => {
     const at = await install({ listens: true, mainPidNow: '0' });
     callLog(at, [at.started - 900, [row(at.now - 600, 'stream')], true], [at.started - 400, [row(at.now - 300, 'complete')]]);
+    const since = `no turn's model call since the newest log file was begun at ${stamp(at.started - 400)}: 1 other model call(s)`;
+    expect(ladder(at).out).toContain(since);
+    systemctl(at, { neverStarted: true });
+    expect(ladder(at).out).toContain(since);
+  });
+
+  test('nor is one from a stopped unit\'s run, since a host started by hand can have written the newest', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    systemctl(at, { active: 'inactive' });
+    callLog(at, [at.started + 1, [row(at.now - 40, 'stream')], true], [at.started + 45, [row(at.now - 5, 'complete')]]);
+    expect(ladder(at).out).toContain(`no turn's model call since the newest log file was begun at ${stamp(at.started + 45)}: 1 other model call(s)`);
+  });
+
+  test.skipIf(process.getuid?.() === 0)('a full file of the run that can\'t be read leaves the stage not known, unless the newest file holds a turn\'s call', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    const newest = [at.started + 45, [row(at.now - 5, 'complete')]] as const;
+    callLog(at, [at.started + 1, [row(at.now - 25, 'stream')], true], [...newest]);
+    const full = join(at.work, 'data', began(at.started + 1));
+    chmodSync(full, 0o000);
     const { out } = ladder(at);
-    expect(out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 600)} .* stop=end_turn$`, 'm'));
+    expect(out).toContain(`· inference (llm call)       can't be seen here: no turn's model call in the newest call log, ${began(newest[0])}, ` +
+      `and the one before it, ${began(at.started + 1)}, can't be read (Permission denied)`);
+    expect(foundIn(out)).toContainEqual(expect.stringMatching(/whether a turn has succeeded since isn't known, since the call log read here starts at \S+ \S+, after it$/));
+    // The newest file covers a failure later than its first row. The stand-in journal's is 20 s old.
+    writeFileSync(join(at.work, 'data', began(newest[0])), `${row(at.now - 22, 'complete')}\n`);
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^inference failures, the last 2\ds ago, with no successful turn found since/));
+    appendFileSync(join(at.work, 'data', began(newest[0])), `${row(at.now - 4, 'stream')}\n`);
+    expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 4)} .* stop=end_turn$`, 'm'));
   });
 
   test('with no turn\'s call in the run\'s last 30 MB, it says so from the run\'s start, not from the newest file\'s', async () => {

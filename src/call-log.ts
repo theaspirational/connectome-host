@@ -6,22 +6,19 @@ export const CALL_LOG_MAX_BYTES = 64 * 1024 * 1024;
 
 /** Where a writer's rows go. */
 export interface CallLog {
-  /** The file the next row goes to. */
-  readonly path: string;
   append(line: string): void;
 }
 
 /** A log that stays in the one file. */
 export function fileCallLog(path: string): CallLog {
-  return { path, append: (line) => appendFileSync(path, line) };
+  return { append: (line) => appendFileSync(path, line) };
 }
 
 /** One process's call log, which all its writers share. The row that takes a
  *  file to `maxBytes` is its last, so a file ends at most one row (16 MiB)
- *  past that, and `path` never changes between a writer's look at it and its
- *  next append: appends are synchronous, and only an append moves it. Every
- *  file is named `llm-calls.<iso>.jsonl` by the time it was begun, and the
- *  names sort in the order of writing, even if the clock steps back. */
+ *  past that. Every file is named `llm-calls.<iso>.jsonl` by the time it was
+ *  begun, and the names sort in the order of writing, even if the clock steps
+ *  back. */
 export class RotatingCallLog implements CallLog {
   /** This process's files, oldest first. One nothing was written to isn't on disk. */
   readonly paths: string[] = [];
@@ -31,6 +28,7 @@ export class RotatingCallLog implements CallLog {
     this.begin();
   }
 
+  /** The file the next row goes to. */
   get path(): string {
     return this.paths[this.paths.length - 1]!;
   }

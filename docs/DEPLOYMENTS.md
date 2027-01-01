@@ -195,7 +195,7 @@ to restart safe originals even if the backup fails.
 A restart can make auxiliary model calls before any user message:
 agent-framework at once drains the compression and merge debt of the restored
 Context Manager. This happens only when the store has pending maintenance. The
-calls show in the new process's `llm-calls.<iso>.jsonl` files. They are not an agent
+calls show in the new process's `llm-calls.<iso>.jsonl`. They are not an agent
 wake or a user turn.
 
 **Moving a resident off heartbeat-mcpl.** The heartbeat is now part of agent-framework, as `modules.heartbeat`. A recipe that turns it on can't also name `mcpServers.heartbeat`. The host refuses such a recipe at load, since both would wake the agent, and their tools share the names `heartbeat--…`. To move a resident over, replace its `mcpServers.heartbeat` with `"heartbeat": { "importFrom": { "configPath": "<its HEARTBEAT_CONFIG_FILE>", "remindersPath": "<its HEARTBEAT_REMINDERS_FILE>" } }` under `modules`. The first start that finds no heartbeat state of the framework's own then brings the server's schedule and reminders along. Once the framework has kept its own state, it reads that state and imports nothing. The resident's wake rules for `source: "heartbeat"` keep applying, since the framework's ticks and reminders reach the gate as the server's pushes did ([ATTENTION-AND-GATING.md](./ATTENTION-AND-GATING.md)).
@@ -304,9 +304,11 @@ under the working directory):
   as `sessions.json` names it. The Discord stages come from
   `DATA_DIR/discord-mcpl-debug.log`, which discord-mcpl writes only when
   `DISCORD_MCPL_DEBUG_LOG` names it. The inference stage is the newest turn's
-  call in the call log of the host's last run (each start of the host opens a new
-  `llm-calls` file, and a run goes on in another once one reaches 64 MiB): that is,
-  the newest streamed call in the log's last 30 MB. A subagent's turn is a streamed call
+  call in the newest `llm-calls` file (each start of the host opens a new one, and
+  a run goes on in another once one reaches 64 MiB): that is, the file's newest
+  streamed call. Only its last 30 MB are read. When it is shorter, the rest comes
+  from the full file before it, if the unit is running and that one was begun
+  since its latest start. A subagent's turn is a streamed call
   too, and so is a streamed inference that an MCPL server asks for. So on a host
   with either, the stage's time and stop can be that call's, and not the
   resident's. Other calls, such as the start-up thinking-binding probe and

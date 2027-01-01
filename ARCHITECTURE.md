@@ -389,17 +389,15 @@ queued.
   (keepalive pokes, cancelled calls, and failed calls whose request is
   missing or can't be serialized count for neither), for the latest 256
   lineages, runs that have ended dropped first, and
-  within a budget per process of 64 MiB of such copies, refilled at 64 MiB a
+  within a budget per log of 64 MiB of such copies, refilled at 64 MiB a
   day, that an anomalous response's copy isn't charged to; a cancelled
   call's never; or always with `LLM_CALLS_FULL_PAYLOADS=1`, which alone
   keeps a cache-keepalive poke's, each within the 16 MiB a line may take).
   That rule is the Anthropic writer's: the run's other failures carry the
   request's `requestSha256`, its size under `rawRequestOmitted`, and, once
   the run's copy of that kind is written, its hash as
-  `rawRequestOmitted.copySha256`. A run that goes on in a new file has its
-  next failure of each kind copied there too, within the same budget; where it
-  doesn't fit, in the budget or in a line, the row names the earlier file with the copy as
-  `rawRequestOmitted.copyFile`. A request at or over the 16 MiB line bound
+  `rawRequestOmitted.copySha256`. That copy can be in an earlier file of the
+  process. A request at or over the 16 MiB line bound
   by itself carries its size the same way at every failure. One just under
   the bound whose record still passes it is cut to fit, carries `truncated`
   instead of `rawRequestOmitted`, and is tried whole again at the run's next

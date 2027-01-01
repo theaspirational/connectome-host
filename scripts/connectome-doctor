@@ -379,6 +379,7 @@ llm_written_at = None
 llm_unsure = False
 newer_unread = False
 llm_unread = None
+earlier_unread = None
 LLM_WINDOW = 30_000_000
 # A host's call log goes on in a new file once one reaches this (src/call-log.ts).
 LLM_FILE_FULL = 64 * 1024 * 1024
@@ -406,13 +407,17 @@ try:
     if llm_files:
         newest = os.path.join(data_dir, llm_files[-1])
         size = os.path.getsize(newest)
-        # The run's files, oldest first: a full one is the same run's as the
-        # next, unless the unit started in between.
+        # The run's files, oldest first: the full ones begun since the running
+        # unit's start, and the newest. Any other full one can be of the newest
+        # file's run or of an earlier one, so it isn't read.
         run_files = [llm_files[-1]]
+        run_start = start_ts if active in ("active", "running") else None
+        start_unseen = False
         for f in reversed(llm_files[:-1]):
-            began, then = started_of(f), started_of(run_files[0])
-            if (began is None or then is None or os.path.getsize(os.path.join(data_dir, f)) < LLM_FILE_FULL
-                    or (start_ts is not None and began < start_ts <= then)):
+            if os.path.getsize(os.path.join(data_dir, f)) < LLM_FILE_FULL:
+                break
+            if run_start is None or (started_of(f) or 0) < run_start:
+                start_unseen = run_start is None or (started_of(run_files[0]) or 0) < run_start
                 break
             run_files.insert(0, f)
         llm_written_at = os.path.getmtime(newest)
@@ -436,7 +441,7 @@ if llm_files:
             incomplete = True
     if llm_unread is None and size <= LLM_WINDOW and len(run_files) > 1:
         # The file before is full, so what is left of the 30 MB ends in it.
-        earlier, _ = read_text(os.path.join(data_dir, run_files[-2]), last=LLM_WINDOW + 1 - size)
+        earlier, earlier_unread = read_text(os.path.join(data_dir, run_files[-2]), last=LLM_WINDOW + 1 - size)
         lines = (earlier or "").split("\n") + lines
     call = None
     pokes = 0
@@ -475,6 +480,7 @@ if llm_files:
         break
     newer_unread = incomplete or unreadable > 0
     if call is not None:
+        earlier_unread = None
         llm_ts = parse_iso(str(call.get("timestamp", "")))
         resp = response_of(call)
         sr = resp.get("stop_reason")
@@ -492,9 +498,12 @@ if llm_files:
                  "(see project_mythos: contextBudgetTokens fix)")
     elif llm_unread is not None:
         llm_detail = f"the newest call log, {llm_files[-1]}, can't be read ({llm_unread})"
+    elif earlier_unread is not None:
+        llm_detail = (f"no turn's model call in the newest call log, {llm_files[-1]}, and the one before it, "
+                      f"{run_files[-2]}, can't be read ({earlier_unread})")
     else:
         started = started_of(run_files[0])
-        since = "since the host last started" + (f" at {hhmm(started)}" if started else "")
+        since = ("since the newest log file was begun" if start_unseen else "since the host last started") + (f" at {hhmm(started)}" if started else "")
         seen = ([f"{others} other model call(s)"] if others else []) + ([f"{pokes} keepalive poke(s)"] if pokes else [])
         llm_detail = (f"no {'' if not (unreadable or incomplete) else 'readable '}turn's model call "
                       f"{since if whole else f'in the last 30 MB of the call log {since}'}") + (f": {', '.join(seen)}" if seen else "")
@@ -508,7 +517,7 @@ INFERENCE = "inference (llm call)"
 stages.append((INFERENCE, llm_ts, llm_detail))
 
 unknown = {INGEST} if ingest_unknown else set()
-if llm_unread is not None:
+if llm_unread is not None or earlier_unread is not None:
     unknown.add(INFERENCE)
 if discord_unknown:
     unknown |= {DISCORD_SEEN, DISCORD_FORWARD}
@@ -675,14 +684,16 @@ if times or untimed:
     failed_at = max(times) if times else None
     timed = " whose time is known" if untimed else ""
     read_from = window_from if turn_ts is None else started_of(run_files[0]) if llm_files else None
+    # The newest file was read, though the one before it wasn't.
+    unseen = INFERENCE in unknown and earlier_unread is None
     if failed_at is not None and turn_ok and turn_end is not None and turn_end > failed_at:
         warn(f"last inference failure{timed} {age(failed_at)}: a later call, at {hhmm(turn_end)}, succeeded; the call log "
              "doesn't say whose, so whether the agent that failed has recovered isn't known" + (
                  "; newer rows of the call log can't be read, so whether a call after it failed isn't known"
                  if newer_unread else ""))
-    elif failed_at is not None and (INFERENCE in unknown or newer_unread or (
+    elif failed_at is not None and (unseen or newer_unread or (
             read_from is not None and read_from > failed_at)):
-        why = (unseen_why if INFERENCE in unknown
+        why = (unseen_why if unseen
                else "newer rows of the call log can't be read" if newer_unread and turn_ts is not None
                else "rows of the call log can't be read" if newer_unread
                else f"the call log read here starts at {hhmm(read_from)}, after it")

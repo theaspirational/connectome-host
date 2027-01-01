@@ -3,7 +3,6 @@ import { AnthropicAdapter, BedrockAdapter, MockAdapter, rateLimitError, type Kee
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { CallLedger } from '../src/call-ledger.js';
 import { CALL_LOG_MAX_BYTES, RotatingCallLog } from '../src/call-log.js';
 import { LoggingAnthropicAdapter } from '../src/logging-adapter.js';
 import { LoggingBedrockAdapter } from '../src/logging-bedrock-adapter.js';
@@ -100,53 +99,19 @@ describe('the writers that share it', () => {
     expect(files().map((name) => rows(name).map((row) => row.kind))).toEqual([['complete'], ['complete'], ['keepalive'], ['stream']]);
   });
 
-  test('a run of failures has its request in full again in the new file, charged to the one budget', async () => {
-    const log = new RotatingCallLog(dir, 3000);
-    const adapter = new LoggingAnthropicAdapter({ apiKey: 'test-key' }, log);
-    const fail = async (text: string): Promise<Record<string, any>> => {
-      failWith(lineage(text));
-      const into = log.path;
-      await adapter.stream(request, {} as never).catch(() => {});
-      return JSON.parse(readFileSync(into, 'utf8').trimEnd().split('\n').at(-1)!) as Record<string, any>;
-    };
-    const fill = (files: number): void => {
-      for (let n = 0; n < 10 && log.paths.length === files; n++) log.append(`${JSON.stringify({ pad: 'x'.repeat(500) })}\n`);
-      expect(log.paths).toHaveLength(files + 1);
-    };
-    const bytes = JSON.stringify(lineage('a')).length;
-    (adapter as unknown as { failedCopyBudget: number }).failedCopyBudget = 2 * bytes + 10;
-    setSystemTime(new Date('2026-10-30T10:00:00Z'));
-
-    const first = await fail('a');
-    expect(first.rawRequest).toBeDefined();
-    const repeat = await fail('b');
-    expect(repeat.rawRequestOmitted).toMatchObject({ copySha256: first.requestSha256 });
-    expect(repeat.rawRequestOmitted.copyFile).toBeUndefined();
-    fill(1);
-
-    const again = await fail('c');
-    expect(files()).toHaveLength(2);
-    expect(again.rawRequest).toEqual(lineage('c'));
-    expect((await fail('d')).rawRequestOmitted).toMatchObject({ copySha256: again.requestSha256, reason: expect.stringContaining('in this file') });
-    fill(2);
-
-    // Two copies took the budget: the third file's rows name the second's copy, until there is room again.
-    const noRoom = await fail('e');
-    expect(noRoom.rawRequest).toBeUndefined();
-    expect(noRoom.rawRequestOmitted).toMatchObject({ copySha256: again.requestSha256, copyFile: files()[1] });
-    expect(noRoom.rawRequestOmitted.reason).toContain(`an earlier error record in ${files()[1]}`);
-  });
-
-  test('a start\'s ledger reads back over the files of the run before it', () => {
+  test('a repeated failure after a change of file still names the run\'s full copy, and says it can be in an earlier file', async () => {
     const log = new RotatingCallLog(dir, 1);
-    for (let n = 0; n < 10; n++) {
-      log.append(`${JSON.stringify({
-        type: 'call', kind: 'stream', timestamp: new Date(Date.UTC(2026, 9, 30, 10, n)).toISOString(), durationMs: 1,
-        requestSummary: { model: 'claude-fable-5', messages: n }, rawResponse: { usage: { input_tokens: 1, output_tokens: 1 } },
-      })}\n`);
+    const adapter = new LoggingAnthropicAdapter({ apiKey: 'test-key' }, log);
+    for (const text of ['a', 'b']) {
+      failWith(lineage(text));
+      await adapter.stream(request, {} as never).catch(() => {});
     }
-    expect(files()).toHaveLength(10);
-    expect(new CallLedger({ dataDir: dir }).snapshot().rows.map((row) => row.messages)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const [[first], [repeat]] = files().map(rows) as [Record<string, unknown>[], Record<string, unknown>[]];
+    expect(first!.rawRequest).toEqual(lineage('a'));
+    expect(repeat!.rawRequest).toBeUndefined();
+    expect(repeat!.rawRequestOmitted).toMatchObject({
+      copySha256: first!.requestSha256, reason: expect.stringContaining('in this file, or in one this process wrote before it'),
+    });
   });
 });
 
