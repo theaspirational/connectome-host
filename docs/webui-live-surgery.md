@@ -64,7 +64,10 @@ then holds every wake (MCPL data planes, heartbeat, timers) while
 compression/maintenance keep running; resume re-runs the feasibility gate
 and releases the barrier. Both are recorded in the operator log with the
 reason you type. Transitions that originate elsewhere (Discord
-`host/command`, API) reach the UI through `host:*` traces.
+`host/command`, API) reach the UI through `host:*` traces. A quiesce waits
+only so long for turns to end (agent-framework's limit, two minutes by
+default); past it the header shows `⏳ quiescing`, and turns to `⏸ quiesced`
+within about a second of the last turn's end.
 
 ## Images
 

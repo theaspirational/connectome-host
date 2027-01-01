@@ -355,6 +355,7 @@ function panelParamsFromUrl(url: URL): Record<string, unknown> {
 
 const WELCOME_HISTORY_LIMIT = 200;
 const AUTOSTART_RECORD_WAIT_MS = 1_000;
+const DRAIN_CHECK_MS = 1_000;
 
 export { buildContextCoverageSnapshot, type ContextCoverageSnapshot } from '../web/panel-data.js';
 export { toWireEntry, undoneRowIds, type UndoneReadableCm } from '../web/history.js';
@@ -462,6 +463,8 @@ interface SharedServerState {
   sentFleet: string;
   clientWork: { open: number; askedAt: number };
   refusing: boolean;
+  /** Runs while a client may still show `quiescing` (followDrain()). */
+  drainTimer: ReturnType<typeof setInterval> | null;
 }
 
 let sharedServer: SharedServerState | null = null;
@@ -554,6 +557,7 @@ export class WebUiModule implements Module {
       sentFleet: '',
       clientWork: { open: 0, askedAt: -Infinity },
       refusing: false,
+      drainTimer: null,
       childRecipeCache: new Map(),
       autoStartRecords: null,
       bindGeneration: 0,
@@ -613,6 +617,7 @@ export class WebUiModule implements Module {
   announceDetached(): void {
     if (!sharedServer) return;
     sharedServer.detaching = true;
+    stopFollowingDrain(sharedServer);
     for (const client of sharedServer.clients.values()) {
       if (client.auth === 'full') this.send(client, { type: 'host-detached' });
     }
@@ -670,6 +675,7 @@ export class WebUiModule implements Module {
     ss.app = app;
     ss.detaching = false;
     ss.refusing = false;
+    stopFollowingDrain(ss);
     ss.interrupts = new TurnInterrupts((agentName, reason) => app.framework.abortInference(agentName, reason));
 
     ss.fleetEventDetacher?.();
@@ -1656,6 +1662,7 @@ export class WebUiModule implements Module {
       const mode = typeof s.mode === 'string' ? s.mode
         : s.quiesced === true ? (s.drained === false ? 'quiescing' : 'quiesced')
         : 'serving';
+      if (mode === 'quiescing') this.followDrain();
       return {
         mode,
         ...(typeof s.since === 'number' ? { since: s.since } : {}),
@@ -1671,7 +1678,21 @@ export class WebUiModule implements Module {
   private broadcastHostMode(): void {
     const hostMode = this.hostModeSnapshot();
     if (!hostMode) return;
+    if (sharedServer && hostMode.mode !== 'quiescing') stopFollowingDrain(sharedServer);
     this.broadcast({ type: 'host-mode', hostMode });
+  }
+
+  /** agent-framework doesn't say when the turns end that a quiesce stopped
+   *  waiting for, and a client without the turns' traces can't tell when to
+   *  ask. So once a client is sent `quiescing`, the mode is read until it
+   *  changes, and then sent to every client whose scopes hold it. */
+  private followDrain(): void {
+    if (!sharedServer || sharedServer.detaching || sharedServer.drainTimer) return;
+    sharedServer.drainTimer = setInterval(() => {
+      const hostMode = this.hostModeSnapshot();
+      if (hostMode && hostMode.mode !== 'quiescing') this.broadcastHostMode();
+    }, DRAIN_CHECK_MS);
+    sharedServer.drainTimer.unref?.();
   }
 
   private async handleSurgery(
@@ -3546,8 +3567,14 @@ export function __getSharedServerPortForTests(): number | null {
   return sharedServer?.port ?? null;
 }
 
+function stopFollowingDrain(state: SharedServerState): void {
+  if (state.drainTimer) clearInterval(state.drainTimer);
+  state.drainTimer = null;
+}
+
 export async function stopWebUiServer(): Promise<void> {
   if (!sharedServer) return;
+  stopFollowingDrain(sharedServer);
   try { sharedServer.server.stop(true); } catch { }
   sharedServer.observers?.stop();
   sharedServer.fleetEventDetacher?.();
