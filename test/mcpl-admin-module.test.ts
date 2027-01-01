@@ -14,7 +14,7 @@ interface StubServer {
   retrying: boolean;
   toolPrefix: string;
   toolCount: number;
-  policyEstablished: boolean;
+  policyEstablished?: boolean | null;
   effectiveGrant: string[];
   maskedCapabilities: string[];
   deniedCapabilities: string[];
@@ -947,6 +947,19 @@ describe('mcpl_list labels', () => {
     servers.get('odd')!.serverInfo = { name: 'x, policy=established', version: '"1"' };
     const text = String((await call(makeModule(stub), 'mcpl_list')).data);
     expect(text).toMatch(/^ *odd: CONNECTED — server="x, policy=established \\"1\\"", policy=established, /m);
+  });
+
+  test('a modern server, which has no MCPL policy, is not shown as one whose policy is not established', async () => {
+    const { stub, servers } = makeStubFramework();
+    const connect = (stub as unknown as { connectMcplServer: (c: { id: string; url: string }) => Promise<void> }).connectMcplServer;
+    for (const id of ['modern', 'waiting', 'older']) await connect({ id, url: 'https://x.test/mcp' });
+    servers.get('modern')!.policyEstablished = null;
+    servers.get('waiting')!.policyEstablished = false;
+    delete servers.get('older')!.policyEstablished;
+    const text = String((await call(makeModule(stub), 'mcpl_list')).data);
+    expect(text).toMatch(/^ *modern: CONNECTED — server=unknown, policy=n\/a \(modern MCP\), grant=/m);
+    expect(text).toMatch(/^ *waiting: CONNECTED — server=unknown, policy=not-established, grant=/m);
+    expect(text).toMatch(/^ *older: CONNECTED — server=unknown, policy=unknown, grant=/m);
   });
 });
 

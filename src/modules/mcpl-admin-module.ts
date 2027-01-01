@@ -385,7 +385,8 @@ export class McplAdminModule implements Module {
     const live = framework.listMcplServers() as Array<
       ReturnType<AgentFramework['listMcplServers']>[number] & {
         retrying?: boolean;
-        policyEstablished?: boolean;
+        /** Null for a modern server, which has no MCPL policy to establish. */
+        policyEstablished?: boolean | null;
         effectiveGrant?: string[];
         maskedCapabilities?: string[];
         deniedCapabilities?: string[];
@@ -441,6 +442,7 @@ export class McplAdminModule implements Module {
         : s.connected ? 'CONNECTED' : s.retrying ? 'RETRYING' : 'DISCONNECTED';
       const policyState = s.policyEstablished === undefined
         ? 'unknown'
+        : s.policyEstablished === null ? 'n/a (modern MCP)'
         : s.policyEstablished ? 'established' : 'not-established';
       const hostCommands = s.allowHostCommands === undefined
         ? 'unknown'
