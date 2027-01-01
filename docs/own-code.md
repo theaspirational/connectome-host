@@ -58,3 +58,9 @@ in place of `<app>/src/index.ts`, under a service that starts it again after eve
 ever. The folder is the agent's alone, outside the data and outside `<app>`. `off` starts the released program and settles what was left;
 it is needed only where the folder exists. `CONNECTOME_OWN_CODE_COMMAND` is the command that the person types, which the agent tells them.
 For that command, run `<app>/src/own-code/cli.ts <own-code folder> show|approve <build>|refuse <build>|back`.
+
+In an install that updates itself (`docs/DEPLOYMENTS.md`, "Updating an install"), nothing more is needed: the service runs the
+install's `start.js`, and the launcher, once it has decided which release starts, hands over to `start.ts` of that release where its
+recipe, a plain JSON file, has `modules.ownCode.on`, or where the folder is there already. The folder is `<install root>/own-code`. An
+update is then the install's own, whichever program runs: the switch to another release copies the data, and the agent's build gives
+way to the new release as it starts. Going back to the release before starts that one as released too.

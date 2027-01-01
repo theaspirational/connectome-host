@@ -7,7 +7,7 @@ import { ownSettingsLines, type OperatorRecipe } from '../own-settings.js';
 import { ownSettingsDir } from '../own-settings-table.js';
 import { checkDiscordToken } from '../setup/discord-token.js';
 import { DISCORD_TOKEN, readEnvFile, shownByName, storedSecrets, type Secret } from '../setup/secrets.js';
-import { installPaths } from '../update/contract.js';
+import { installPaths, readCurrent, releaseRecipe } from '../update/contract.js';
 import { RELEASE_HOST } from '../update/launcher.js';
 import { serviceBun } from '../update/service-bun.js';
 import type { CliContext } from './connectome.js';
@@ -247,7 +247,14 @@ function serviceRecipe(parts: DoctorParts, root: string, units: ServiceUnits | n
         'which data directory the service starts the host with',
     };
   }
-  return { recipe, dataDir, env: { ...Object.fromEntries(dotenv), ...parts.sys.env, DATA_DIR: dataDir }, start: commands.start };
+  let own = recipe;
+  try {
+    const current = readCurrent(root);
+    if (current !== null) own = releaseRecipe(root, current, recipe);
+  } catch {
+    // The host's line says what is wrong with the install.
+  }
+  return { recipe: own, dataDir, env: { ...Object.fromEntries(dotenv), ...parts.sys.env, DATA_DIR: dataDir }, start: commands.start };
 }
 
 type LoadedService = { readonly operator: OperatorRecipe; readonly dataDir: string };

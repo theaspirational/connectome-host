@@ -4,7 +4,9 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { approve, readRequest, sourceDir } from '../src/own-code/store.js';
-import { readCurrent } from '../src/update/contract.js';
+import { moveCurrent, readCurrent, writeJsonAtomic } from '../src/update/contract.js';
+import { installCommandText } from '../src/cli/install-command.js';
+import { entryPointText } from '../src/update/setup.js';
 
 const HOST = resolve(import.meta.dir, '..');
 const LEFT_OUT = new Set(['.bin', '.cache', 'typescript', 'bun-types', '@types', '@typescript']);
@@ -72,7 +74,8 @@ export class StandInModel {
 
 export class Rig {
   readonly dir = realpathSync(mkdtempSync(join(tmpdir(), 'own-code-rig-')));
-  readonly root = join(this.dir, 'own-code');
+  /** The own-code folder. */
+  root = join(this.dir, 'own-code');
   readonly data = join(this.dir, 'data');
   readonly model = new StandInModel();
   on = true;
@@ -99,6 +102,7 @@ export class Rig {
     }));
   }
 
+  /** The command that the service runs. */
   argv(): string[] {
     return [process.execPath, ...this.flags, '--no-install', '--no-env-file', '--config=/dev/null', join(this.app, 'src', 'own-code', 'start.ts'), this.on ? 'on' : 'off', this.root,
       join(this.dir, 'recipe.json'), '--headless'];
@@ -211,5 +215,49 @@ export class Rig {
     await this.stop();
     this.model.stop();
     rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+/** The same agent in an install whose releases the host itself switches (update/launcher.ts), each with a recipe of its own. */
+export class InstalledRig extends Rig {
+  readonly install = join(this.dir, 'install');
+  constructor(first: string, app: string) {
+    super(app);
+    this.root = join(this.install, 'own-code');
+    mkdirSync(join(this.install, 'recipes'), { recursive: true });
+    this.add(first, app);
+    mkdirSync(this.data, { recursive: true });
+    writeJsonAtomic(join(this.install, 'install.json'), { v: 1, dataDir: this.data, extraState: [] });
+    writeFileSync(join(this.install, 'start.js'), entryPointText());
+    writeFileSync(join(this.install, 'connectome'), installCommandText());
+    moveCurrent(this.install, first);
+  }
+
+  /** Lays release `version` down, made from the program `app`, with a recipe whose prompt names it. */
+  add(version: string, app: string, change: (text: string) => string = (text) => text): void {
+    const at = join(this.install, 'releases', version, 'node_modules', '@animalabs', 'connectome-host');
+    linkTree(app, at);
+    for (const [file, made] of [['package.json', (text: string) => JSON.stringify({ ...JSON.parse(text), version })], ['src/index.ts', change]] as const) {
+      const text = made(readFileSync(join(at, file), 'utf-8'));
+      rmSync(join(at, file));
+      writeFileSync(join(at, file), text);
+    }
+    const recipe = JSON.parse(readFileSync(join(this.dir, 'recipe.json'), 'utf-8'));
+    recipe.agent.systemPrompt = `Prompt of ${version}.`;
+    writeFileSync(join(this.install, 'recipes', `${version}.json`), JSON.stringify(recipe));
+  }
+
+  override argv(): string[] {
+    return [process.execPath, ...this.flags, '--no-install', '--no-env-file', '--config=/dev/null', join(this.install, 'start.js'), join(this.dir, 'recipe.json'), '--headless'];
+  }
+
+  get release(): string { return readCurrent(this.install)!; }
+
+  /** What the install's own command, or its entry with a flag, says. */
+  async command(file: 'connectome' | 'start.js', ...words: string[]): Promise<{ status: number; said: string }> {
+    const ran = Bun.spawn([process.execPath, '--no-env-file', join(this.install, file), ...words],
+      { cwd: this.dir, env: { PATH: process.env.PATH!, HOME: this.dir, DATA_DIR: this.data }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const [out, err, status] = await Promise.all([new Response(ran.stdout).text(), new Response(ran.stderr).text(), ran.exited]);
+    return { status, said: out + err };
   }
 }

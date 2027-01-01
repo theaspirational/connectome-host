@@ -6,9 +6,9 @@ import {
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  ContractError, ENTRY_POINT, INSTALL_ROOT_ENV, ITEM_UPDATE_DIR, appendJournal, askedBy, childrenFilePath,
+  ContractError, ENTRY_POINT, INSTALL_ROOT_ENV, OUTER_ROOT_ENV, OWN_CODE_ROOT_ENV, ITEM_UPDATE_DIR, appendJournal, askedBy, childrenFilePath,
   connectedWhenMarked, copyItemName, copyLabelPath, goBackListPath, installPaths, isChildEntry, itemSetAsideDir, lastCopy,
-  pendingGoBack, readCurrent, readGoBackList, readJournal, readMark, readRecord, realOrResolved, releaseDir, setAsideDir,
+  pendingGoBack, readCurrent, releaseRecipe, readGoBackList, readJournal, readMark, readRecord, realOrResolved, releaseDir, setAsideDir,
   unfinishedTrial, unsyncedText, writeJsonAtomic, writeMark,
   type ChildrenFile, type CopyLabel, type GoBackList, type InstallRecord, type JournalLine, type LockRecord, type Mark,
   type PlaceKind,
@@ -1257,6 +1257,44 @@ export function goBackFromShell(root: string, args: string[], ops: LauncherOps, 
   }
 }
 
+/** What `start.js` is given, and a version, to have the next start switch to that installed release without the running host: for an
+ *  installer, where no host answers that could do it, as one that ends at every start. */
+export const SWITCH_FLAG = '--switch';
+
+/** Asks the next start for a switch to an installed release, as the host's own Restart does, while no host holds the lock. */
+export function switchFromShell(root: string, args: string[], ops: LauncherOps): number {
+  const [to, ...more] = args;
+  if (to === undefined || more.length > 0) {
+    ops.report(`[update] ${SWITCH_FLAG} takes one installed release. Nothing was asked for.`);
+    return 2;
+  }
+  try {
+    takeLock(root, ops);
+  } catch (error) {
+    ops.report(`[update] Nothing was asked for: ${errorText(error)}`);
+    return 1;
+  }
+  try {
+    checkPending(readInstallRecord(root).dataDir);
+    const current = readCurrent(root), lines = readJournal(root);
+    if (current === null) throw new ContractError(`this install has no ${installPaths(root).current}; run setup again`);
+    const underWay = unfinishedTrial(lines, current) ?? pendingGoBack(lines);
+    if (underWay !== null) throw new ContractError(`the request to ${underWay.to} is under way, and the next start carries it on first`);
+    if (to === current) throw new ContractError(`${to} is the release that runs`);
+    if (Bun.semver.order(to, current) < 0) throw new ContractError(`${to} is older than ${current}`);
+    if (!existsSync(releaseEntry(root, to))) throw new ContractError(`${to} isn't installed`);
+    // No host stopped for this, so there is none whose connections the new release would have to have too.
+    const { mark, unsynced } = writeMark(root, { to, why: 'update', keepData: false, connected: [] }, ops.now());
+    ops.report(`[update] The next start switches to ${to} (mark ${mark.id}).${unsynced !== null ? ` ${unsyncedText(unsynced)}` : ''}`);
+    return 0;
+  } catch (error) {
+    ops.report(`[update] Nothing was asked for: ${errorText(error)}`);
+    return 1;
+  } finally {
+    releaseLock(root);
+  }
+}
+
 export function releaseLock(root: string): void {
   const { lock } = installPaths(root);
   try {
@@ -1353,12 +1391,34 @@ export function machineOps(): LauncherOps {
   };
 }
 
+/** The host's arguments with the recipe of its own release (releaseRecipe). */
+function withOwnRecipe(root: string, release: string, argv: string[]): string[] {
+  const [recipe, ...rest] = argv;
+  return recipe === undefined || recipe.startsWith('-') ? argv : [releaseRecipe(root, release, recipe), ...rest];
+}
+
+/** What starts a release whose agent may change its own code, in place of its entry: own-code/start.ts of that release, with the
+ *  own-code folder of this install. `off` also where the agent had it once, to settle what is left. Null where there is nothing
+ *  of it: the recipe isn't a plain JSON file with `modules.ownCode`, or a build of the agent's is what starts. */
+function ownCodeStart(root: string, release: string, argv: string[]): string[] | null {
+  const script = join(releaseHostDir(root, release), 'src', 'own-code', 'start.ts'), folder = join(root, 'own-code');
+  if (existsSync(join(releaseDir(root, release), RELEASE_HOST_FILE)) || !argv.includes('--headless') || !existsSync(script)) return null;
+  let on = false;
+  try {
+    on = (JSON.parse(readFileSync(argv[0]!, 'utf-8')) as { modules?: { ownCode?: { on?: unknown } } } | null)?.modules?.ownCode?.on === true;
+  } catch {
+    // The host says what is wrong with its recipe.
+  }
+  return on || existsSync(installPaths(folder).install) ? [script, on ? 'on' : 'off', folder] : null;
+}
+
 /** Decides which release starts, and becomes its host: by execve, or, on Windows, which has none, by loading the host into
  *  this process. Either way the host has the launcher's pid, which the lock names, and its streams, and its exit status is
  *  the one its service sees. */
-export async function launch(root: string, argv: string[], starting: (start: Start) => void = () => {}): Promise<void> {
+export async function launch(root: string, argv: string[], starting: (start: Start) => Record<string, string> | void = () => {}): Promise<void> {
   const ops = machineOps();
   if (argv[0] === SUPERVISE_FLAG) return (await import('../cli/windows-supervisor.js')).supervise(argv[1] ?? '');
+  if (argv[0] === SWITCH_FLAG) process.exit(switchFromShell(root, argv.slice(1), ops));
   if (argv[0] === GO_BACK_FLAG) process.exit(await goBackFromStart(root, argv.slice(1), ops));
   const loads = process.platform === 'win32';
   if (!loads && typeof process.execve !== 'function') {
@@ -1385,9 +1445,10 @@ export async function launch(root: string, argv: string[], starting: (start: Sta
       ops.report(`[update] Whether a Go back is offered can't be told: ${errorText(error)}`);
     }
   }
-  starting(start);
+  argv = withOwnRecipe(root, start.release, argv);
+  const env = { [INSTALL_ROOT_ENV]: root, ...starting(start) };
   if (loads) {
-    process.env[INSTALL_ROOT_ENV] = root;
+    Object.assign(process.env, env);
     process.argv = [process.execPath, entry, ...argv];
     try {
       await import(pathToFileURL(entry).href);
@@ -1400,8 +1461,9 @@ export async function launch(root: string, argv: string[], starting: (start: Sta
   try {
     // The runtime's own flags, as the service gave them, go to the host too,
     // so a --preload runs in the host as it did in the launcher, once each.
-    process.execve!(process.execPath, [process.execPath, ...process.execArgv, entry, ...argv],
-      { ...process.env, [INSTALL_ROOT_ENV]: root });
+    const { [OWN_CODE_ROOT_ENV]: _own, [OUTER_ROOT_ENV]: _outer, ...rest } = process.env;
+    process.execve!(process.execPath, [process.execPath, ...process.execArgv, ...(ownCodeStart(root, start.release, argv) ?? [entry]), ...argv],
+      { ...rest, ...env });
   } catch (error) {
     ops.report(`[update] Nothing started: ${entry} couldn't run: ${errorText(error)}`);
   }

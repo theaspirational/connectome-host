@@ -23,7 +23,7 @@ import {
   renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { ContractError, installPaths, installRootFromEnv, readCurrent, releaseDir, writeJsonAtomic, writeTextAtomic } from '../update/contract.js';
+import { ContractError, installPaths, installRootFromEnv, OWN_CODE_ROOT_ENV, readCurrent, releaseDir, writeJsonAtomic, writeTextAtomic } from '../update/contract.js';
 import { makeDirs, removeTree, syncPath } from '../update/data-swap.js';
 import { RELEASE_HOST_FILE, releaseHostDir } from '../update/launcher.js';
 
@@ -124,7 +124,7 @@ export function forget(root: string, build: string): void {
 
 /** The own-code folder of the host that runs, where it was started through start.ts; and null in any other. */
 export function ownCodeRoot(env: Record<string, string | undefined> = process.env): string | null {
-  const root = installRootFromEnv(env);
+  const given = env[OWN_CODE_ROOT_ENV], root = given ? resolve(given) : installRootFromEnv(env);
   return root !== null && there(join(releaseDir(root, RELEASED), RELEASE_HOST_FILE)) ? root : null;
 }
 

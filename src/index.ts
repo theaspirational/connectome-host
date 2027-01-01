@@ -87,7 +87,7 @@ import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import { LifecycleModule } from './modules/lifecycle-module.js';
 import { OwnCodeModule } from './modules/own-code-module.js';
 import { isNotTheProgram, noteProperEnd } from './own-code/runs.js';
-import { holdsOwnCode, ownCodeHook, ownCodeMount, ownCodeUpdate } from './own-code/host.js';
+import { installOf, ownCodeHook, ownCodeMount, ownCodeUpdate } from './own-code/host.js';
 import { REFUSED_TURN, SETUP_MODULE, SetupModule, openingMessage, showsItself, type SecretAsker } from './modules/setup-module.js';
 import { askHidden } from './setup/terminal-secret.js';
 import { speakerOf } from './speaker.js';
@@ -525,7 +525,7 @@ async function createFramework(
       selfUpdate: modules.selfUpdate === true,
       headless,
       changesItself: mcplAdminModule !== null && changesSettings(recipe.ownSettings),
-      ...(installHere && !holdsOwnCode(installHere) ? { installCommand: installCommandAt(installHere.root) } : {}),
+      ...(installOf(installHere) ? { installCommand: installCommandAt(installOf(installHere)!.root) } : {}),
       ...(srCfg.cooldownMinutes !== undefined ? { cooldownMinutes: srCfg.cooldownMinutes } : {}),
     }));
   }
@@ -1644,7 +1644,7 @@ async function main() {
   if (backupLayout) {
     try {
       recordLayout({
-        data: config.dataDir, root: holdsOwnCode(installHere) ? null : installHere?.root ?? null, recipe, agent: agentName, store: storePath, child,
+        data: config.dataDir, root: installOf(installHere)?.root ?? null, recipe, agent: agentName, store: storePath, child,
         codexHome: config.codexHome,
         source: parseRecipeArg(process.argv).source ?? undefined,
         socket: headless ? (await import('./headless.js')).parseHeadlessArgs(process.argv.slice(2)).socketPath : undefined,
@@ -1659,7 +1659,6 @@ async function main() {
   nameSessionFromMessages(app, requestsGuarded);
   setupMcplStderrLog(app, storePath);
   hostUpdate.configure({
-    here: installHere,
     ...ownCodeUpdate(installHere),
     running: hostVersionOf(HOST_PACKAGE_JSON),
     headless,

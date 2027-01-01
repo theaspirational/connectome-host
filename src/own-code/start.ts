@@ -3,19 +3,20 @@
  *
  *   bun <released app>/src/own-code/start.ts <on|off> <own-code folder> [host arguments…]
  *
- * The installer runs it from the released program, in place of src/index.ts. It decides which program starts, the released one
+ * The installer runs it from the released program, in place of src/index.ts; in an install that updates itself, the launcher does
+ * (update/launcher.ts), once it has decided which release starts, and the folder is in that install. It decides which program starts, the released one
  * or a build of the agent's, and becomes it. It goes back to the released program, with the conversation as it is now, when the
  * agent's build can't be trusted or used any more: a new release is installed, its files changed after the approval, it ended
  * by itself before the agent confirmed it or CRASHES times after, the person or the agent asked, or the setting is off.
  * A switch that was cut off is finished first, by the updater (update/launcher.ts), whatever this decides.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, rmdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
-  appendJournal, installPaths, ITEM_UPDATE_DIR, lastCopy, moveCurrent, readCurrent, readJournal, readMark, readRecord, SUPERVISED_ENV, unfinishedTrial, type Mark,
+  appendJournal, INSTALL_ROOT_ENV, installPaths, installRootFromEnv, ITEM_UPDATE_DIR, itemSetAsideDir, OUTER_ROOT_ENV, OWN_CODE_ROOT_ENV, lastCopy, moveCurrent, readCurrent, readJournal, readMark, readRecord, SUPERVISED_ENV, unfinishedTrial, type Mark,
 } from '../update/contract.js';
 import { removeFile, removeTree } from '../update/data-swap.js';
-import { decide, launch, machineOps, takeLock, type LauncherOps } from '../update/launcher.js';
+import { decide, itemStagingDir, launch, machineOps, takeLock, type LauncherOps } from '../update/launcher.js';
 import { readTrialLog } from '../update/trial-log.js';
 import { crashes, CRASHES, noteStart } from './runs.js';
 import { dropBack, dropRequest, forget, isKeptBuild, isOwnBuild, NEW_RELEASE, ownBuildProblem, prepareRoot, prune, readBack, readRequest, RELEASED, visible, writeLast, type Back } from './store.js';
@@ -83,7 +84,12 @@ function sweep(root: string): void {
   const paths = installPaths(root), lines = readJournal(root);
   if (unfinishedTrial(lines, readCurrent(root)) !== null || readMark(root) !== null) return;
   const label = lastCopy(root);
-  for (const { path } of label?.items ?? []) removeTree(join(path, ITEM_UPDATE_DIR));
+  // By the marks of this folder's own switches: the data holds what those of the install set aside too.
+  const marks = new Set(lines.flatMap(({ mark }) => mark === undefined ? [] : [mark]));
+  for (const { path } of label?.items ?? []) {
+    for (const mark of marks) for (const area of [itemSetAsideDir(path, mark), itemStagingDir(path, mark)]) for (const suffix of ['', '.tmp', '.filling', '.emptying']) removeTree(area + suffix);
+    for (const dir of [join(path, ITEM_UPDATE_DIR, 'set-aside'), join(path, ITEM_UPDATE_DIR, 'staging'), join(path, ITEM_UPDATE_DIR)]) if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir);
+  }
   removeTree(paths.setAside);
   removeTree(paths.copy);
 }
@@ -111,7 +117,7 @@ function whyNot(root: string, mark: Mark): string {
 async function main(): Promise<void> {
   const [setting, folder, ...argv] = process.argv.slice(2), on = setting === 'on';
   if (!folder || (!on && setting !== 'off')) throw new Error('usage: start.ts <on|off> <own-code folder> [host arguments]');
-  const app = resolve(import.meta.dir, '..', '..'), root = resolve(folder), ops = machineOps();
+  const app = resolve(import.meta.dir, '..', '..'), root = resolve(folder), ops = machineOps(), outer = installRootFromEnv();
   prepareRoot(root, app, ops.dataDir());
   takeLock(root, ops);
   await settle(root, on, ops);
@@ -120,12 +126,15 @@ async function main(): Promise<void> {
   if (argv.includes('--headless')) process.env[SUPERVISED_ENV] = '1';
   await launch(root, argv, ({ release }) => {
     if (wanted !== null && release !== wanted.to) writeLast(root, { v: 1, build: wanted.to, at: ops.now().toISOString(), by: 'host', why: whyNot(root, wanted) });
-    if (!isOwnBuild(release)) return;
+    // The released program commits in the install that it is a release of, and a build of the agent's here.
+    if (!isOwnBuild(release)) return outer === null ? undefined : { [INSTALL_ROOT_ENV]: outer, [OWN_CODE_ROOT_ENV]: root };
+    const env = outer === null ? undefined : { [OUTER_ROOT_ENV]: outer };
     noteStart(root, release);
-    if (isKeptBuild(root, release)) return;
+    if (isKeptBuild(root, release)) return env;
     // Beside the host, in the released program: whatever the build does, this one goes back unless the agent confirms it.
     Bun.spawn([process.execPath, ...process.execArgv, join(dirname(import.meta.path), 'watch.ts'), root, release, String(process.pid)],
       { cwd: root, env: { PATH: '/usr/bin:/bin' }, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).unref();
+    return env;
   });
 }
 

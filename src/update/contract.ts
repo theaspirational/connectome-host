@@ -62,6 +62,11 @@ export const RESTART_EXIT_CODE = 75;
 
 export const SUPERVISED_ENV = 'CONNECTOME_SUPERVISED';
 
+/** In an install whose agent may change its own code (own-code/start.ts), INSTALL_ROOT_ENV names the root where the program
+ *  that runs commits: the install for its release, and the own-code folder for a build of the agent's. These name the other. */
+export const OWN_CODE_ROOT_ENV = 'CONNECTOME_OWN_CODE_ROOT';
+export const OUTER_ROOT_ENV = 'CONNECTOME_OUTER_INSTALL_ROOT';
+
 /** The install's root, or null when the host wasn't started through the
  *  entry point, in which case it writes none of this contract's files. */
 export function installRootFromEnv(env: Record<string, string | undefined> = process.env): string | null {
@@ -73,6 +78,8 @@ export interface InstallPaths {
   root: string;
   /** One exact npm install per release, at `releases/<version>/`. */
   releases: string;
+  /** The recipes of an installer that gives each release its own, as `<version>.json` (releaseRecipe). */
+  recipes: string;
   /** A link to `releases/<version>`: the release that last committed on this install's data. On Windows it's a file that
    *  holds that text (currentTarget). */
   current: string;
@@ -104,6 +111,7 @@ export function installPaths(root: string): InstallPaths {
   return {
     root,
     releases: join(root, 'releases'),
+    recipes: join(root, 'recipes'),
     current: join(root, 'current'),
     install: join(root, 'install.json'),
     mark: join(root, 'mark.json'),
@@ -119,6 +127,14 @@ export function installPaths(root: string): InstallPaths {
 
 export function releaseDir(root: string, version: string): string {
   return join(root, 'releases', segment(version, 'release'));
+}
+
+/** The recipe that release `version` starts with. An installer that changes the recipe with the release puts the new one at
+ *  `recipes/<version>.json` before the switch: a release on trial then reads its own, and the one it falls back to, or goes
+ *  back to, reads the one it ran with. Without such a file it's the recipe that the service names. */
+export function releaseRecipe(root: string, version: string, named: string): string {
+  const own = join(installPaths(root).recipes, `${segment(version, 'release')}.json`);
+  return existsSync(own) ? own : named;
 }
 
 /** A copy's label, in the copy itself: `copy.tmp/copy.json` while it's taken,

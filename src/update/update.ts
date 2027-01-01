@@ -60,8 +60,9 @@ export interface HostStop {
 
 export interface UpdateSetup {
   here: ReleaseHere | null;
-  /** The install holds an agent's own code (own-code/store.ts): it installs no release, and restarts only into builds of that. */
-  ownCode?: { problem(release: string): string | null };
+  /** The agent may change its own code (own-code/store.ts): the folder of that, which is an install of its own whose releases are
+   *  the agent's builds, and which of them runs. */
+  ownCode?: { here: ReleaseHere; problem(release: string): string | null };
   running: string;
   host: UpdateHost;
   headless?: boolean;
@@ -166,6 +167,8 @@ export class HostUpdate {
   private installing: string | null = null;
   private lastInstall: UpdateStatus['lastInstall'] = null;
   private restart: RestartState | null = null;
+  /** The root whose release that restart switches: the install, or the folder of the agent's own code. */
+  private restartIn: string | null = null;
   private quiescedFramework: SwitchFramework | null = null;
   private endingSwitchQuiesce: Promise<EndedQuiesce> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -341,7 +344,8 @@ export class HostUpdate {
   }
 
   armRestart(by: string | null, expected?: string, ways: UpdateWays = toolWays(this.need().headless === true)): UpdateAnswer {
-    const refusal = this.updates() === null ? NO_INSTALL_OF_ITS_OWN : this.armRefusal(ways);
+    // An agent with code of its own arms restarts into that alone: whoever installs its releases switches them.
+    const refusal = this.updates() === null || this.need().ownCode ? NO_INSTALL_OF_ITS_OWN : this.armRefusal(ways);
     if (refusal !== null) return refused(refusal);
     let to: string | null;
     try {
@@ -376,7 +380,7 @@ export class HostUpdate {
   }
 
   switchUnderWay(): boolean | null {
-    if (!this.setup?.here) return null;
+    if (!this.setup?.here && !this.setup?.ownCode) return null;
     return this.restart !== null;
   }
 
@@ -385,10 +389,9 @@ export class HostUpdate {
     return here !== null && this.need().headless === true ? cliWays(installCommandAt(here.root)) : COMMAND_WAYS;
   }
 
-  /** The install whose releases come from the registry, if this host runs in one. */
+  /** The install whose releases are the host's own, if this host runs in one. */
   private updates(): ReleaseHere | null {
-    const setup = this.need();
-    return setup.ownCode ? null : setup.here;
+    return this.need().here;
   }
 
   /** Arms a restart into a build of the agent's own code. */
@@ -438,7 +441,7 @@ export class HostUpdate {
     this.trying = true;
     try {
       const setup = this.need();
-      const here = setup.here!;
+      const here = (setup.ownCode?.here ?? setup.here)!;
       const framework = setup.host.framework();
       const hold = operatorHold(framework.getHostModeStatus());
       if (hold !== null) return this.stayArmed(hold, []);
@@ -453,6 +456,7 @@ export class HostUpdate {
       }
       if (gone !== null) return await this.dropArmed(gone);
       this.restart = { to: armed.to, why: 'update', keepData: false, phase: 'quiescing', hosts: [] };
+      this.restartIn = here.root;
       const fleet = setup.host.fleet();
       if ((fleet?.runningChildren().length ?? 0) > 0) {
         const children = await lookAtChildren(fleet, armed.to);
@@ -487,7 +491,7 @@ export class HostUpdate {
   }
 
   private armRefusal(ways: UpdateWays): string | null {
-    if (this.need().here === null) return NO_INSTALL_OF_ITS_OWN;
+    if (this.need().here === null && !this.need().ownCode) return NO_INSTALL_OF_ITS_OWN;
     if (this.stopper === null) return NO_STOP;
     if (this.stopper.stopping?.() === true) return STOPPING_NOW;
     if (!this.stopper.supervised) return IN_A_TERMINAL;
@@ -684,8 +688,8 @@ export class HostUpdate {
   }
 
   private restartRefusal(ways: UpdateWays = COMMAND_WAYS): string | null {
-    const here = this.need().here;
-    if (here === null) return notAnInstall(ways);
+    const { here, ownCode } = this.need();
+    if (here === null && !ownCode) return notAnInstall(ways);
     if (this.stopper === null) {
       return 'This host has no stop that a restart can use. A batch run ends on its own, and once it has ended, the ' +
         'next start runs whatever release is installed and asked for.';
@@ -698,21 +702,25 @@ export class HostUpdate {
         : `${restartName(this.restart, true)} is ${PHASE[this.restart.phase]}.`;
     }
     if (this.endingSwitchQuiesce) return ENDING_SWITCH_QUIESCE;
-    let current: string | null;
-    try {
-      current = readCurrent(here.root);
-    } catch (error) {
-      return `Which release the install runs on can't be read: ${said(error)}`;
-    }
-    if (current !== here.release) {
-      return `This host runs ${here.release}, and the install's data runs on ${current ?? 'no release'}, so it ` +
-        'can\'t restart onto another until a start of it commits.';
+    for (const install of [here, ownCode?.here ?? null]) {
+      if (install === null) continue;
+      let current: string | null;
+      try {
+        current = readCurrent(install.root);
+      } catch (error) {
+        return `Which release the install runs on can't be read: ${said(error)}`;
+      }
+      if (current !== install.release) {
+        return `This host runs ${install.release}, and the install's data runs on ${current ?? 'no release'}, so it ` +
+          'can\'t restart onto another until a start of it commits.';
+      }
     }
     return null;
   }
 
   private async beginRestart(request: Pick<RestartState, 'to' | 'why' | 'keepData'>, ways: UpdateWays): Promise<UpdateAnswer> {
     this.restart = { ...request, phase: 'quiescing', hosts: [] };
+    this.restartIn = this.need().here!.root;
     if (this.armed !== null) this.disarm(`an operator's ${request.why === 'go-back' ? 'Go back' : 'Restart'} took its place.`);
     return this.quiesceThenStop(this.need().waits?.restartMs ?? RESTART_QUIESCE_MS, undefined, ways);
   }
@@ -749,7 +757,7 @@ export class HostUpdate {
     let unsynced: Error | null;
     try {
       const connected = this.quiescedFramework!.listMcplServers().filter((server) => server.connected).map((server) => server.id);
-      ({ unsynced } = writeMark(setup.here!.root, {
+      ({ unsynced } = writeMark(this.restartIn!, {
         to: restart.to, why: restart.why, keepData: restart.keepData, connected, by: this.armed?.by ?? undefined,
       }, this.now()));
     } catch (error) {

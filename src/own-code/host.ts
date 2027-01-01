@@ -1,14 +1,15 @@
 /** How a running host gives its agent its own code: what the module (modules/own-code-module.ts) is made of, and its part in the host's update. */
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { MountConfig } from '@animalabs/agent-framework';
 import type { Recipe } from '../recipe.js';
 import type { OwnCodeHook } from '../modules/own-code-module.js';
 import { selfRestart } from '../self-restart.js';
 import type { ReleaseHere } from '../update/host.js';
 import { releaseHere } from '../update/host.js';
+import { OUTER_ROOT_ENV, readCurrent } from '../update/contract.js';
 import { hostUpdate, type UpdateSetup } from '../update/update.js';
-import { buildApp, insideApp, ownBuildProblem, ownCodeRoot, releasedApp, sourceDir } from './store.js';
+import { buildApp, insideApp, ownBuildProblem, ownCodeRoot, RELEASED, releasedApp, sourceDir } from './store.js';
 
 export const OWN_CODE_MOUNT = 'own-code';
 /** The command that the person types, which the installer's launcher names; it has the agent's name in it. */
@@ -21,16 +22,29 @@ export function ownCodeMount(root: string): MountConfig {
   return { name: OWN_CODE_MOUNT, path, mode: 'read-write', backend: 'direct', watch: 'never', maxFileSize: 8 * 2 ** 20 };
 }
 
-/** Whether the install that the host runs in holds an agent's own code, and no releases that the host could install. */
-export const holdsOwnCode = (here: ReleaseHere | null): boolean => here !== null && ownCodeRoot() !== null;
+/** The own-code folder as the install that it is, and which program of it runs: the released one, or a build of the agent's. */
+function ownCodeHere(here: ReleaseHere | null): ReleaseHere | null {
+  const root = ownCodeRoot();
+  return root === null || here === null ? null : { root, release: here.root === root ? here.release : RELEASED };
+}
 
-export const ownCodeUpdate = (here: ReleaseHere | null): Pick<UpdateSetup, 'ownCode'> =>
-  here !== null && holdsOwnCode(here) ? { ownCode: { problem: (build) => ownBuildProblem(here.root, build) } } : {};
+/** The install whose releases are the Host's own, and the one of them that its data runs on: the one that runs here, or that the
+ *  agent's build was made from. Null where there is none, as where an installer runs own-code/start.ts itself. */
+export function installOf(here: ReleaseHere | null, env: Record<string, string | undefined> = process.env): ReleaseHere | null {
+  if (here === null || here.root !== ownCodeRoot(env)) return here;
+  const outer = env[OUTER_ROOT_ENV], root = outer ? resolve(outer) : null, release = root === null ? null : readCurrent(root);
+  return root === null || release === null ? null : { root, release };
+}
+
+export function ownCodeUpdate(here: ReleaseHere | null): Pick<UpdateSetup, 'here' | 'ownCode'> {
+  const own = ownCodeHere(here);
+  return { here: installOf(here), ...(own && { ownCode: { here: own, problem: (build) => ownBuildProblem(own.root, build) } }) };
+}
 
 /** Null in a host that wasn't started through start.ts, such as a fleet child. */
 export function ownCodeHook(recipe: Recipe, alone: boolean, dataDir: string, resident: () => string): OwnCodeHook | null {
-  const root = ownCodeRoot(), here = root === null ? null : releaseHere();
-  if (root === null || here === null) return null;
+  const here = ownCodeHere(ownCodeRoot() === null ? null : releaseHere()), root = here?.root;
+  if (!here || root === undefined) return null;
   let told: string | null = null;
   return {
     root, running: here.release, alone, resident,
