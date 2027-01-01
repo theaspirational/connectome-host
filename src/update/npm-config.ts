@@ -50,6 +50,11 @@ function expanded(text: string, env: Env): string {
       : slashes.slice(slashes.length / 2) + (env[name] ?? `\${${name}}`));
 }
 
+/** npm has no type for a scope's or a host's setting, and there `null` unsets it. */
+function valueFor(key: string, text: string, env: Env): string {
+  return key.includes(':') && /^(null|false|undefined)$/.test(text.trim()) ? '' : expanded(text.trim(), env);
+}
+
 const slashed = (url: string): string => url.endsWith('/') ? url : `${url}/`;
 
 /** npm goes on without a file it can't read, and so does this. */
@@ -64,7 +69,9 @@ function readNpmrc(path: string, env: Env): Config {
   for (const line of text.split(/[\r\n]+/)) {
     if (/^\[[^\]]*\]\s*$/.test(line)) break; // A section's keys aren't npm's settings.
     const at = line.indexOf('=');
-    if (at > 0) config[expanded(unquoted(line.slice(0, at)), env)] = expanded(unquoted(line.slice(at + 1)), env).trim();
+    if (at <= 0) continue;
+    const key = expanded(unquoted(line.slice(0, at)), env);
+    config[key] = valueFor(key, unquoted(line.slice(at + 1)), env).trim();
   }
   return config;
 }
@@ -73,8 +80,9 @@ function envConfig(env: Env): Config {
   const config: Config = {};
   for (const [name, value] of Object.entries(env)) {
     if (!/^npm_config_/i.test(name) || !value) continue;
-    const key = name.slice('npm_config_'.length);
-    config[key.startsWith('//') ? key : key.replace(/(?!^)_/g, '-').toLowerCase()] = expanded(value.trim(), env);
+    const named = name.slice('npm_config_'.length);
+    const key = named.startsWith('//') ? named : named.replace(/(?!^)_/g, '-').toLowerCase();
+    config[key] = valueFor(key, value, env);
   }
   return config;
 }
@@ -133,7 +141,8 @@ const CONNECTION = /^(ca(\[\])?|cafile|cert|key|(https-)?proxy|noproxy(\[\])?|lo
 function connectsItsOwnWay(host: string, config: Config): boolean {
   return Object.entries(config).some(([key, value]) => {
     if (key === 'strict-ssl') return value === 'false';
-    const sets = CONNECTION.test(key) || (key.startsWith(`//${host}`) && key.endsWith(':certfile'));
+    const sets = CONNECTION.test(key) || key === `//${host}:certfile` ||
+      (key.startsWith(`//${host}/`) && key.endsWith(':certfile'));
     return sets && !['', 'null', 'false'].includes(value);
   });
 }

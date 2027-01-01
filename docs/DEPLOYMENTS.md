@@ -808,9 +808,10 @@ errors or reasons either.
   Don't set it for a mirror that needs a client certificate either, which the
   host can't read. A mirror whose CA only the system's store holds may be
   trusted by npm and not by the host: `NODE_EXTRA_CA_CERTS` serves there too. A
-  registry that redirects to another port or to https gets no credentials there,
-  though npm sends them: name the address it redirects to. When the registry
-  refuses the read, `/update` shows its error, without the credentials.
+  redirect to another host, port or scheme gets no credentials there, though npm
+  sends them on some, such as from http to https on the same host: name the
+  address it redirects to. When the registry refuses the read, `/update` shows
+  its error, without the credentials.
   When a newer release is out, the host's log, `/update`, the Web UI's banner
   and the `update` section of `/healthz` say so. They say what the releases
   since then cost: which are breaking, which write each resident's prompt cache

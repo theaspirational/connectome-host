@@ -50,6 +50,15 @@ describe('the registry', () => {
     expect(urlOf({ 'npm_config_@animalabs:registry': '' })).toBe('https://scoped.example/');
   });
 
+  test("is the next one where the scope's is null, as is a token", () => {
+    write(join(home, '.npmrc'), '@animalabs:registry=https://scoped.example/\nregistry=https://user.example/npm/\n' +
+      '//user.example/npm/:_authToken=null\n//user.example/:_authToken=host\n');
+    const next = { url: 'https://user.example/npm/', authorization: 'Bearer host' };
+    expect(read({ 'npm_config_@animalabs:registry': 'null' })).toEqual(next);
+    write(join(project, '.npmrc'), '@animalabs:registry=null\n');
+    expect(read()).toEqual(next);
+  });
+
   test("that isn't a URL is refused, as npm refuses it, without being named", () => {
     write(join(home, '.npmrc'), 'registry=https://user.example/\n');
     for (const key of ['registry', '@animalabs:registry']) {
@@ -85,7 +94,7 @@ describe("where npm is set to connect in a way the host doesn't", () => {
   test.each([
     'ca=PEM', 'ca[]=PEM', 'cafile=/ca.pem', 'strict-ssl=false', 'cert=PEM', 'key=PEM', 'proxy=http://proxy.example/',
     'https-proxy=http://proxy.example/', 'noproxy=r.example', 'noproxy[]=r.example', 'local-address=127.0.0.1',
-    '//r.example/npm/:certfile=/cert.pem',
+    '//r.example/npm/:certfile=/cert.pem', '//r.example:certfile=/cert.pem',
   ])('%s: what the environment names is read, with its own token, else npm\'s own, without one', (setting) => {
     write(join(home, '.npmrc'), `${mirror}//registry.npmjs.org/:_authToken=npmjs\n${setting}\n`);
     expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null });
@@ -117,7 +126,8 @@ describe("where npm is set to connect in a way the host doesn't", () => {
   });
 
   test('a setting that changes nothing for this registry counts for nothing', () => {
-    write(join(home, '.npmrc'), `${mirror}strict-ssl=true\nproxy=null\nhttps-proxy=false\nca=\n//other.example/:certfile=/cert.pem\n`);
+    write(join(home, '.npmrc'), `${mirror}strict-ssl=true\nproxy=null\nhttps-proxy=false\nca=\n//other.example/:certfile=/cert.pem\n` +
+      '//r.example.org/:certfile=/cert.pem\n//r.example:8443/:certfile=/cert.pem\n');
     expect(read()).toEqual({ url: 'https://r.example/npm/', authorization: 'Bearer user' });
   });
 });
@@ -155,5 +165,7 @@ describe('the credentials', () => {
     expect(authorization(`${registry}//r.example/:_authToken=\${NPM_TOKEN}\n`, { NPM_TOKEN: 'from-env' })).toBe('Bearer from-env');
     expect(authorization(`${registry}//r.example/:_auth=bWU6cHc=\n`)).toBe('Basic bWU6cHc=');
     expect(authorization(`${registry}//r.example/:username=me\n//r.example/:_password=cHc=\n`)).toBe('Basic bWU6cHc=');
+    expect(authorization(`${registry}//r.example/:username=me\n`)).toBeNull();
+    expect(authorization(`${registry}//r.example/:_auth=bWU6cHc=\n//r.example/:_authToken=token\n`)).toBe('Bearer token');
   });
 });

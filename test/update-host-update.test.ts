@@ -238,6 +238,20 @@ describe('the notice', () => {
     ]);
   });
 
+  test("installs from a mirror that npm reaches with its own CA and the environment names, with the mirror's token", async () => {
+    const { root, dataDir } = install('0.12.1');
+    writeFileSync(join(root, '.npmrc'), 'registry=https://r.example/\n//r.example/:_authToken=user-token\ncafile=/ca.pem\n');
+    const mirror = registry({ '0.13.0': {} }).fetchManifest;
+    const fetchManifest = (async (url: string, init?: RequestInit) =>
+      url.startsWith('https://r.example/') && new Headers(init?.headers).get('authorization') === 'Bearer user-token'
+        ? mirror(url) : new Response('', { status: 401 })) as unknown as typeof fetch;
+    const { ops, runs } = manager();
+    const env = { HOME: root, npm_config_registry: 'https://r.example/' };
+    await hostUpdate({ root, dataDir, fetchManifest, installOps: ops, env }).update.install();
+    expect(runs).toHaveLength(1);
+    expect(fs.existsSync(join(root, 'releases', '0.13.0'))).toBe(true);
+  });
+
   test("leaves out npm's global .npmrc for an install whose lockfile is bun's", async () => {
     const { root } = install('0.12.1');
     writeFileSync(join(root, 'global-npmrc'), 'registry=https://global.example/\n');

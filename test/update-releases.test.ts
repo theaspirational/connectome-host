@@ -97,6 +97,8 @@ describe('reading the registry', () => {
     }) as unknown as typeof fetch;
     await expect(readReleases('https://r.example/', quoting, undefined, 'Bearer t0ken'))
       .rejects.toThrow("The registry at https://r.example/ couldn't be read: bad header Bearer ***");
+    const unreadable = (async () => ({ ok: true, json: async () => { throw new Error('got t0ken'); } })) as unknown as typeof fetch;
+    await expect(readReleases('https://r.example/', unreadable, undefined, 'Bearer t0ken')).rejects.toThrow("isn't JSON: got ***");
   });
 
   test('gives up on a registry that answers nothing within its time', async () => {
