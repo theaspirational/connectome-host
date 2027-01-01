@@ -247,7 +247,9 @@ doesn't check them either. The same job typechecks
 of the recipe schema that the host passes on to agent-framework,
 context-manager or membrane must match that package's type, apart from the
 keys that the check names, so a raise of one of them in the lockfile says
-where the schema must follow. The package doesn't ship that file.
+where the schema must follow. It also checks that the options the host builds
+for the autobiographical and frontdesk strategies keep context-manager's type.
+The package doesn't ship that file.
 If you touched `web/` dependencies, regenerate the npm lock with `npm run relock:web`, so it
 carries both platforms' native binaries. It resolves every web dependency
 afresh, so review the lock's diff. Then regenerate `web/bun.lock` from it:

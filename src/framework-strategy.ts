@@ -60,7 +60,9 @@ export function standardKvUnifiedConfig(recipe: Recipe, model: string): RecipeKv
     fidelityBucketSize: 100_000,
     labelCeiling: 100_000,
     adoptEpsilon: solver.adoptEpsilon,
-    ...(solver.thinkingLambda !== undefined ? { thinkingLambda: solver.thinkingLambda } : {}),
+    ...(solver.thinkingLambda !== undefined
+      ? ({ thinkingLambda: solver.thinkingLambda } satisfies Partial<RecipeKvUnifiedConfig>)
+      : {}),
     treeifyNonContiguousSummaries: false,
     preserveGapBearingSummaries: false,
     hysteresisCertificate: true,

@@ -1,5 +1,5 @@
 import { audienceOf, residentViewFilter, type AgentFramework } from '@animalabs/agent-framework';
-import { continuesBody, type BodyShard } from '@animalabs/context-manager';
+import { continuesBody, type AutobiographicalOptions, type BodyShard } from '@animalabs/context-manager';
 import { NativeFormatter } from '@animalabs/membrane';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, ToolDefinition } from '@animalabs/membrane';
 import { recipeModel, resolveProvider, type Recipe } from '../recipe.js';
@@ -1492,7 +1492,7 @@ export function runContextPreview(
   if (!Number.isSafeInteger(budget) || budget <= 0) {
     throw new PanelError('budget must be a positive integer', 400);
   }
-  const overrides: Record<string, unknown> = {};
+  const overrides: AutobiographicalOptions = {};
   if (params.tail !== undefined) {
     const tail = Number(params.tail);
     if (!Number.isSafeInteger(tail) || tail < 0) {
