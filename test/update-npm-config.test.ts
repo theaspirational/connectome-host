@@ -86,10 +86,29 @@ describe("where npm is set to connect in a way the host doesn't", () => {
     'ca=PEM', 'ca[]=PEM', 'cafile=/ca.pem', 'strict-ssl=false', 'cert=PEM', 'key=PEM', 'proxy=http://proxy.example/',
     'https-proxy=http://proxy.example/', 'noproxy=r.example', 'noproxy[]=r.example', 'local-address=127.0.0.1',
     '//r.example/npm/:certfile=/cert.pem',
-  ])('%s: what the environment names is read, else npm\'s own, without the token', (setting) => {
-    write(join(home, '.npmrc'), `${mirror}${setting}\n`);
+  ])('%s: what the environment names is read, with its own token, else npm\'s own, without one', (setting) => {
+    write(join(home, '.npmrc'), `${mirror}//registry.npmjs.org/:_authToken=npmjs\n${setting}\n`);
     expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null });
+    expect(read({ npm_config_registry: 'https://r.example/npm' })).toEqual({ url: 'https://r.example/npm/', authorization: 'Bearer user' });
     expect(read({ npm_config_registry: 'https://env.example' })).toEqual({ url: 'https://env.example/', authorization: null });
+  });
+
+  test("the registry the environment names gets its own host's token, not the one of the scope's registry", () => {
+    write(join(home, '.npmrc'), '@animalabs:registry=https://scoped.example/\n//scoped.example/:_authToken=scoped\n' +
+      '//env.example/:_authToken=env\ncafile=/ca.pem\n');
+    expect(read({ npm_config_registry: 'https://env.example/npm/' })).toEqual({ url: 'https://env.example/npm/', authorization: 'Bearer env' });
+    for (const other of ['https://env.example:8443/', 'https://env.example.org/', 'https://sub.env.example/', 'not a url/']) {
+      expect(read({ npm_config_registry: other })).toEqual({ url: other, authorization: null });
+    }
+  });
+
+  test("a client certificate set for a path of the named registry stands in for the host's token, as in npm", () => {
+    const certificate = '//r.example/npm/:certfile=/cert.pem\n//r.example/npm/:keyfile=/key.pem\n';
+    const named = { npm_config_registry: 'https://r.example/npm/' };
+    write(join(home, '.npmrc'), `${mirror}${certificate}`);
+    expect(read(named).authorization).toBeNull();
+    write(join(home, '.npmrc'), `${mirror}${certificate}//r.example/npm/:_authToken=path\n`);
+    expect(read(named).authorization).toBe('Bearer path');
   });
 
   test.each(['npm_config_strict_ssl', 'NPM_CONFIG_STRICT_SSL', 'npm_config_https_proxy'])('%s in the environment counts too', (name) => {

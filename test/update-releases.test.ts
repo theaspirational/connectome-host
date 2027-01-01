@@ -81,10 +81,13 @@ describe('reading the registry', () => {
       fetch: (request) => { got.push([name, request.headers.get('authorization')]); return answer(); },
     });
     const elsewhere = serve('elsewhere', () => Response.json(manifest));
-    const registry = serve('registry', () => Response.redirect(`http://127.0.0.1:${elsewhere.port}/`, 302));
+    let host = '127.0.0.1';
+    const registry = serve('registry', () => Response.redirect(`http://${host}:${elsewhere.port}/`, 302));
     try {
-      expect(await readReleases(`http://127.0.0.1:${registry.port}/`, fetch, undefined, 'Bearer t0ken')).toHaveLength(5);
-      expect(got).toEqual([['registry', 'Bearer t0ken'], ['elsewhere', null]]);
+      for (host of ['127.0.0.1', 'localhost']) {
+        expect(await readReleases(`http://127.0.0.1:${registry.port}/`, fetch, undefined, 'Bearer t0ken')).toHaveLength(5);
+        expect(got.splice(0)).toEqual([['registry', 'Bearer t0ken'], ['elsewhere', null]]);
+      }
     } finally {
       await registry.stop(true);
       await elsewhere.stop(true);

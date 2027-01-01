@@ -108,7 +108,8 @@ function npmConfig(env: Env, { project, manager }: InstallPlace): Config {
 }
 
 /** What `config` has for the registry at `url`: the longest path of it that
- *  has credentials, up to the host itself, as npm looks. */
+ *  has credentials, up to the host itself, as npm looks. Null where that
+ *  path has only a client certificate. */
 function authorizationFor(url: string, config: Config): string | null {
   const { host, pathname } = new URL(url);
   for (let key = `//${host}${pathname}`; key.length > 2; key = key.replace(/([^/]+|\/)$/, '')) {
@@ -121,6 +122,7 @@ function authorizationFor(url: string, config: Config): string | null {
     if (username && password) {
       return `Basic ${Buffer.from(`${username}:${Buffer.from(password, 'base64').toString()}`).toString('base64')}`;
     }
+    if (config[`${key}:certfile`] && config[`${key}:keyfile`]) return null;
   }
   return null;
 }
@@ -141,14 +143,17 @@ function connectsItsOwnWay(host: string, config: Config): boolean {
  *  `.npmrc`. Where npm is set to connect with a CA, a client certificate
  *  or a proxy, the host might not reach that registry, and Update would
  *  refuse an install that npm can make. So the host then reads the one
- *  `npm_config_registry` names, else npm's own, without credentials. */
+ *  `npm_config_registry` names, with what npm is configured to send to
+ *  that one, else npm's own, without credentials. */
 export function registryOf(env: Env, place: InstallPlace): Registry {
   const config = npmConfig(env, place);
   const scope = PACKAGE.split('/')[0]!;
   const url = slashed(config[`${scope}:registry`] || config.registry || DEFAULT_REGISTRY);
   if (!URL.canParse(url) || new URL(url).host === '') throw new Error(`The registry that npm's configuration sets for ${scope} isn't a URL.`);
   if (connectsItsOwnWay(new URL(url).host, config)) {
-    return { url: slashed(env.npm_config_registry || DEFAULT_REGISTRY), authorization: null };
+    if (!env.npm_config_registry) return { url: DEFAULT_REGISTRY, authorization: null };
+    const named = slashed(env.npm_config_registry);
+    return { url: named, authorization: URL.canParse(named) ? authorizationFor(named, config) : null };
   }
   return { url, authorization: authorizationFor(url, config) };
 }
