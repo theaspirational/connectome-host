@@ -123,7 +123,9 @@ export function fingerprint(path: string, session: SessionMeta, prepare?: (fd: n
     } else if (!info.isFile() || info.nlink !== 1 || info.size > 65536
       || (info.size === 0) !== (name === 'records.log' || name === 'LOCK')) invalid();
     const mode = blobs ? PRIVATE_DIR_MODE : 0o600;
-    const fd = fs.openSync(entry, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    if (blobs && process.platform === 'win32') { hash.update(JSON.stringify([name, mode, null])); continue; } // a directory has no descriptor there
+    // Windows flushes only a file that is open for writing.
+    const fd = fs.openSync(entry, (prepare && process.platform === 'win32' ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const opened = fs.fstatSync(fd);
       if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size
