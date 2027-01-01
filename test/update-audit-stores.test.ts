@@ -505,92 +505,140 @@ describe('the store audit', () => {
   test("each namespace is opened with the options agent-framework's own opens use, and reads the window its agents left", async () => {
     // Each agent's context follows its own window (agent-framework #291), and
     // the audit's opens must read what the agents' compiles read: the same
-    // slots, view and window. agent-framework exports the options it opens a
-    // resident and the subconscious with (residentContextOptions,
+    // slots, view, strategy and window. agent-framework exports the options it
+    // opens a resident and the subconscious with (residentContextOptions,
     // subconsciousContextOptions), and the audit opens with them. This
     // records each ContextManager.open a start and the audit make, and the
-    // window each opened manager holds, over a store a start left presented.
+    // window each opened manager holds, over stores starts left presented.
     await expectFrameworkLoadsOurContextManager();
     // A re-anchor fraction and a message cap of their own, so an open that
     // leaves either out opens another strategy than the start's (host #485
-    // bot review wave 4, finding 16).
+    // bot review wave 4, finding 16). No agent.name, so the second session's
+    // import record names a second resident, Bob. A host keeps the name it
+    // started under when it switches sessions, so either resident can leave a
+    // window in either store.
+    const { name: _name, ...agent } = DEFAULT_RECIPE.agent;
     const raw = {
       ...DEFAULT_RECIPE,
-      agent: { ...DEFAULT_RECIPE.agent, strategy: { maxMessageTokens: 7000 } },
+      agent: { ...agent, strategy: { maxMessageTokens: 7000 } },
       subconscious: { enabled: true, systemPrompt: 'attend to the agent', name: 'Muse', reAnchorFraction: 0.3 },
     };
     const recipe = validateRecipe(structuredClone(raw));
-    const opened: Array<{ config: Record<string, unknown>; window: string[]; mode: string }> = [];
+    const residents = ['agent', 'Bob'];
+    const namespacesOf = (name: string) => [`agents/${name}`, `subconscious/${name}`];
+
+    // What each open's view keeps of a plain row, a row a tune-out holds, the
+    // stored context injections of both residents, the subconscious and an
+    // agent that isn't there, a row a suppress rule hid, and a legacy
+    // reasoning-loss notice.
+    const injection = (agent: string) => ({ contextInjection: { agent, namespace: 'probe', contentHash: 'h', part: 0, parts: 1 } });
+    const samples = [
+      {}, { tuneOut: { epochId: 'e' } }, injection('agent'), injection('Bob'), injection('Muse'), injection('other'),
+      { suppressed: { rule: 'probe' } }, { system: true, kind: 'reasoning-loss' },
+    ]
+      .map((metadata, i) => ({ id: `s${i}`, participant: 'user', content: [], metadata, sequence: i, timestamp: 0 }) as unknown as StoredMessage);
+    // A value's fields all the way down, functions aside (the audit sets a
+    // load-repair handler on the strategy it builds).
+    const fieldsOf = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(fieldsOf);
+      if (value instanceof Map) return new Map([...value].map(([key, item]) => [key, fieldsOf(item)]));
+      if (value instanceof Set) return new Set([...value].map(fieldsOf));
+      // Each instance makes symbols of its own.
+      if (typeof value === 'symbol') return value.description;
+      if (typeof value !== 'object' || value === null) return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([, item]) => item !== undefined && typeof item !== 'function').map(([key, item]) => [key, fieldsOf(item)]));
+    };
+    // Every option of an open but the store, the membrane and the debug-log
+    // switch, which aren't about what it reads. The view is taken by what it
+    // keeps, and the strategy by every field it holds before the open changes
+    // them.
+    const shape = ({ store: _store, membrane: _membrane, debugLogContext: _log, viewFilter, strategy, ...options }:
+      Record<string, unknown> & { namespace?: string }) => ({
+      ...options,
+      view: samples.map((m) => (viewFilter as ((m: StoredMessage) => boolean) | undefined)?.(m) ?? true),
+      strategy: {
+        class: (strategy as object).constructor.name,
+        fields: fieldsOf(strategy),
+      },
+    });
+    type Opened = { options: ReturnType<typeof shape>; window: string[]; mode: string };
+    const textOf = (messages: StoredMessage[]) => messages.map((m) => (m.content[0] as { text: string }).text);
+    const opened: Opened[] = [];
     const open = ContextManager.open.bind(ContextManager);
     const spy = spyOn(ContextManager, 'open').mockImplementation((async (config: Parameters<typeof ContextManager.open>[0]) => {
+      const options = shape(config as unknown as Record<string, unknown>);
       const manager = await open(config);
-      opened.push({
-        config: config as unknown as Record<string, unknown>,
-        window: manager.getPresentedMessages().map((m) => m.id),
-        mode: manager.windowMode(),
-      });
+      opened.push({ options, window: textOf(manager.getPresentedMessages()), mode: manager.windowMode() });
       return manager;
     }) as typeof ContextManager.open);
-    const live: Record<string, string[]> = {};
+    // What the starts opened each store's namespaces with, and the window each
+    // left.
+    const started: Array<Record<string, Omit<Opened, 'mode'>>> = [];
     try {
-      const { dir } = await makeDataDirWith('parity', [async (store) => {
-        const model = recipeModel(recipe, process.env.MODEL);
-        const strategy = buildFrameworkStrategy(recipe, model, resolveTimeZone(recipe.agent.timezone));
-        const framework = await AgentFramework.create({
-          storePath: store,
-          membrane: new Membrane(new MockAdapter()),
-          agents: [buildFrameworkAgentConfig(recipe, 'agent', model, strategy)],
-          modules: [],
-          subconscious: recipe.subconscious!,
-        });
-        const agent = framework.getAgent('agent')!;
-        // One row in the agent's window, and one stored past the framework, out of it.
-        storeOwnRow(agent, 'agent', [{ type: 'text', text: 'presented as it was written' }]);
-        agent.getContextManager().addMessage('user', [{ type: 'text', text: 'stored and not presented' }]);
-        live['agents/agent'] = agent.getContextManager().getPresentedMessages().map((m) => m.id);
-        live['subconscious/agent'] = framework.getAgent('Muse')!.getContextManager().getPresentedMessages().map((m) => m.id);
-        await framework.stop();
-      }]);
+      const startAsEach = async (store: string) => {
+        const here: (typeof started)[number] = {};
+        const at = started.push(here);
+        for (const name of residents) {
+          const model = recipeModel(recipe, process.env.MODEL);
+          const strategyFor = () => buildFrameworkStrategy(recipe, model, resolveTimeZone(recipe.agent.timezone), undefined, name);
+          const framework = await AgentFramework.create({
+            storePath: store,
+            membrane: new Membrane(new MockAdapter()),
+            agents: [buildFrameworkAgentConfig(recipe, name, model, strategyFor())],
+            modules: [],
+            ...dendriteCreateOptions(recipe, strategyFor),
+          });
+          const resident = framework.getAgent(name)!;
+          const reader = framework.getAgent('Muse')!;
+          // A row in each window, and one stored past the framework, out of
+          // the resident's.
+          storeOwnRow(resident, name, [{ type: 'text', text: `store ${at}, ${name}` }]);
+          storeOwnRow(reader, 'Muse', [{ type: 'text', text: `store ${at}, Muse for ${name}` }]);
+          resident.getContextManager().addMessage('user', [{ type: 'text', text: `store ${at}, not presented to ${name}` }]);
+          const [residentSlot, readerSlot] = namespacesOf(name);
+          for (const [namespace, agent] of [[residentSlot!, resident], [readerSlot!, reader]] as const) {
+            const { options } = opened.find((o) => o.options.namespace === namespace)!;
+            here[namespace] = { options, window: textOf(agent.getContextManager().getPresentedMessages()) };
+          }
+          await framework.stop();
+          opened.length = 0;
+        }
+      };
+      const { dir } = await makeDataDirWith('parity', [startAsEach, startAsEach]);
+      const [, second] = Object.values(new SessionManager(dir).load().sessions).map((meta) => meta.id);
+      writeFileSync(join(dir, 'sessions', `${second}.import-source.json`), JSON.stringify({ agentName: 'Bob' }));
       saveRecipe(dir, raw as never);
-      const started = opened.splice(0);
       const { status, failed } = await audit([dir]);
       expect({ status, failed }).toEqual({ status: 0, failed: [] });
-      const audited = opened.splice(0);
 
-      // What each open's view keeps of a plain row, a row a tune-out holds,
-      // and the stored context injections of the agent, the subconscious and
-      // another resident.
-      const injection = (agent: string) => ({ contextInjection: { agent, namespace: 'probe', contentHash: 'h', part: 0, parts: 1 } });
-      const samples = [{}, { tuneOut: { epochId: 'e' } }, injection('agent'), injection('Muse'), injection('other')]
-        .map((metadata, i) => ({ id: `s${i}`, participant: 'user', content: [], metadata, sequence: i, timestamp: 0 }) as unknown as StoredMessage);
-      const shape = (config: Record<string, unknown>) => ({
-        isolate: config.isolate,
-        auxiliaryMessageViews: config.auxiliaryMessageViews,
-        strategy: config.strategy === undefined ? undefined : {
-          name: (config.strategy as object).constructor.name,
-          reAnchorFraction: (config.strategy as { reAnchorFraction?: number }).reAnchorFraction,
-          maxMessageTokens: (config.strategy as { maxMessageTokens?: number }).maxMessageTokens,
-        },
-        view: samples.map((m) => (config.viewFilter as ((m: StoredMessage) => boolean) | undefined)?.(m) ?? true),
-      });
-      for (const namespace of ['agents/agent', 'subconscious/agent']) {
-        const start = started.find((o) => o.config.namespace === namespace);
-        const audit = audited.find((o) => o.config.namespace === namespace);
-        expect(start, namespace).toBeDefined();
-        expect(audit, namespace).toBeDefined();
-        const { strategy: _resident, ...auditShape } = shape(audit!.config);
-        const { strategy: _theirs, ...startShape } = shape(start!.config);
-        // The resident's strategy is the recipe's, built for each open; the subconscious's comes with its options.
-        expect(namespace === 'agents/agent' ? auditShape : shape(audit!.config), namespace)
-          .toEqual(namespace === 'agents/agent' ? startShape : shape(start!.config));
-        expect({ mode: audit!.mode, window: audit!.window }, namespace).toEqual({ mode: 'presented', window: live[namespace]! });
+      // The audit takes each store in turn, and in it each resident's namespaces.
+      const order = started.flatMap((here) => residents.flatMap(namespacesOf).map((namespace) => ({ here, namespace })));
+      expect(opened.map((o) => o.options.namespace)).toEqual(order.map((o) => o.namespace));
+      for (const [i, { here, namespace }] of order.entries()) {
+        const { options, window, mode } = opened[i]!;
+        const label = `store ${started.indexOf(here) + 1}, ${namespace}`;
+        expect(options, label).toEqual(here[namespace]!.options);
+        expect({ mode, window }, label).toEqual({ mode: 'presented', window: here[namespace]!.window });
       }
-      expect(shape(audited.find((o) => o.config.namespace === 'subconscious/agent')!.config).strategy)
-        .toEqual({ name: 'WindowedPassthroughStrategy', reAnchorFraction: 0.3, maxMessageTokens: 7000 });
-      expect(live['agents/agent']).toHaveLength(1);
-      // The resident's view leaves out held traffic and another agent's injections; the subconscious's only the latter.
-      expect(shape(audited.find((o) => o.config.namespace === 'agents/agent')!.config).view).toEqual([true, false, true, false, false]);
-      expect(shape(audited.find((o) => o.config.namespace === 'subconscious/agent')!.config).view).toEqual([true, true, false, true, false]);
+
+      // Each window compared holds a row its own reader wrote in that store, and
+      // a resident's leaves out the one stored past the framework. The options
+      // carry the recipe's values and each resident's name.
+      for (const [i, here] of started.entries()) {
+        for (const name of residents) {
+          expect(here[`agents/${name}`]!.window).toContain(`store ${i + 1}, ${name}`);
+          expect(here[`agents/${name}`]!.window).not.toContain(`store ${i + 1}, not presented to ${name}`);
+          expect(here[`subconscious/${name}`]!.window).toContain(`store ${i + 1}, Muse for ${name}`);
+        }
+      }
+      const [resident, reader] = [started[0]!['agents/Bob']!.options, started[0]!['subconscious/Bob']!.options];
+      expect(resident.strategy.fields).toMatchObject({ config: { maxMessageTokens: 7000, summaryParticipant: 'Bob' } });
+      expect(reader.strategy.fields).toMatchObject({ reAnchorFraction: 0.3, maxMessageTokens: 7000 });
+      // A resident's view leaves out held traffic and other agents' injections; the subconscious's only the latter.
+      expect(started[0]!['agents/agent']!.options.view).toEqual([true, false, true, false, false, false, false, false]);
+      expect(resident.view).toEqual([true, false, false, true, false, false, false, false]);
+      expect(reader.view).toEqual([true, true, false, false, true, false, false, false]);
     } finally {
       spy.mockRestore();
     }
