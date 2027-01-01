@@ -1,12 +1,14 @@
 // The options facts and rules turned on: what the first start with them puts into the memory, and what it leaves alone (facts-turn-on.ts).
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parseDeclaredConceptTypes } from '../extensions/bundle-memory/bundle-store.js';
-import { turnOn } from '../extensions/bundle-memory/facts-turn-on.js';
-import { GUIDE_CORE, GUIDE_NOTE, guidePages } from '../extensions/bundle-memory/guides.js';
+import { turnOn, turnOnFault } from '../extensions/bundle-memory/facts-turn-on.js';
+import { GUIDE_CORE, GUIDE_NOTE } from '../extensions/bundle-memory/guides.js';
+import { prepareBundle } from '../extensions/bundle-memory/scripts/facts-by-subject.js';
 import { PROGRAMS } from './fixtures/programs.js';
 
 const roots: string[] = [];
@@ -26,6 +28,7 @@ function bundle(files: Record<string, string> = {}, named = true) {
   const commits = () => Number(git(root, 'rev-list', '--count', 'HEAD'));
   return { root, put, store, commits, clean: () => git(root, 'status', '--porcelain'), changed: () => git(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort() };
 }
+const TRIAL = '---\ntype: Memory\ntitle: Facts\ndescription: Values that change, a dated row for each change\n---\n| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| Harbor | contact | Ihor | 2026-12-01 |  | said Ada |\n';
 const GUIDES = [`${GUIDE_CORE}.md`, `${GUIDE_NOTE}.md`];
 
 describe('facts and rules turned on', () => {
@@ -70,24 +73,71 @@ describe('facts and rules turned on', () => {
       expect([b.clean(), b.commits(), readFileSync(join(b.root, path), 'utf8')]).toEqual([before, 1, text]);
     }
   });
-  test('a start that was cut after any of its files is finished by the next one', () => {
-    const files = [[PLAN, plan('Memory, timeline, facts, rules')], ...guidePages('Memory').map(({ id, text }) => [`${id}.md`, text])] as Array<[string, string]>;
-    for (let n = 1; n <= files.length; n++) {
-      const b = bundle();
-      for (const [path, text] of files.slice(-n)) b.put(path, text);
+  test('a start that was cut at any point is finished by the next one; what a person changed since is theirs', () => {
+    const old = { 'notes/facts/main.md': TRIAL };
+    const files = [...prepareBundle(bundle(old).root, true).files];
+    expect(files).toHaveLength(5);
+    for (let n = 0; n <= files.length; n++) for (const staged of [false, true]) {
+      const b = bundle(old);
+      const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+      writeFileSync(join(b.root, '.git/connectome-turn-on.json'), JSON.stringify(Object.fromEntries(files.map(([path, text]) => [path, text === null ? null : hash(text)]))));
+      for (const [path, text] of files.slice(0, n)) { if (text === null) rmSync(join(b.root, path)); else b.put(path, text); }
+      if (staged) git(b.root, 'add', '-A');
+      expect(turnOnFault(b.store, ['facts', 'rules'])).toBeNull();
       turnOn(b.store, ['facts', 'rules']);
-      expect([b.commits(), b.clean(), b.changed()]).toEqual([2, '', [...GUIDES, PLAN].sort()]);
+      expect([b.commits(), b.clean(), b.changed(), existsSync(join(b.root, '.git/connectome-turn-on.json'))]).toEqual([2, '', files.map(([path]) => path).sort(), false]);
+      if (n !== files.length || staged) continue;
+      const edited = bundle(old);
+      writeFileSync(join(edited.root, '.git/connectome-turn-on.json'), JSON.stringify({ [PLAN]: hash(plan('Memory, timeline, facts, rules')) }));
+      edited.put(PLAN, `${plan('Memory, timeline, facts, rules')}Mine.\n`);
+      expect(() => turnOn(edited.store, ['facts', 'rules'])).toThrow(`are not committed: ${PLAN}`);
+      expect(readFileSync(join(edited.root, PLAN), 'utf8')).toEndWith('Mine.\n');
     }
   });
-  test.skipIf(process.platform === 'win32')('a commit hook that refuses: the reason is told and the memory is as it was', () => {
+  test('a commit that Git refuses: the reason is told and the memory is as it was', () => {
+    const b = bundle({ 'notes/facts/main.md': TRIAL });
+    b.put('.git/refs/heads/main.lock', '');
+    expect(() => turnOn(b.store, ['facts', 'rules'])).toThrow('main.lock');
+    expect([b.clean(), b.commits(), existsSync(join(b.root, GUIDES[0]!)), readFileSync(join(b.root, 'notes/facts/main.md'), 'utf8')]).toEqual(['', 1, false, TRIAL]);
+    rmSync(join(b.root, '.git/refs/heads/main.lock'));
+    expect(turnOn(b.store, ['facts', 'rules'])).toHaveLength(1);
+  });
+  test('the lock that a killed OKFy left goes, and pages of its cut publication are not in the way', () => {
     const b = bundle();
-    writeFileSync(join(b.root, '.git/hooks/pre-commit'), '#!/bin/sh\necho "only the owner commits" >&2\nexit 1\n', { mode: 0o755 });
-    expect(() => turnOn(b.store, ['facts', 'rules'])).toThrow('only the owner commits');
-    expect([b.clean(), b.commits(), existsSync(join(b.root, GUIDES[0]!))]).toEqual(['', 1, false]);
+    // Published: the branch has the page, the index not yet.
+    b.put('notes/facts/harbor.md', 'x\n');
+    git(b.root, 'add', '-A'); git(b.root, 'commit', '-qm', 'Published'); git(b.root, 'rm', '-q', '--cached', 'notes/facts/harbor.md');
+    b.put('.git/index.lock', 'okfy publication\n');
+    utimesSync(join(b.root, '.git/index.lock'), 1, 1);
+    turnOn(b.store, ['facts', 'rules']);
+    expect([b.changed(), existsSync(join(b.root, '.git/index.lock')), git(b.root, 'ls-tree', '--name-only', 'HEAD', 'notes/facts/harbor.md')]).toEqual([[...GUIDES, PLAN].sort(), false, 'notes/facts/harbor.md']);
+  });
+  test('the owner\'s commit hook is not asked', () => {
+    const b = bundle();
+    writeFileSync(join(b.root, '.git/hooks/pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    expect(turnOn(b.store, ['facts'])).toHaveLength(1);
+  });
+  test('a branch of the memory that has the types and never had the pages gets them', () => {
+    const b = bundle({ [PLAN]: plan('Memory, timeline, facts, rules') });
+    expect(turnOn(b.store, ['facts'])).toEqual([]);
+    expect(turnOn(b.store, ['facts', 'rules'])).toHaveLength(1);
+    expect([b.changed(), turnOn(b.store, ['facts', 'rules'])]).toEqual([[...GUIDES].sort(), []]);
+    // And no start is refused for their sake.
+    const other = bundle({ [PLAN]: plan('Memory, timeline, facts, rules') });
+    other.put(PLAN, `${plan('Memory, timeline, facts, rules')}Mine.\n`);
+    expect(turnOn(other.store, ['facts', 'rules'])[0]).toContain(`were not added: these changes in ${other.root} are not committed: ${PLAN}`);
+  });
+  test('asked beforehand, it names what is in the way and changes nothing', () => {
+    const [b, detached] = [bundle(), bundle()];
+    expect([turnOnFault(b.store, ['facts', 'rules']), b.clean(), b.commits()]).toEqual([null, '', 1]);
+    b.put(PLAN, `${plan('Memory, timeline')}Mine.\n`);
+    expect(turnOnFault(b.store, ['facts', 'rules'])).toContain(`are not committed: ${PLAN}`);
+    git(detached.root, 'checkout', '-q', '--detach');
+    expect(turnOnFault(detached.store, ['facts'])).toContain('no branch is checked out');
+    expect(() => turnOn(detached.store, ['facts'])).toThrow('no branch is checked out');
   });
   test('the tables of an earlier trial go to their subjects in the same commit', () => {
-    const old = '---\ntype: Memory\ntitle: Facts\ndescription: Values that change, a dated row for each change\n---\n| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| Harbor | contact | Ihor | 2026-12-01 |  | said Ada |\n';
-    const b = bundle({ 'notes/facts/main.md': old });
+    const b = bundle({ 'notes/facts/main.md': TRIAL });
     turnOn(b.store, ['facts']);
     expect([b.changed(), b.clean()]).toEqual([['meta/extraction-plan.md', 'notes/facts/harbor.md', 'notes/facts/main.md'], '']);
   });

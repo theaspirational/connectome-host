@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { show } from '../src/own-code/cli.js';
 import { fitsTogether } from '../src/own-code/check.js';
-import { crashes, noteStart } from '../src/own-code/runs.js';
+import { crashes, isNotTheProgram, noteStart } from '../src/own-code/runs.js';
 import { givesWay } from '../src/own-code/start.js';
 import { endHost, watch } from '../src/own-code/watch.js';
 import { bootId } from '../src/update/launcher.js';
@@ -163,6 +163,8 @@ test('what makes a start go back', () => {
   noteStart(root, build);
   noteStart(root, build);
   expect(givesWay(root, build, true)!.why).toBe('it ended by itself 3 times in a row');
+  // A start that the memory or the settings refuse is noted as a proper end: no program would have started.
+  expect([isNotTheProgram(new Error('x', { cause: Object.assign(new Error('y'), { notTheProgram: true }) })), isNotTheProgram(new Error('x'))]).toEqual([true, false]);
   expect(givesWay(root, build, true, new Date(Date.now() + 31 * 60_000))).toBeNull();
   askBack(root, 'the person asked for it', 'person');
   expect(givesWay(root, build, true)).toEqual({ why: 'the person asked for it', by: 'person' });

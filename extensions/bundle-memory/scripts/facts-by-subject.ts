@@ -103,14 +103,14 @@ export function withType(plan: string, type: string): string | null {
 }
 
 export interface Prepared {
-  /** The paths that differ from what stood there, for the commit: written and removed. */
-  paths: string[];
-  /** What was done or would be, in lines for a person. */
+  /** Every path that differs from what stands there: its whole text, or null where the page goes. */
+  files: Map<string, string | null>;
+  /** What is done with them, in lines for a person. */
   told: string[];
 }
 
-/** What the options need in the bundle, in the working tree: nothing is committed here. Throws where the declaration cannot be read. */
-export function prepareBundle(root: string, { rules = false, write = false }: { rules?: boolean; write?: boolean } = {}): Prepared {
+/** What the options need in the bundle, over its working tree. It only reads. Throws where the declaration cannot be read. */
+export function prepareBundle(root: string, rules = false): Prepared {
   const file = (id: string): string => join(root, `${id}.md`);
   const planned = existsSync(file('meta/extraction-plan')) ? readFileSync(file('meta/extraction-plan'), 'utf8') : '';
   const withFacts = withFactsType(planned);
@@ -122,30 +122,32 @@ export function prepareBundle(root: string, { rules = false, write = false }: { 
   const { writes, gone, kept, byHand, rows, double, unread } = bySubject(pages, id => lstatSync(file(id), { throwIfNoEntry: false }) !== undefined);
   const told = [`${rules ? 'types facts and rules' : 'type facts'}: ${plan === planned ? 'declared already' : 'to be declared'}; ${rows} rows to pages of their subjects (${writes.length} pages to write), ${double} stood twice, ` +
     `${unread} not readable; ${gone.length} old pages go${kept.length ? `; only the type changes: ${kept.join(', ')}` : ''}${byHand.length ? `; give these the type facts by hand: ${byHand.join(', ')}` : ''}`];
-  // Once: a page that was there and was taken out stays out.
-  const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
-  const guides = rules ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
-    .filter(({ id }) => {
-      if (existsSync(file(id))) return false;
-      const { status, stdout } = git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`);
-      if (status !== 0) console.warn(`${id} is not added: git does not say whether it was there before`);
-      return status === 0 && stdout.trim() === '';
-    }) : [];
+  const guides = rules ? missingGuides(root, parseDeclaredConceptTypes(plan)) : [];
   if (guides.length) told.push(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
-  if (write) {
-    for (const { id, text } of guides) {
-      mkdirSync(dirname(file(id)), { recursive: true });
-      writeFileSync(file(id), text);
-    }
-    mkdirSync(folder, { recursive: true });
-    // Every row is on its new page before the old one goes.
-    for (const { id, text } of writes) writeFileSync(file(id), text);
-    // So that "git commit -am" takes the new files as it takes the changed ones.
-    for (const { id } of [...guides, ...writes]) git('add', '--', `${id}.md`);
-    for (const id of gone) unlinkSync(file(id));
-    if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
+  return { told, files: new Map<string, string | null>([
+    ...[...guides, ...writes].map(({ id, text }) => [`${id}.md`, text] as const),
+    ...gone.map(id => [`${id}.md`, null] as const),
+    ...(plan !== planned ? [['meta/extraction-plan.md', plan] as const] : []),
+  ]) };
+}
+
+/** The pages on facts and rules that this branch of the memory never had: once, so one that was there and was taken out stays out. */
+export function missingGuides(root: string, declared: readonly string[] | null): Array<{ id: string; text: string }> {
+  return guidePages(hostPageType(declared)).filter(({ id }) => {
+    if (existsSync(join(root, `${id}.md`))) return false;
+    const { status, stdout } = spawnSync('git', ['-C', root, 'log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`], { encoding: 'utf8', windowsHide: true });
+    if (status !== 0) console.warn(`${id} is not added: git does not say whether it was there before`);
+    return status === 0 && stdout.trim() === '';
+  });
+}
+
+/** Writes them: every row is on its new page before the old one goes. */
+export function writePrepared(root: string, files: Prepared['files']): void {
+  for (const [path, text] of files) {
+    if (text === null) { unlinkSync(join(root, path)); continue; }
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
   }
-  return { told, paths: [...new Set([...[...guides, ...writes].map(({ id }) => id), ...gone, ...(plan !== planned ? ['meta/extraction-plan'] : [])])].map(id => `${id}.md`) };
 }
 
 if (import.meta.main) {
@@ -156,7 +158,13 @@ if (import.meta.main) {
   }
   const write = flags.includes('--write');
   try {
-    for (const line of prepareBundle(root, { rules: flags.includes('--rules'), write }).told) console.log(line);
+    const { files, told } = prepareBundle(root, flags.includes('--rules'));
+    for (const line of told) console.log(line);
+    if (write) {
+      writePrepared(root, files);
+      // So that "git commit -am" takes the new files as it takes the changed ones.
+      for (const [path, text] of files) if (text !== null) spawnSync('git', ['-C', root, 'add', '--', path], { windowsHide: true });
+    }
   } catch (error) {
     console.error((error as Error).message);
     process.exit(1);

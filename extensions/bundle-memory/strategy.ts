@@ -625,6 +625,8 @@ export class TimelineTypeUndeclaredError extends Error {
 
 /** The `facts` and `rules` options at start: the bundle does not declare the type of the Host's pages of facts or rules, so every one would be refused. */
 export class FactsTypeUndeclaredError extends Error {
+  /** The memory or the settings are in the way, and no program would start here (src/own-code/runs.ts). */
+  readonly notTheProgram = true;
   readonly code = 'facts-type-undeclared';
   constructor(type: string = FACTS_TYPE, why?: string) {
     super(`bundle-memory ${type} requires the bundle to declare the concept type "${type}" in a commit (types in meta/extraction-plan.md), ` +

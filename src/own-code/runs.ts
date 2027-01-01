@@ -47,6 +47,14 @@ export function noteProperEnd(): void {
   }
 }
 
+/** Whether an error, or what caused it, says that no program would have started here (`notTheProgram`): the agent's own build is not to blame for it. */
+export function isNotTheProgram(error: unknown): boolean {
+  for (let each = error, left = 5; each !== null && typeof each === 'object' && left > 0; each = (each as { cause?: unknown }).cause, left--) {
+    if ((each as { notTheProgram?: unknown }).notTheProgram === true) return true;
+  }
+  return false;
+}
+
 /** How many of the last starts of `build` in this boot ended by themselves, one right after the other, within CRASHES_WITHIN_MS. A proper end begins the count again. */
 export function crashes(root: string, build: string, now = new Date()): number {
   const boot = bootId();

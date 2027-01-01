@@ -140,6 +140,7 @@ export function register(api: ExtensionApi, rawConfig: Record<string, unknown>):
       make: id => makeSessionBundle(recipeBundle.bundlePath, coordinator.store, id, resolved.rules ? guidePages : undefined),
       madeFor: id => sessionBundles(recipeBundle.bundlePath).find(name => name.endsWith(`-${id}`)),
       refusal: memory => sessionBundleRefusal(sessionBundlePath(recipeBundle.bundlePath, memory), coordinator.store, ownTypes(resolved)),
+      rests: () => resolved.rules ? 'Reminders by rules come only from the memory in use: those of the conversation that is left wait until you go back, and what fell due more than a day before then is not told.' : null,
     });
   }
   api.registerTopicMemory?.({

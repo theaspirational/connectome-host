@@ -992,6 +992,23 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
     expect(await policy(null, false)).toBe('ok');
   });
 
+  test('facts that could not be turned on are told before the agent is stopped, and a memory that could take them passes unchanged', async () => {
+    mkdirSync(join(bundleDir, 'meta'), { recursive: true });
+    const plan = join(bundleDir, 'meta/extraction-plan.md'), text = '---\ntype: Meta\ntypes: [Memory, timeline]\n---\nPlan.\n';
+    writeFileSync(plan, text);
+    const git = (...args: string[]) => childProcess.execFileSync('git', ['-C', bundleDir, '-c', 'user.name=A', '-c', 'user.email=a@example.invalid', ...args], { encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    git('add', '-A'); git('commit', '-qm', 'x');
+    runtimeRecipe(() => {}, (recipe) => {
+      const config = recipe.extensions['bundle-memory']!.config as { nativeReview: object };
+      Object.assign(config, { facts: true, rules: true, gitPublication: true, nativeReview: { ...config.nativeReview, v1Timeline: true, v1TimelineFiles: true, v1IdleReview: { fold: true } } });
+    });
+    expect((await admission()).hostIsolation).toMatchObject({ ok: true });
+    expect([readFileSync(plan, 'utf8'), git('status', '--porcelain')]).toEqual([text, '']);
+    writeFileSync(plan, text + 'Mine.\n');
+    expect((await admission()).hostIsolation).toMatchObject({ ok: false, code: 'facts-not-turned-on' });
+  });
+
   // ---- R3: output isolation by child process; codes, counts and booleans only ----
 
   test('(isolation) a build hook writing to fd 1/2, console and process.std* reaches neither stream, in all four invocations', () => {

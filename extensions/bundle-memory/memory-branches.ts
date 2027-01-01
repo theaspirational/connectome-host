@@ -39,6 +39,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { JsStore } from '@animalabs/chronicle';
 import { MEMORY_LEDGER, type BundleStore } from './bundle-store.js';
 import { BRANCH_REF_RE, GIT_ID_RE } from './digests.js';
+import { TURNED_ON } from './facts-turn-on.js';
 import type { StoredStates } from './host-api.js';
 import { REVIEW_ACTOR } from './write-origin.js';
 
@@ -343,7 +344,7 @@ export class MemoryBranches {
       const review = lines.includes(`Okfy-Actor: ${REVIEW_ACTOR}`);
       const rows = lines.flatMap(line => (review ? /^Okfy-(?:Review-Seq|Span): (\d+)-(\d+)$/ : /^Okfy-Review-Seq: (\d+)-(\d+)$/).exec(line)?.slice(1).map(Number) ?? []);
       return [{ commit, from: rows.length > 0 ? Math.min(...rows) : 0, through: Math.max(0, ...rows),
-        operation: lines.find(line => line.startsWith('Okfy-Operation:'))?.slice('Okfy-Operation:'.length).trim() ?? null, carried: lines[0] === CARRIED }];
+        operation: lines.find(line => line.startsWith('Okfy-Operation:'))?.slice('Okfy-Operation:'.length).trim() ?? null, carried: lines[0] === CARRIED || TURNED_ON.test(lines[0]!) }];
     });
   }
 

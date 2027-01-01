@@ -277,6 +277,8 @@ export interface SessionMemory {
   /** Why the memory that an entry names, or the recipe's, could not be opened as it is, for a switch to refuse before anything
    *  stops; null where nothing speaks against it. */
   refusal?(memory: string | undefined): string | null;
+  /** What the memory of a conversation that is left stops doing until it is in use again, a sentence for the operator; null for nothing. */
+  rests?(): string | null;
 }
 
 /**

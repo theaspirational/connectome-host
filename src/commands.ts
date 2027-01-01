@@ -1024,9 +1024,16 @@ function newSessionWithMemory(app: AppContext, memories: SessionMemory, name?: s
       { text: `Switching to new session: ${session.name} [${session.id}], with a new, clean memory in ${memories.folder(session.memory)}.`, style: 'system' },
       { text: `The old conversation and its memory in ${before} stay as they are: /session switch goes back to them. ` +
         'The new memory has no backup yet, even if the old one has.', style: 'system' },
+      ...restsLine(memories),
     ],
     switchToSessionId: session.id,
   };
+}
+
+/** What the memory of the conversation that is left stops doing meanwhile. */
+function restsLine(memories: SessionMemory | null | undefined): Line[] {
+  const rests = memories?.rests?.() ?? null;
+  return rests === null ? [] : [{ text: rests, style: 'system' }];
 }
 
 function handleSessionSwitch(app: AppContext, nameOrId?: string): CommandResult {
@@ -1062,7 +1069,11 @@ function handleSessionSwitch(app: AppContext, nameOrId?: string): CommandResult 
   resetBranchState(app.branchState);
 
   return {
-    lines: [{ text: `Switching to session: ${session.name} [${session.id}]...`, style: 'system' }],
+    lines: [
+      { text: `Switching to session: ${session.name} [${session.id}]...`, style: 'system' },
+      // Two sessions over one memory: nothing of it rests.
+      ...(session.memory !== active?.memory ? restsLine(app.sessionMemory?.()) : []),
+    ],
     switchToSessionId: session.id,
   };
 }

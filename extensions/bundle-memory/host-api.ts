@@ -224,6 +224,7 @@ export interface SessionMemory {
   make(sessionId: string): string;
   madeFor(sessionId: string): string | undefined;
   refusal?(memory: string | undefined): string | null;
+  rests?(): string | null;
 }
 
 /** The memory at a branch move of the conversation (ExtensionApi.registerBranchMemory). */

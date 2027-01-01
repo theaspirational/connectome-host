@@ -15,7 +15,9 @@ import {
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
 import { readDnaManifest } from '../dna-manifest.js';
-import { parseDeclaredConceptTypes } from '../bundle-store.js';
+import { BundleStore, parseDeclaredConceptTypes } from '../bundle-store.js';
+import { turnOnFault } from '../facts-turn-on.js';
+import { ownTypes } from '../rules-language.js';
 import { timelineTypeFault } from '../timeline-file.js';
 import { isolateMemoryTools } from '../dispatch.js';
 import { sessionBundlePath } from '../session-bundle.js';
@@ -843,6 +845,12 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       }
     }
     bundleRoot = realpathSync(bundlePath);
+    // A refusal of the start's own (facts-turn-on.ts), while the agent still runs on what it has.
+    const types = ownTypes(resolvedConfig);
+    if (types.length) {
+      const fault = turnOnFault(new BundleStore({ bundlePath: bundleRoot, dnaSha256: '' }), types);
+      if (fault !== null) throw new Refusal('facts-not-turned-on', `the setting ${types.join(' and the setting ')} could not be turned on: ${fault}`);
+    }
     if (layout.soleStore) await checkReselection(dataDir, recipe, extensions.storeChecks, hostEnv, options.scratchDir);
 
     // A snapshot of stable files: fail closed on any difference observed

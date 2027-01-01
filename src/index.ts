@@ -86,6 +86,7 @@ import { IdentityModule, identityHomesOf, identityHomesForStartCheck, accessHome
 import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import { LifecycleModule } from './modules/lifecycle-module.js';
 import { OwnCodeModule } from './modules/own-code-module.js';
+import { isNotTheProgram, noteProperEnd } from './own-code/runs.js';
 import { holdsOwnCode, ownCodeHook, ownCodeMount, ownCodeUpdate } from './own-code/host.js';
 import { REFUSED_TURN, SETUP_MODULE, SetupModule, openingMessage, showsItself, type SecretAsker } from './modules/setup-module.js';
 import { askHidden } from './setup/terminal-secret.js';
@@ -1712,6 +1713,7 @@ async function main() {
 }
 
 async function fatalExit(err: unknown): Promise<never> {
+  if (isNotTheProgram(err)) noteProperEnd();
   earlyTerminal?.end();
   if (err instanceof StartRefusal || err instanceof SessionSwitchFailure) console.error(err.message);
   else console.error('Fatal error:', err);
