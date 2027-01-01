@@ -204,6 +204,8 @@ describe('subagents are Dendrite agents', () => {
       expect(first.success).toBe(false);
       const ended = h.recordOf('again-1')!;
       expect(ended.ended?.reason).toBe('failed');
+      const ends: unknown[] = [];
+      h.subagent.onPeekStream('again-1', (event) => { if (event.type === 'done') ends.push(event.agentName); });
       const resumed = await h.call('resume', { name: 'again-1' });
       expect(resumed.success).toBe(true);
       expect((resumed.data as { incarnation: number }).incarnation).toBe(2);
@@ -211,6 +213,7 @@ describe('subagents are Dendrite agents', () => {
       // The first run's route was its awaiting call; nothing awaits the resumed one, so its words come as a message under its own name.
       await h.until(() => h.parentMessages().some((m) => m.participant === h.recordOf('again-1')!.name && m.content.some((b) => b.text?.includes('resumed and finished'))), 'its result reaches the parent as a message under its name');
       expect(h.subagent.frameworkAgentOf([...h.subagent.activeSubagents.values()].find((run) => run.name === 'again-1')!)).toBe(h.recordOf('again-1')!.name);
+      expect(ends).toEqual([h.recordOf('again-1')!.name]);
       const still = await h.call('resume', { name: 'nobody' });
       expect(still.success).toBe(false);
       expect(still.error).toContain("no subagent named 'nobody'");

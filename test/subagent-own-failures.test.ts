@@ -518,13 +518,16 @@ describe('the stop', () => {
       try {
         const sub = internal(h.subagent);
         const stopped: unknown[] = [];
+        const ends: unknown[] = [];
         const stop = sub.stopRun.bind(sub);
         sub.stopRun = (agent) => { stopped.push(agent); stop(agent); };
+        h.subagent.onPeekStream('scout', (event) => { if (event.type === 'done') ends.push(event.agentName); });
         await h.subagent.handleToolCall(call('scout'));
         await until(() => h.running('scout'));
         expect(h.subagent.cancelSubagent('scout')).toBe(true);
         expect((await outcome(h, 'scout')).text).toBe('[Stopped by user] (no output yet)');
         expect(stopped).toHaveLength(1);
+        expect(ends).toEqual([(stopped[0] as { name: string }).name]);
       } finally { await h.cleanup(); }
     });
   }
