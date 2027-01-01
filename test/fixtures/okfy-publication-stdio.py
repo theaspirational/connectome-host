@@ -26,6 +26,8 @@ from okfy.archetype import load_archetype
 from okfy.bundle import Bundle
 from okfy.gitenv import run_git
 
+KILL = getattr(signal, "SIGKILL", 9)  # Windows has no signals: there os.kill ends a process at once
+
 verb, root = sys.argv[1], Path(sys.argv[2])
 
 
@@ -79,7 +81,7 @@ if verb == "propose-killed":
 
         def write(self, fd, line):
             os.write(fd, line[:len(line) // 2])
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), KILL)
 
     memory.os = HalfWrite()
     propose(sys.argv[3])
@@ -105,7 +107,7 @@ def fault(name):
 
 
 def die():
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), KILL)
 
 
 def log(variable, line):

@@ -2,7 +2,7 @@
 // validated once as the first confirmed version, and nothing else changes. Real Host processes (fixtures/publication-host-process.ts),
 // Chronicle, Git and OKFy's core and MCP adapter; only the model is scripted. Those need OKFY_PUBLICATION_PYTHON (see
 // bundle-memory-publication-interruptions.test.ts); the last part runs without it. Fictional data; no provider, network or credentials.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -197,7 +197,7 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
     bundle = made.bundleDir;
     recipe = made.recipePath;
     launcher = join(root, 'okfy-mcp');
-    writeFileSync(launcher, `#!/bin/sh\nexec '${PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o755 });
+    program(launcher, PYTHON, '-B', '-m', 'okfy_mcp');
   });
   afterEach(async () => {
     for (const child of children.splice(0)) { child.kill(9); await child.exited; }

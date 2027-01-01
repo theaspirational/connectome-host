@@ -15,6 +15,18 @@ import sys
 import time
 from pathlib import Path
 
+# Windows has no signals: there os.kill ends a process at once whatever the number. Its programs are started by a launcher, so the Host is the parent of the parent.
+KILL = getattr(signal, "SIGKILL", 9)
+
+
+def host_pid():
+    if os.name != "nt":
+        return os.getppid()
+    import subprocess
+    return int(subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={os.getppid()}').ParentProcessId"],
+                              stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True).stdout)
+
+
 FAULT = Path(sys.argv.pop(1))
 
 
@@ -31,9 +43,9 @@ def at(point):
     hit.with_suffix(".tmp").write_text(json.dumps({"at": point, "act": act, "pid": os.getpid()}))
     hit.with_suffix(".tmp").rename(hit)
     if act in ("host", "orphan"):
-        os.kill(fault["hostPid"] or os.getppid(), signal.SIGKILL)
+        os.kill(fault["hostPid"] or host_pid(), KILL)
     if act in ("host", "child"):
-        os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), KILL)
     time.sleep(fault.get("seconds", 0))
     end = time.monotonic() + 60
     while act == "wait" and not Path(f"{FAULT}.go").exists() and time.monotonic() < end:
@@ -116,7 +128,7 @@ else:
                 return os.write(fd, data)
             FAULT.unlink()
             os.write(fd, data[:fault["bytes"]])
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.kill(os.getpid(), KILL)
     memory.os = TornAppend()
 
 from okfy_mcp.__main__ import main

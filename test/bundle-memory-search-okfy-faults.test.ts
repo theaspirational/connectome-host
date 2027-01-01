@@ -1,6 +1,6 @@
 // An ordinary search when OKFy, a page or the query is not as expected, through the agent's memory tools
 // (memory-tools.ts). A stand-in OKFy where OKFy itself fails; the real one for what it finds. No provider or network.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -109,7 +109,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 });
 
 describe.skipIf(!OKFY_PYTHON)('OKFy as it is served', () => {
-  beforeEach(() => writeFileSync(okfy, `#!/bin/sh\nexec '${OKFY_PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o700 }));
+  beforeEach(() => program(okfy, OKFY_PYTHON, '-B', '-m', 'okfy_mcp'));
 
   for (const readMain of [false, true]) {
     test(`a line separator in a page, and half a surrogate pair in the query, leave no search without an answer${readMain ? ' (gitPublication)' : ''}`, async () => {

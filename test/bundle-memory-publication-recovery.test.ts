@@ -10,7 +10,7 @@
 // the live ledger, each once and byte for byte. The salvage record of a torn row in log.md does go along.
 //
 // Runs only with OKFY_PUBLICATION_PYTHON (see there). All data is fictional. No provider, network or credentials.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -257,8 +257,7 @@ beforeEach(() => {
   recipe = made.recipePath;
   faultFile = join(root, 'fault');
   launcher = join(root, 'okfy-mcp-faults');
-  writeFileSync(launcher, `#!/bin/bash\nexec '${PYTHON}' -B '${FAULTS}' '${faultFile}' "$@"\n`);
-  chmodSync(launcher, 0o755);
+  program(launcher, PYTHON, '-B', FAULTS, faultFile);
   for (const [id, body] of [['core/standing', 'The fictional crew meets on Tuesdays.'], ['notes/tea', 'Tea.'], ['notes/draft', 'Draft.']] as const) {
     mkdirSync(join(bundle, id.split('/')[0]!), { recursive: true });
     writeFileSync(join(bundle, `${id}.md`), doc(id.split('/')[1]!, body));

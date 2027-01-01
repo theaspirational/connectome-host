@@ -10,7 +10,7 @@
 // plan is refused instead of published. Nothing is lost or held, but its Review is not credited and not run again by itself.
 //
 // A "Host start" is a fresh coordinator and strategy over the reopened store.
-import { PROGRAMS, PYTHON } from './fixtures/programs.js';
+import { PROGRAMS, PYTHON, program } from './fixtures/programs.js';
 import { extensionRequestHooks } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -240,7 +240,7 @@ describe.skipIf(!HAS_OKFY)('gitPublication: a write', () => {
 
   test('an OKFy that cannot be started, at the start and later: Review waits and says so, turns go on, and both end by themselves', async () => {
     const launcher = join(root, 'okfy');
-    const there = () => writeFileSync(launcher, `#!/bin/sh\nexec '${PYTHON}' -B '${SERVER}' "$@"\n`, { mode: 0o700 });
+    const there = () => program(launcher, PYTHON, '-B', SERVER);
     const h = await start({ launcher, unlooked: true });
     await h.strategy.releasePublications();
     expect(h.notices.join('\n')).toContain('bundle-publication-held: Memory Review writes stay stopped (adapter-unknown)');

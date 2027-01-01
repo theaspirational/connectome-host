@@ -1,7 +1,7 @@
 // An agent with Bundle Memory adds, changes and restarts its own connectors, in real Hosts (src/index.ts) over a fictional
 // bundle, a stand-in for OpenAI's Responses API on the loopback and a tiny MCP server: used in the turn that deploys it, there
 // at the next start, and no entry of the agent's file, nor a change that doesn't connect, takes the host or a connector down.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -52,7 +52,7 @@ beforeEach(() => {
   } });
   Object.assign(at.env, { OPENAI_API_KEY: 'synthetic', OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, NO_PROXY: '127.0.0.1' });
   const bundle = join(at.root, 'bundle');
-  at.write('memory-server', `#!/bin/sh\nexec '${process.execPath}' --no-install --no-env-file '${join(import.meta.dir, 'fixtures/fake-memory-server.mjs')}' "$@"\n`);
+  program(join(at.root, 'memory-server'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
   fs.chmodSync(join(at.root, 'memory-server'), 0o700);
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   fs.mkdirSync(join(bundle, 'core'));

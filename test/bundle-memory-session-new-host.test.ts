@@ -1,7 +1,7 @@
 // `/session new` with Bundle Memory in real mock Hosts (src/index.ts), over a fictional bundle in a real Git repository
 // with a stand-in memory connector: which memory a session has after the command, a cut at each of its steps, a switch back
 // and forth, a restart, a deletion, a lost index, and the check before a start. No provider, OKFy, network or credentials.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -37,7 +37,7 @@ function recipe(config: object) {
 beforeEach(() => {
   at = new Place();
   bundle = join(at.root, 'bundle');
-  at.write('memory-server', `#!/bin/sh\nexec '${process.execPath}' --no-install --no-env-file '${join(import.meta.dir, 'fixtures/fake-memory-server.mjs')}' "$@"\n`);
+  program(join(at.root, 'memory-server'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
   fs.chmodSync(join(at.root, 'memory-server'), 0o700);
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   for (const dir of ['core', 'meta', 'protocols']) fs.mkdirSync(join(bundle, dir));

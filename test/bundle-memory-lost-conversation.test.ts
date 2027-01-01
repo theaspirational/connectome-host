@@ -1,7 +1,7 @@
 // gitPublication over a bundle that was published to (refs/okfy/epoch) while the conversation that did it is not there: no
 // empty one is begun in its place. A real mock Host from the sample pilot recipe, with a stand-in memory connector, over a
 // fictional bundle in a real Git repository. No provider, OKFy, network or credentials.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -37,7 +37,7 @@ function recipe(config: object) {
 beforeEach(() => {
   at = new Place();
   bundle = join(at.root, 'bundle');
-  at.write('memory', `#!/bin/sh\nexec '${process.execPath}' --no-install --no-env-file '${join(import.meta.dir, 'fixtures/fake-memory-server.mjs')}' "$@"\n`);
+  program(join(at.root, 'memory'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
   fs.chmodSync(join(at.root, 'memory'), 0o700);
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   for (const dir of ['core', 'meta']) fs.mkdirSync(join(bundle, dir));

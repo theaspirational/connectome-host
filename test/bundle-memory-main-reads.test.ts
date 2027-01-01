@@ -2,7 +2,7 @@
 // as the extension sets them up. A fictional bundle in a real Git repository; the OKFy child is a stand-in that answers
 // okfy_query with OKFy's real handler (fixtures/okfy-search.ts) and would show itself if another read reached it.
 // No provider, network or credentials.
-import { PROGRAMS } from './fixtures/programs.js';
+import { PROGRAMS, program } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -398,7 +398,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 }`, { mode: 0o700 });
 
   test.skipIf(!OKFY_PYTHON)('OKFy as it is served finds the committed page and quotes it; the working tree is searched only without gitPublication', async () => {
-    writeFileSync(okfy, `#!/bin/sh\nexec '${OKFY_PYTHON}' -B -m okfy_mcp "$@"\n`, { mode: 0o700 });
+    program(okfy, OKFY_PYTHON, '-B', '-m', 'okfy_mcp');
     write('meta/purpose.md', '---\ntype: Purpose\ntitle: p\n---\np\n');
     write('notes/memory.md', '---\ntype: note\ntitle: Памʼять\ndescription: rc.4\n---\nСтіл.\n');
     write('notes/timeline/2026-12/r.md', '---\ntype: timeline\ntitle: r\nperiod_start: 2026-12-15T10:00:00Z\n---\nпам’ять\n');

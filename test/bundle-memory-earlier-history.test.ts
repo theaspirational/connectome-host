@@ -1,6 +1,7 @@
 // The first start of Bundle Memory over the Chronicle of an agent whose memory was another strategy's. The store is one
 // that agent-framework 0.32.0, context-manager 0.24.2 (autobiographical) and Chronicle 0.5.1 wrote: 16 fictional turns,
 // two chunks and one summary.
+import { program } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync } from 'node:fs';
@@ -131,7 +132,7 @@ test('a Host process whose recipe is changed to Bundle Memory opens the old sess
     recipe.extensions['bundle-memory'].path = join(extension, 'index.ts');
     recipe.agent.contextBudgetTokens = 160_000;
     at.write('recipe.json', recipe);
-    at.write('memory', `#!/bin/sh\nexec '${process.execPath}' --no-install --no-env-file '${join(import.meta.dir, 'fixtures/fake-memory-server.mjs')}' "$@"\n`);
+    program(join(at.root, 'memory'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
     fs.chmodSync(join(at.root, 'memory'), 0o700);
     fs.mkdirSync(join(at.root, 'bundle/.git'), { recursive: true });
     fs.cpSync(join(extension, 'pilots/dna'), join(at.root, 'bundle/dna'), { recursive: true });
