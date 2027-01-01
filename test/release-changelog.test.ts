@@ -224,7 +224,7 @@ test("cuts with no@<version> or yes@<version> over an entry that mentions a prom
 test("cuts with RELEASE_CACHE_WRITE unset over entries that mention caches in passing, or a write in an earlier final release", async () => {
   const passing = setup({
     fragments: {
-      "prices.added.md": "- Priced at $4 input, $5 and $8 for 5-minute and 1-hour cache writes, and $0.20 for a\n  cache read per million tokens.\n",
+      "prices.added.md": "- Priced at $4 input, $5 and $8 for 5-minute and 1-hour cache writes, and $0.20 for a\n  cache read per million tokens. A cache write costs 2x input.\n",
       "reads.changed.md": "- The Usage panel shows the prompt cache's hit rate, and the keepalive reads the prompt\n  cache before it expires.\n",
       "page.fixed.md": "- `index.html` is served with `cache-control: no-store`, not a cached page, and the host\n  writes its model list to a cache file.\n",
     },
@@ -333,7 +333,7 @@ test("reads a pending breaking entry as release-bump.mjs does", async () => {
 
 const literal = (text: string) => new RegExp(text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
 
-// Wordings from earlier releases' notes and a pending fragment, and two close to them.
+// Wordings from earlier releases' notes and a pending fragment, and others close to them.
 const cacheWriteWordings: Array<[string, string]> = [
   ["- The first request after upgrading writes its whole cached\n  prompt again, once.\n", "writes its whole cached prompt"],
   ["- It can pick another layout, which rewrites its prompt\n  cache once.\n", "rewrites its prompt cache once"],
@@ -345,6 +345,15 @@ const cacheWriteWordings: Array<[string, string]> = [
   ["- The first request after the upgrade misses the cache\n  from its tool block on.\n", "misses the cache from"],
   ["- Every resident that has that tool misses its prompt cache once.\n", "misses its prompt cache once"],
   ["- A layout change: one full prompt-cache rewrite.\n", "prompt-cache rewrite"],
+  ["- It moves on each call, missing the prompt cache\n  from there.\n", "missing the prompt cache from"],
+  ["- The cached message prefix may be\n  written again, once.\n", "cached message prefix may be written"],
+  ["- Its first request can't reuse its cache from the first label on.\n", "can't reuse its cache"],
+  ["- The next wake pays a **2x cache write**.\n", "pays a 2x cache write"],
+  ["- Each resident pays one cache write after the update.\n", "one cache write"],
+  ["- The update rewrites your `prompt cache`.\n", "rewrites your prompt cache"],
+  ["- It misses every resident's prompt cache.\n", "misses every resident's prompt cache"],
+  ["- Prompt-cache misses follow the update.\n", "Prompt-cache misses"],
+  ["- Each prompt cache has been re-written.\n", "prompt cache has been re-written"],
 ];
 
 const refusals: Array<[string, Fixture, RegExp]> = [
@@ -388,7 +397,7 @@ const refusals: Array<[string, Fixture, RegExp]> = [
   [
     "an unset RELEASE_CACHE_WRITE over such an entry filed under Unreleased",
     { changelog: BASE_CHANGELOG.replace("## Unreleased\n", "## Unreleased\n\n### Fixed\n\n- It writes its prompt cache once.\n") },
-    /\n  CHANGELOG\.md, '## Unreleased': "writes its prompt cache once"\n.*, or RELEASE_CACHE_WRITE=no@1\.1\.0 if it doesn't\./,
+    /\n  CHANGELOG\.md, '## Unreleased': "writes its prompt cache once"\n.*, or RELEASE_CACHE_WRITE=no@1\.1\.0 if it doesn't\. npm has already written 1\.1\.0 into package\.json and package-lock\.json: restore both/,
   ],
   [
     "an unset RELEASE_CACHE_WRITE over such an entry in a prerelease since the last final release",

@@ -1342,8 +1342,8 @@ release time — see [CONTRIBUTING.md](CONTRIBUTING.md#changelog).
   - **For the record, since the update notice says nothing of 0.25.0's cache
     cost:** the rewrites under **Cache** above come once with an update from
     0.24.0 or earlier. 0.24.1 already had that description and those prices,
-    so an update from 0.24.1 doesn't bring them. From either, a resident can
-    still write its prompt cache again once where context-manager 0.25.3
+    so an update from 0.24.1 doesn't bring them. An update from either can
+    also rewrite a resident's prompt cache where context-manager 0.25.3
     (under Changed) lays its context out differently, such as by keeping
     images that were stripped by default before.
 

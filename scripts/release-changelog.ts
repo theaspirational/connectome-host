@@ -20,7 +20,7 @@
 //   next request writes its prompt cache in full, from RELEASE_CACHE_WRITE
 //   (`yes@<version>` or `no@<version>`, naming the version being cut); left
 //   out when it's unset, which is refused while an entry since that release
-//   mentions a prompt-cache write.
+//   words a prompt-cache write as CACHE_WRITE matches it.
 import {
   existsSync,
   readdirSync,
@@ -169,24 +169,28 @@ function sectionsSinceFinal(rest: string): string[] {
 
 // A prompt-cache write, or a miss, which costs the same, as entries word one:
 // "writes its whole cached prompt again", "its prompt cache is written again",
-// "misses the cache from its tool block on", "one full prompt-cache rewrite".
+// "misses the cache from its tool block on", "one full prompt-cache rewrite",
+// "pays one cache write", "can't reuse its cache from the first label on".
 // A price ("1-hour cache writes") or a cache read doesn't match. It can't tell
 // a write that this release costs from one an entry mentions otherwise, which
 // RELEASE_CACHE_WRITE=no@<version> answers.
-const TO_THE_CACHE = String.raw`(?:(?:its|their|the|a|each|every|one|whole|entire|full|own|prompt|to|\S+['’]s?) )*`;
+const TO_THE_CACHE = String.raw`(?:(?:its|their|your|the|an?|this|all|each|every|one|whole|entire|full|own|prompt|to|\S+['’]s?) )*`;
+const CACHED = String.raw`cached (?:\w+ )?(?:prompts?|prefix(?:es)?)`;
 const CACHE_WRITE = new RegExp(
   [
-    String.raw`\b(?:(?:re)?writ(?:e|es|ing|ten)|miss|misses) ${TO_THE_CACHE}` +
-      String.raw`(?:prompt[- ]caches?|cached prompts?|caches? (?:once|again|in full|from))\b`,
-    String.raw`\b(?:prompt[- ]caches?|cached prompts?) (?:(?:is|are|gets?|(?:will|can|must|has to|have to) be) )?(?:\w+ )?(?:re)?written\b`,
-    String.raw`\b(?:prompt[- ]cache|full cache)[- ](?:(?:re)?writes?|miss(?:es)?)\b`,
+    String.raw`\b(?:(?:re-?)?writ(?:e|es|ing|ten)|miss(?:es|ing)?) ${TO_THE_CACHE}` +
+      String.raw`(?:prompt[- ]caches?|${CACHED}|caches? (?:once|again|in full|from))\b`,
+    String.raw`\b(?:prompt[- ]caches?|${CACHED}) (?:(?:is|are|gets?|(?:has|have) been|(?:will|can|may|must|has to|have to) be) )?(?:\w+ )?(?:re-?)?written\b`,
+    String.raw`\b(?:prompt[- ]cache|full cache)[- ](?:(?:re-?)?writes?|miss(?:es)?)\b`,
+    String.raw`\b(?:pays? an?|one|one-time|extra|another)(?: \w+)? cache[- ](?:(?:re-?)?write|miss)\b`,
+    String.raw`\b(?:can['’]t|cannot) reuse ${TO_THE_CACHE}(?:caches?|${CACHED})\b`,
   ].join("|"),
   "gi",
 );
 
 /** Each place in `text` that mentions a prompt-cache write, in its words. */
 const cacheWriteMentions = (text: string): string[] =>
-  text.replace(/\*/g, "").replace(/\s+/g, " ").match(CACHE_WRITE) ?? [];
+  text.replace(/[*`]/g, "").replace(/\s+/g, " ").match(CACHE_WRITE) ?? [];
 
 /** RELEASE_CACHE_WRITE as the release's `cacheWrite`: `yes@<version>` or
  *  `no@<version>`, naming the version being cut (another version is refused);
@@ -266,7 +270,9 @@ function main(): void {
           mentions.join("") +
           `Give RELEASE_CACHE_WRITE=yes@${version} if an update from that release changes what each resident's ` +
           "requests carry before its newest turn, so that each one's next request writes its prompt cache in full, " +
-          `or RELEASE_CACHE_WRITE=no@${version} if it doesn't.`,
+          `or RELEASE_CACHE_WRITE=no@${version} if it doesn't. npm has already written ${version} into package.json ` +
+          "and package-lock.json: restore both (git checkout package.json package-lock.json), then run npm version " +
+          "again with the answer.",
       );
     }
   }
