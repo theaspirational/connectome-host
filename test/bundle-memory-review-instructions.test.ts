@@ -1,3 +1,4 @@
+import { PROGRAMS } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -444,7 +445,7 @@ describe('bundle-memory reviewInstructions — Host route (pinned local OKFy)', 
       targetDir: join(root, 'agent'),
       okfyRepo: OKFY_REPO,
       okfyPython: OKFY_PYTHON,
-      hostEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: join(home, 'tmp'), LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+      hostEnv: { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: join(home, 'tmp'), LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
     });
     const env = parseEnvFile(provisioned.envFilePath);
     process.env.HOME = home;

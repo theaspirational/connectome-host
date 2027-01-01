@@ -3,7 +3,7 @@
 // A real framework, its budget hold and its own maintenance, a real Chronicle store that is reopened, a real Git bundle,
 // and a scripted provider. The OKFy child is scripted (fixtures/okfy-plan-stdio.py): it keeps the plan contract
 // (publication-plan.ts) over plain Git, and `okfy.locked` stands for another writer that holds OKFy's review lock. Fictional data only.
-import { PROGRAMS } from './programs.js';
+import { PROGRAMS, PYTHON } from './programs.js';
 import { extensionRequestHooks } from '../bundle-memory-host.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -61,7 +61,7 @@ const reviewClient = (coordinator: BundleMemoryCoordinator) => openReviewMemory(
   id: 'memory', command: PYTHON, args: ['-B', SERVER, 'serve', bundle],
   env: { ...gitEnv(), FAULT_FILE: join(root, 'fault'), HOST_LOG: join(root, 'host-log'), RECONCILE_LOG: join(root, 'reconciliations') }, requestTimeoutMs: 30_000,
 } : {
-  id: 'memory', command: '/usr/bin/python3', args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', bundle],
+  id: 'memory', command: PYTHON, args: ['-B', join(import.meta.dir, 'okfy-plan-stdio.py'), 'serve', bundle],
   env: { ...gitEnv(), FAULTS: join(root, 'faults'), LOCKED: join(root, 'locked'), CALLS: join(root, 'calls') }, requestTimeoutMs: 30_000,
 }, { journal: () => coordinator.publications, scratch: join(root, 'scratch'), ledgerBeforeWrite: async () => await coordinator.ledgerBeforeWrite?.() ?? null });
 

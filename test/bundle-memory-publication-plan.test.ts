@@ -1,6 +1,7 @@
 // gitPublication: a whole Review plan as one publication (publication-plan.ts, publishReviewPlan), its negative controls, and
 // what a lost child or Host leaves. The OKFy child is scripted and fictional (fixtures/okfy-plan-stdio.py); the Host's code,
 // the Chronicle store, the stdio connection and the Git bundle are real. It proves the Host's side of the contract only.
+import { PROGRAMS, PYTHON } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -425,7 +426,7 @@ describe('a Host that is killed', () => {
       if (point === 'waiting') w.faults('wait-at-ready');
       if (point === 'announced') w.faults('before-refs');
       const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/publication-plan-host.ts'), w.root, point],
-        { env: { PATH: '/usr/bin:/bin', HOME: w.root, TMPDIR: w.root }, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+        { env: { ...PROGRAMS, HOME: w.root, TMPDIR: w.root }, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
       if (point === 'waiting') {
         for (let i = 0; i < 400 && !w.calls().some(c => c.waiting); i++) await Bun.sleep(25);
         child.kill('SIGKILL');
@@ -450,7 +451,7 @@ describe('a Host that is killed', () => {
     appendFileSync(join(w.bundle, 'meta/memory.jsonl'), row);
     w.faults('after-refs');
     const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/publication-plan-host.ts'), w.root, 'announced'],
-      { env: { PATH: '/usr/bin:/bin', HOME: w.root, TMPDIR: w.root }, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+      { env: { ...PROGRAMS, HOME: w.root, TMPDIR: w.root }, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
     await child.exited;
     const landed = w.head();
     expect([child.signalCode, w.commits(), w.exists('notes/lost')]).toEqual(['SIGKILL', 2, false]);
@@ -531,7 +532,7 @@ describe('the proof', () => {
   test('the plan\'s request digest is the one Python writes, Unicode and control characters too', () => {
     const pages: Array<[string, string]> = [['notes/é', 'absent'], ['notes/\u{1F600}', 'a'.repeat(64)], ['notes/\uffee', 'b'], ['notes/a"\\\u007f\n\u0001/', 'c'], ['notes/b', '']];
     const requests = ['r2', 'r1', 'ü\u2028'];
-    const python = execFileSync('/usr/bin/python3', ['-I', '-c', 'import sys,json,hashlib; v=json.loads(sys.stdin.buffer.read()); ' +
+    const python = execFileSync(PYTHON, ['-I', '-c', 'import sys,json,hashlib; v=json.loads(sys.stdin.buffer.read()); ' +
       'print(hashlib.sha256(json.dumps(v,sort_keys=True,ensure_ascii=True,separators=(",",":")).encode()).hexdigest())'],
     { input: JSON.stringify({ plan: requests, bases: Object.fromEntries(pages) }), encoding: 'utf8' }).trim();
     expect(planRequestSha256(new Map(pages), requests)).toBe(python);

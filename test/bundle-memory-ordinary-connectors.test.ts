@@ -1,3 +1,4 @@
+import { PROGRAMS } from './fixtures/programs.js';
 import { connectorsAtStart, isolateWith } from './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -872,7 +873,7 @@ describe('bundle-memory ordinary connectors (Zulip and shell opt-in)', () => {
     const daemon = spawn(SHELL_NODE!, [join(SHELL_ROOT!, 'dist/src/server/start-session-server.js'),
       '--host', '127.0.0.1', '--headless', '--disable-screenshot', '--token-file', tokenFile], {
       cwd: work, detached: true, stdio: 'ignore',
-      env: { PATH: '/usr/bin:/bin', HOME: shellHome, LANG: 'C', SESSION_SERVER_PORT: '0' },
+      env: { ...PROGRAMS, HOME: shellHome, LANG: 'C', SESSION_SERVER_PORT: '0' },
     });
     daemons.push(daemon);
     let listeners: number[] = [];

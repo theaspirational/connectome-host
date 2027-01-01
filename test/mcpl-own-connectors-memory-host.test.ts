@@ -1,6 +1,7 @@
 // An agent with Bundle Memory adds, changes and restarts its own connectors, in real Hosts (src/index.ts) over a fictional
 // bundle, a stand-in for OpenAI's Responses API on the loopback and a tiny MCP server: used in the turn that deploys it, there
 // at the next start, and no entry of the agent's file, nor a change that doesn't connect, takes the host or a connector down.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -57,7 +58,7 @@ beforeEach(() => {
   fs.mkdirSync(join(bundle, 'core'));
   at.write('bundle/core/pier.md', '---\ntype: Memory\ntitle: Pier\ndescription: Fictional.\n---\n\nThe pier is fictional.\n');
   const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args],
-    { env: { PATH: '/usr/bin:/bin', HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+    { env: { ...PROGRAMS, HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-qm', 'Synthetic seed');

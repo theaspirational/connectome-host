@@ -1,6 +1,7 @@
 // An agent with Bundle Memory, no workspace and no shell changes its own settings, in real Hosts (src/index.ts) over a
 // fictional bundle and a stand-in for OpenAI's Responses API on the loopback: the tool's call, the next start with the new
 // values in the extension's config, an effort that the provider refuses, and an extension that can't load with a value.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -42,7 +43,7 @@ beforeEach(() => {
   fs.mkdirSync(join(bundle, 'core'));
   at.write('bundle/core/pier.md', '---\ntype: Memory\ntitle: Pier\ndescription: Fictional.\n---\n\nThe pier is fictional.\n');
   const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args],
-    { env: { PATH: '/usr/bin:/bin', HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+    { env: { ...PROGRAMS, HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-qm', 'Synthetic seed');

@@ -10,6 +10,7 @@
 // the live ledger, each once and byte for byte. The salvage record of a torn row in log.md does go along.
 //
 // Runs only with OKFY_PUBLICATION_PYTHON (see there). All data is fictional. No provider, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -249,7 +250,7 @@ beforeEach(() => {
   if (!HAS_OKFY) return;
   root = realpathSync(mkdtempSync(join(tmpdir(), 'bm-recovery-')));
   for (const dir of ['home', 'tmp']) mkdirSync(join(root, dir));
-  env = { PATH: '/usr/bin:/bin', HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8',
+  env = { ...PROGRAMS, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), LANG: 'C.UTF-8',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', BUN_OPTIONS: '--no-install --no-env-file' };
   const made = provisionBundleMemory({ targetDir: join(root, 'agent'), okfyPython: PYTHON, hostEnv: env });
   bundle = made.bundleDir;

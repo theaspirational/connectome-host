@@ -1,6 +1,7 @@
 // `/session new` with Bundle Memory: the new session's own bundle, made from the start set of the bundle in use.
 // Fictional bundles in real Git repositories; the last part runs real Hosts over OKFy's real MCP adapter
 // (fixtures/publication-world.ts, only with OKFY_PUBLICATION_PYTHON). No provider, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -29,7 +30,7 @@ function tree(dir: string, at = '', found: Record<string, string> = {}): Record<
 let root: string;
 let memory: string;
 const gitIn = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, ...args], {
-  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin', HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trimEnd();
+  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...PROGRAMS, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trimEnd();
 const git = (...args: string[]) => gitIn(memory, ...args);
 const put = (path: string, text: string) => {
   fs.mkdirSync(dirname(join(memory, path)), { recursive: true });

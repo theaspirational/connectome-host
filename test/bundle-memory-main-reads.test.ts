@@ -2,6 +2,7 @@
 // as the extension sets them up. A fictional bundle in a real Git repository; the OKFy child is a stand-in that answers
 // okfy_query with OKFy's real handler (fixtures/okfy-search.ts) and would show itself if another read reached it.
 // No provider, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -21,7 +22,7 @@ let bundle: string;
 let okfy: string;
 const readers: Array<{ stop(): Promise<void> }> = [];
 
-const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const gitIn = (input: string, ...args: string[]): string => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture',
   '-c', 'user.email=fixture@invalid', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...args], { encoding: 'utf8', input, env,
   stdio: ['pipe', 'pipe', 'pipe'] }).trim();

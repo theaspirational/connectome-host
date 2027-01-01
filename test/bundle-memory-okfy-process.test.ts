@@ -1,6 +1,7 @@
 // OKFy as a process that is there only while something is asked of it (okfy-process.ts): what a kill, a hang, a Python that is
 // away and the end of the Host cost the agent's memory tools and a Review. The real OKFy over stdio where it can be, a stand-in
 // where OKFy itself is to fail; a fictional bundle, no provider or network.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -22,7 +23,7 @@ let bundle: string;
 /** What starts OKFy. It appends its process ID to `pids`. */
 let okfy: string;
 const open: Array<() => Promise<unknown>> = [];
-const env = { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+const env = { ...PROGRAMS, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'F', GIT_AUTHOR_EMAIL: 'f@invalid', GIT_COMMITTER_NAME: 'F', GIT_COMMITTER_EMAIL: 'f@invalid' };
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, ...args], { encoding: 'utf8', env }).trim();
 const page = (title: string, body: string) => `---\ntype: Memory\ntitle: ${title}\ndescription: Synthetic.\n---\n${body}\n`;

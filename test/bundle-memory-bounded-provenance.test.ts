@@ -10,6 +10,7 @@
 // cap), then reads and updates that note through the Review client, and
 // repeats writes at the default cap. Synthetic fictional content only; no
 // network, provider, credentials or live state.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash, randomUUID } from 'node:crypto';
@@ -288,7 +289,7 @@ describe.skipIf(!HAS_PINNED_OKFY)('legacy view over the pinned OKFy serializer (
       execFileSync('tar', ['-x', '-C', dir], { input: archive });
       const pinned = (op: 'serialize' | 'parse', payload: unknown): string[] => JSON.parse(execFileSync(
         OKFY_PYTHON, ['-I', '-c', PINNED_FRONTMATTER_SCRIPT, join(dir, 'core', 'src'), op],
-        { input: JSON.stringify(payload), env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8' } },
+        { input: JSON.stringify(payload), env: { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8' } },
       ).toString());
 
       const provenance = transcriptProvenance(60).map((p, i) => (i === 7 ? { ...p, participant: "O'Neil of the Watch" } : p));
@@ -360,7 +361,7 @@ describe.skipIf(!HAS_PINNED_OKFY)('bounded Review provenance on the pinned OKFy 
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  const childEnv = () => ({ PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: cleanHome, TMPDIR: join(cleanHome, 'tmp'), LANG: 'C.UTF-8' });
+  const childEnv = () => ({ ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: cleanHome, TMPDIR: join(cleanHome, 'tmp'), LANG: 'C.UTF-8' });
 
   function setup() {
     const provisioned = provisionBundleMemory({

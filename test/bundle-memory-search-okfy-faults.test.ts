@@ -1,5 +1,6 @@
 // An ordinary search when OKFy, a page or the query is not as expected, through the agent's memory tools
 // (memory-tools.ts). A stand-in OKFy where OKFy itself fails; the real one for what it finds. No provider or network.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -13,7 +14,7 @@ let root: string;
 let bundle: string;
 let okfy: string;
 const readers: Array<{ stop(): Promise<void> }> = [];
-const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid',
   '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env }).trim();
 const write = (rel: string, text: string) => {

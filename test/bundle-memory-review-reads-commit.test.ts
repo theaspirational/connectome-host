@@ -1,5 +1,6 @@
 // Under gitPublication a Review's search, pages and listing are of the commit the checked-out branch names, never of
 // files that are being replaced. The real OKFy over stdio, a fictional bundle, no provider or network.
+import { PROGRAMS } from './fixtures/programs.js';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ if (PYTHON && !existsSync(PYTHON)) throw new Error('OKFY_PUBLICATION_PYTHON name
 let root: string;
 let bundle: string;
 const open: ReviewMemory[] = [];
-const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const env = { ...PROGRAMS, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid',
   '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env }).trim();
 const page = (title: string, body: string) => `---\ntype: note\ntitle: ${title}\ndescription: d\n---\n${body}\n`;

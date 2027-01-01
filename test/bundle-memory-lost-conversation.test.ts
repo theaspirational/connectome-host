@@ -1,6 +1,7 @@
 // gitPublication over a bundle that was published to (refs/okfy/epoch) while the conversation that did it is not there: no
 // empty one is begun in its place. A real mock Host from the sample pilot recipe, with a stand-in memory connector, over a
 // fictional bundle in a real Git repository. No provider, OKFy, network or credentials.
+import { PROGRAMS } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -19,7 +20,7 @@ const LOST = 'an earlier conversation published to this memory bundle (refs/okfy
 let at: Place;
 let bundle: string;
 const git = (...args: string[]) => execFileSync('git', ['-C', bundle, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], {
-  encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin', HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
+  encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], env: { ...PROGRAMS, HOME: at.root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } }).trim();
 /** What a first publication leaves, as far as the Host reads it. */
 function published() {
   at.write('epoch', { attempt: crypto.randomUUID(), epoch: '0'.repeat(40), outcome: 'published', commit: git('rev-parse', 'HEAD') });
