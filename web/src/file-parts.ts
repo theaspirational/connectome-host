@@ -15,7 +15,7 @@ export function nextPartStart(part: Part): number | null {
 export function partRange(part: Part): string {
   // The file got shorter between two parts.
   if (part.fromLine > 1 && part.toLine < part.fromLine) {
-    return `no line ${part.fromLine}: the file now has ${part.totalLines}`;
+    return `no line ${part.fromLine}: the file now has ${part.totalLines} line${part.totalLines === 1 ? '' : 's'}`;
   }
   return `lines ${part.fromLine}–${part.toLine} of ${part.totalLines}`;
 }

@@ -131,7 +131,7 @@ describe('a long file in the viewer', () => {
       const past = await ask(scope, 'm/long.txt', 20_000);
       expect(past).toMatchObject({ fromLine: 20_000, toLine: 19_999, totalLines: 12_001, content: '', truncated: false });
       expect(nextPartStart(past)).toBeNull();
-      expect(partRange(past)).toBe('no line 20000: the file now has 12001');
+      expect(partRange(past)).toBe('no line 20000: the file now has 12001 lines');
       const empty = await ask(scope, 'm/empty.txt');
       expect(empty).toMatchObject({ fromLine: 1, toLine: 0, totalLines: 0, content: '', truncated: false });
     });

@@ -703,11 +703,13 @@ export function App() {
   const [openFile, setOpenFile] = createSignal<FileViewer | null>(null);
   const [fileLoading, setFileLoading] = createSignal(false);
   const [partAsked, setPartAsked] = createSignal<number | null>(null);
+  const [partLoading, setPartLoading] = createSignal(false);
   const [partUnsupported, setPartUnsupported] = createSignal(false);
   const closeFile = (): void => {
     setOpenFile(null);
     setFileLoading(false);
     setPartAsked(null);
+    setPartLoading(false);
     setPartUnsupported(false);
   };
   const refreshMounts = (): void => {
@@ -737,7 +739,9 @@ export function App() {
   const requestFilePart = (offset: number): void => {
     const file = openFile();
     if (!file) return;
-    if (wire.send({ type: 'request-workspace-file', path: file.path, offset, scope: panelScope() })) setPartAsked(offset);
+    if (!wire.send({ type: 'request-workspace-file', path: file.path, offset, scope: panelScope() })) return;
+    setPartAsked(offset);
+    setPartLoading(true);
   };
 
   const changePanelScope = (scope: string): void => {
@@ -1059,9 +1063,12 @@ export function App() {
           setPartUnsupported(answer === 'offset-ignored');
           if (answer === 'offset-ignored') return;
           setPartAsked(null);
+          setPartLoading(false);
           setOpenFile(file);
           setFileLoading(false);
         },
+        // An error doesn't say which request failed. The part stays asked for, in case it still comes.
+        onError: () => setPartLoading(false),
         onOpsAlert: applyOpsAlertTrace,
         onCredentialState: (state, scope) => applyCredentialState(state, scope),
         setBranchesList: (list, currentId) => {
@@ -1282,7 +1289,7 @@ export function App() {
       <FileViewerModal
         file={openFile()}
         loading={fileLoading()}
-        partLoading={partAsked() !== null}
+        partLoading={partLoading()}
         partUnsupported={partUnsupported()}
         onNextPart={requestFilePart}
         onClose={closeFile}
@@ -1618,6 +1625,7 @@ interface HandlerHooks {
   setMounts: (loaded: boolean, moduleLoaded: boolean, mounts: Mount[]) => void;
   setMountTree: (mount: string, entries: FlatEntry[]) => void;
   setOpenFile: (file: FileViewer) => void;
+  onError: () => void;
   onOpsAlert: (event: { [k: string]: unknown }) => void;
   setBranchesList: (branches: BranchRow[], currentId: string) => void;
   /** React to a server-side branch switch (checkout, restore, branchto, a rollback). */
@@ -1761,6 +1769,7 @@ function handleServerMessage(
       return;
     case 'error':
       console.warn('[server error]', msg.message);
+      hooks.onError();
       if (hooks.answersEarlierSession(msg.corrId)) return;
       hooks.appendMessage({
         participant: 'system',

@@ -537,7 +537,7 @@ export interface WorkspaceFileMessage {
   toLine: number;
   content: string;
   /** True if the file goes on past `toLine`, or its last line here is cut.
-   *  The next part starts at `toLine + 1`. */
+   *  While `toLine` is below `totalLines`, the next part starts at `toLine + 1`. */
   truncated: boolean;
   /** Set when line `toLine` alone is over the byte limit, so only its start is here. */
   lineCut?: boolean;

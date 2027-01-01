@@ -201,7 +201,7 @@ function TreeRow(props: { node: TreeNode; depth: number; mountName: string; onOp
 export function FileViewerModal(props: {
   file: FileViewer | null;
   loading: boolean;
-  /** The next part was asked for and hasn't come; the shown one stays. */
+  /** The next part was asked for, and neither it nor an error has come; the shown one stays. */
   partLoading: boolean;
   /** The process answered a request for the next part with the first one again. */
   partUnsupported: boolean;
@@ -214,7 +214,7 @@ export function FileViewerModal(props: {
     <Show when={props.loading || props.file}>
       <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => props.onClose()}>
         <div class="bg-neutral-950 border border-neutral-700 rounded-lg shadow-2xl w-[80vw] h-[80vh] m-4 flex flex-col" onClick={(e) => e.stopPropagation()}>
-          <div class="border-b border-neutral-800 px-3 py-2 flex items-center gap-2">
+          <div class="border-b border-neutral-800 px-3 py-2 flex flex-wrap items-center gap-2">
             <span class="text-[10px] uppercase tracking-wider text-neutral-500 font-semibold">file</span>
             <span class="font-mono text-sm text-neutral-200 truncate">
               {props.file?.path ?? 'loading…'}
