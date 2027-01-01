@@ -96,7 +96,7 @@ if "OKFY_PUBLICATION_SCRATCH" in os.environ:
         real = getattr(owner, name)
 
         def wrapped(*args, **kw):
-            with open(f"{FAULT}.calls", "a") as calls:
+            with open(f"{FAULT}.calls", "a", newline="\n") as calls:
                 calls.write(f"{name}\n")
             at(f"before-{name}")
             return real(*args, **kw)
