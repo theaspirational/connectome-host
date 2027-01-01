@@ -1662,7 +1662,6 @@ export class WebUiModule implements Module {
       const mode = typeof s.mode === 'string' ? s.mode
         : s.quiesced === true ? (s.drained === false ? 'quiescing' : 'quiesced')
         : 'serving';
-      if (mode === 'quiescing') this.followDrain();
       return {
         mode,
         ...(typeof s.since === 'number' ? { since: s.since } : {}),
@@ -1682,10 +1681,10 @@ export class WebUiModule implements Module {
     this.broadcast({ type: 'host-mode', hostMode });
   }
 
-  /** agent-framework doesn't say when the turns end that a quiesce stopped
-   *  waiting for, and a client without the turns' traces can't tell when to
-   *  ask. So once a client is sent `quiescing`, the mode is read until it
-   *  changes, and then sent to every client whose scopes hold it. */
+  /** agent-framework doesn't say when a drain that outlasts the quiesce's
+   *  wait completes, and a client without the turns' traces can't tell when to
+   *  ask. So once a client is sent `quiescing` (send()), the mode is read until
+   *  it changes, and then sent to every client whose scopes hold it. */
   private followDrain(): void {
     if (!sharedServer || sharedServer.detaching || sharedServer.drainTimer) return;
     sharedServer.drainTimer = setInterval(() => {
@@ -3312,6 +3311,7 @@ export class WebUiModule implements Module {
   }
 
   private send(client: ClientState, msg: WebUiServerMessage): void {
+    if ((msg.type === 'welcome' || msg.type === 'host-mode') && msg.hostMode?.mode === 'quiescing') this.followDrain();
     try {
       client.ws.send(JSON.stringify(msg));
     } catch {

@@ -69,6 +69,15 @@ describe('a quiesce whose turns outlast its wait', () => {
     await mode(dashboard, 'quiesced');
   });
 
+  test('a page whose welcome leaves the mode out starts no checks', async () => {
+    undrained();
+    const reader = keep(await host.observer('reader'));
+    expect(welcomeMode(reader)).toBeUndefined();
+    const after = reads;
+    await Bun.sleep(A_CHECK_MS);
+    expect(reads).toBe(after);
+  });
+
   test('a resume ends the checks', async () => {
     const operator = keep(await host.operator());
     const dashboard = keep(await host.observer('dashboard'));

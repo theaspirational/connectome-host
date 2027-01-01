@@ -65,9 +65,10 @@ compression/maintenance keep running; resume re-runs the feasibility gate
 and releases the barrier. Both are recorded in the operator log with the
 reason you type. Transitions that originate elsewhere (Discord
 `host/command`, API) reach the UI through `host:*` traces. A quiesce waits
-only so long for turns to end (agent-framework's limit, two minutes by
-default); past it the header shows `⏳ quiescing`, and turns to `⏸ quiesced`
-within about a second of the last turn's end.
+only so long for the host to drain, that is for running turns to end and
+wakes already on their way to one to settle (agent-framework's limit, two
+minutes by default). Past it the header shows `⏳ quiescing`, and turns to
+`⏸ quiesced` within about a second of the host having drained.
 
 ## Images
 
