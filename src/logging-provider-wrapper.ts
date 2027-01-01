@@ -40,8 +40,8 @@ import type {
   ProviderRequestOptions,
   StreamCallbacks,
 } from '@animalabs/membrane';
-import { appendFileSync } from 'node:fs';
 import { summarizeCacheControls } from './call-ledger.js';
+import { fileCallLog, type CallLog } from './call-log.js';
 import { envFlag, responseAnomaly } from './logging-adapter.js';
 import { describeError } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
@@ -148,13 +148,15 @@ export class LoggingProviderAdapter implements ProviderAdapter {
   /** Keep the raw request on successful calls too. Off unless the constructor
    *  says otherwise or LLM_CALLS_FULL_PAYLOADS is set to 1/true; read once. */
   private readonly fullPayloads: boolean;
+  private readonly callLog: CallLog;
 
   constructor(
     private readonly inner: ProviderAdapter,
-    private readonly logPath: string,
+    log: CallLog | string,
     options: { fullPayloads?: boolean } = {},
   ) {
     this.name = inner.name;
+    this.callLog = typeof log === 'string' ? fileCallLog(log) : log;
     this.fullPayloads = options.fullPayloads ?? envFlag(process.env.LLM_CALLS_FULL_PAYLOADS);
   }
 
@@ -178,7 +180,7 @@ export class LoggingProviderAdapter implements ProviderAdapter {
 
   private log(record: Record<string, unknown>): void {
     try {
-      appendFileSync(this.logPath, serializeRecord(record));
+      this.callLog.append(serializeRecord(record));
     } catch {
     }
   }

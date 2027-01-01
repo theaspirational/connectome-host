@@ -1,6 +1,6 @@
 import { describe, test, expect, afterAll, afterEach } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -853,6 +853,55 @@ describe.skipIf(ladderUnrunnable)('the ladder\'s inference stage', () => {
     const { out } = ladder(at);
     expect(out).toContain("no turn's model call in the last 30 MB of the call log since the host last started at 11-12 11:02:38: " +
       '1 other model call(s)');
+  });
+
+  const began = (s: number): string => `llm-calls.${new Date(s * 1000).toISOString().replace(/[:.]/g, '-')}.jsonl`;
+  /** A call log's files, oldest first, each `[begun, rows, full]`; a full one holds its rows at the end of 64 MiB. */
+  const callLog = (at: Install, ...files: (readonly [number, string[], boolean?])[]): void => {
+    for (const [n, [s, rows, full]] of files.entries()) {
+      const path = join(at.work, 'data', began(s));
+      writeFileSync(path, '');
+      if (full) truncateSync(path, 64 * 1024 * 1024);
+      appendFileSync(path, `\n${rows.join('\n')}\n`);
+      utimesSync(path, at.now - files.length + n, at.now - files.length + n);
+    }
+  };
+
+  test('once the run\'s call log has gone on in a new file, the newest turn\'s call is still found in the full one', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    callLog(at, [at.started + 1, [row(at.now - 25, 'stream'), row(at.now - 20, 'complete')], true], [at.started + 45, [row(at.now - 5, 'complete')]]);
+    expect(ladder(at).out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 25)} .* stop=end_turn$`, 'm'));
+  });
+
+  test('so it is when the unit has started again since, and made no call yet', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    callLog(at, [at.started - 900, [row(at.now - 600, 'stream')], true], [at.started - 400, [row(at.now - 300, 'complete')]]);
+    const { out } = ladder(at);
+    expect(out).toMatch(new RegExp(`o inference \\(llm call\\) +${stamp(at.now - 600)} .* stop=end_turn$`, 'm'));
+  });
+
+  test('with no turn\'s call in the run\'s last 30 MB, it says so from the run\'s start, not from the newest file\'s', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    callLog(at, [at.started + 1, [row(at.now - 30, 'complete')], true], [at.started + 35, [row(at.now - 20, 'complete')], true],
+      [at.started + 45, [row(at.now - 5, 'complete'), row(at.now - 4, 'keepalive')]]);
+    expect(ladder(at).out).toContain(`no turn's model call in the last 30 MB of the call log since the host last started at ${stamp(at.started + 1)}: 2 other model call(s), 1 keepalive poke(s)`);
+  });
+
+  test('the file before is another run\'s where it isn\'t full, or the unit started after it', async () => {
+    for (const full of [false, true]) {
+      const at = await install({ listens: true, mainPidNow: '0' });
+      const start = full ? at.started + 1 : at.started - 400;
+      callLog(at, [at.started - 500, [row(at.now - 500, 'stream')], full], [start, [row(at.now - 5, 'complete')]]);
+      expect(ladder(at).out).toContain(`no turn's model call since the host last started at ${stamp(start)}: 1 other model call(s)`);
+    }
+  });
+
+  test('a failure since the run\'s start, before its newest file, is still set beside the newest turn\'s call', async () => {
+    const at = await install({ listens: true, mainPidNow: '0' });
+    callLog(at, [at.started + 1, [row(at.now - 30, 'complete')], true],
+      [at.started + 50, [JSON.stringify({ timestamp: new Date((at.now - 5) * 1000).toISOString(), kind: 'stream', type: 'error', error: 'overloaded' })]]);
+    // The stand-in journal's failure is 20 s old.
+    expect(foundIn(ladder(at).out)).toContainEqual(expect.stringMatching(/^inference failures, the last 2\ds ago, and the newest turn's model call, at \S+ \S+, failed too/));
   });
 
   test('with a row that can\'t be read and no turn\'s call, it says no readable turn\'s call, not that there was none', async () => {

@@ -49,7 +49,7 @@ function failWith(err: unknown, raw: unknown = BIG): void {
 
 const sha = (raw: unknown) => createHash('sha256').update(JSON.stringify(raw)).digest('hex');
 /** What a repeat's note says its copy is. */
-const FOLLOWED = 'has in full the first request of this kind that the log kept since it began following this run (it follows the runs of the 256 lineages whose runs began latest), unless the file was rotated, truncated or removed since';
+const FOLLOWED = 'has in full the first request of this kind kept in that file since this writer began following this run (it follows the runs of the 256 lineages whose runs began latest), unless the file was rotated, truncated or removed since';
 /** A request of its own cache lineage: the system text is part of the lineage. */
 const ofLineage = (name: string, content = 'x') => ({ model: 'claude-fable-5', system: [{ type: 'text', text: name }], messages: [{ role: 'user', content }] });
 const newAdapter = () => new LoggingAnthropicAdapter({ apiKey: 'test-key' }, logPath, () => ({ enabled: false, budgetTokens: 0 }));

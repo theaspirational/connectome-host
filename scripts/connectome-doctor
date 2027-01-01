@@ -380,6 +380,8 @@ llm_unsure = False
 newer_unread = False
 llm_unread = None
 LLM_WINDOW = 30_000_000
+# A host's call log goes on in a new file once one reaches this (src/call-log.ts).
+LLM_FILE_FULL = 64 * 1024 * 1024
 
 
 def started_of(name):
@@ -404,13 +406,22 @@ try:
     if llm_files:
         newest = os.path.join(data_dir, llm_files[-1])
         size = os.path.getsize(newest)
+        # The run's files, oldest first: a full one is the same run's as the
+        # next, unless the unit started in between.
+        run_files = [llm_files[-1]]
+        for f in reversed(llm_files[:-1]):
+            began, then = started_of(f), started_of(run_files[0])
+            if (began is None or then is None or os.path.getsize(os.path.join(data_dir, f)) < LLM_FILE_FULL
+                    or (start_ts is not None and began < start_ts <= then)):
+                break
+            run_files.insert(0, f)
         llm_written_at = os.path.getmtime(newest)
 except OSError as e:
     llm_files, llm_written_at = [], None
     llm_unread = e.strerror or str(e)
     llm_detail = f"{e.filename or data_dir} can't be read ({llm_unread})"
 if llm_files:
-    where = "the newest file's last 30 MB" if size > LLM_WINDOW + 1 else "the newest file"
+    whole = size <= LLM_WINDOW + 1 and len(run_files) == 1
     # Split at newlines only: splitlines() also splits at U+2028, U+2029 and
     # U+0085, which JSON.stringify leaves unescaped inside a row.
     llm_text, llm_unread = read_text(newest, last=LLM_WINDOW + 1)
@@ -423,6 +434,10 @@ if llm_files:
             lines.append(last)
         except Exception:
             incomplete = True
+    if llm_unread is None and size <= LLM_WINDOW and len(run_files) > 1:
+        # The file before is full, so what is left of the 30 MB ends in it.
+        earlier, _ = read_text(os.path.join(data_dir, run_files[-2]), last=LLM_WINDOW + 1 - size)
+        lines = (earlier or "").split("\n") + lines
     call = None
     pokes = 0
     others = 0
@@ -478,10 +493,9 @@ if llm_files:
     elif llm_unread is not None:
         llm_detail = f"the newest call log, {llm_files[-1]}, can't be read ({llm_unread})"
     else:
-        started = started_of(llm_files[-1])
+        started = started_of(run_files[0])
         since = "since the host last started" + (f" at {hhmm(started)}" if started else "")
         seen = ([f"{others} other model call(s)"] if others else []) + ([f"{pokes} keepalive poke(s)"] if pokes else [])
-        whole = where == "the newest file"
         llm_detail = (f"no {'' if not (unreadable or incomplete) else 'readable '}turn's model call "
                       f"{since if whole else f'in the last 30 MB of the call log {since}'}") + (f": {', '.join(seen)}" if seen else "")
     if unreadable:
@@ -660,7 +674,7 @@ for where, found, why, unread in sources:
 if times or untimed:
     failed_at = max(times) if times else None
     timed = " whose time is known" if untimed else ""
-    read_from = window_from if turn_ts is None else started_of(llm_files[-1]) if llm_files else None
+    read_from = window_from if turn_ts is None else started_of(run_files[0]) if llm_files else None
     if failed_at is not None and turn_ok and turn_end is not None and turn_end > failed_at:
         warn(f"last inference failure{timed} {age(failed_at)}: a later call, at {hhmm(turn_end)}, succeeded; the call log "
              "doesn't say whose, so whether the agent that failed has recovered isn't known" + (

@@ -377,7 +377,8 @@ queued.
 
 ## Failure handling and observability
 
-- **Wire logs** — `llm-calls.<iso>.jsonl` per process (request summaries,
+- **Wire logs** — `llm-calls.<iso>.jsonl` per process, which goes on in a
+  new file each time one reaches 64 MiB (request summaries,
   usage, timing, errors; raw requests on refusals, on anomalous responses
   (a client `tool_use` under a stop reason other than `tool_use`), and on
   the first failure of each kind of error (its type, or for an untyped error
@@ -388,14 +389,17 @@ queued.
   (keepalive pokes, cancelled calls, and failed calls whose request is
   missing or can't be serialized count for neither), for the latest 256
   lineages, runs that have ended dropped first, and
-  within a budget per log of 64 MiB of such copies, refilled at 64 MiB a
+  within a budget per process of 64 MiB of such copies, refilled at 64 MiB a
   day, that an anomalous response's copy isn't charged to; a cancelled
   call's never; or always with `LLM_CALLS_FULL_PAYLOADS=1`, which alone
   keeps a cache-keepalive poke's, each within the 16 MiB a line may take).
   That rule is the Anthropic writer's: the run's other failures carry the
   request's `requestSha256`, its size under `rawRequestOmitted`, and, once
   the run's copy of that kind is written, its hash as
-  `rawRequestOmitted.copySha256`. A request at or over the 16 MiB line bound
+  `rawRequestOmitted.copySha256`. A run that goes on in a new file has its
+  next failure of each kind copied there too, within the same budget; where it
+  doesn't fit, in the budget or in a line, the row names the earlier file with the copy as
+  `rawRequestOmitted.copyFile`. A request at or over the 16 MiB line bound
   by itself carries its size the same way at every failure. One just under
   the bound whose record still passes it is cut to fit, carries `truncated`
   instead of `rawRequestOmitted`, and is tried whole again at the run's next
@@ -438,7 +442,7 @@ Under `$DATA_DIR` (default `./data`):
 | `sessions/<id>/operator-actions.jsonl` | Operator surgery log. |
 | `sessions/<id>/mcpl-stderr/<server>.log` | MCPL server stderr. |
 | `sessions/<id>.import-source.json` | Provenance sidecar written by the importers. |
-| `llm-calls.<iso>.jsonl` | Provider call log, one per process. |
+| `llm-calls.<iso>.jsonl` | Provider call log. Each process begins its own, and a new file each time one reaches 64 MiB. |
 | `lessons.json` | Lesson store (shared by every session in the data dir). |
 | `model-facts.json`, `thinking-binding.json` | What Anthropic's Models API said of the recipe's models (window, output, effort levels, thinking types, lifecycle), and what the start-up probe found this account does with a signed thinking block; both read at start, kept for the next. |
 | `observers.json`, `identity-key.pem` | WebUI observer grants; identity keypair, with its registration's record `identity-key.json`, which names the home the pair belongs to. Every other home's pair (`modules.identity.home` and `homes`) is `identity-key.<home>.pem` and `.json`. |
@@ -479,7 +483,7 @@ Claude Code transcripts are ingested by the procedure in
 | `src/extensions.ts`, `src/workspace-mounts.ts`, `src/retrieval-config.ts`, `src/agent-name.ts` | Recipe helpers shared by runtime and validation. |
 | `src/mcpl-config.ts` | Server registry, agent overlay, child env. |
 | `src/session-manager.ts`, `src/synesthete.ts` | Sessions; auto-naming (after the third user message). |
-| `src/logging-adapter.ts`, `src/logging-bedrock-adapter.ts`, `src/logging-provider-wrapper.ts` | Wire logging per provider. |
+| `src/logging-adapter.ts`, `src/logging-bedrock-adapter.ts`, `src/logging-provider-wrapper.ts`, `src/call-log.ts` | Wire logging per provider; the log file they share. |
 | `src/codex-subscription-adapter.ts` | ChatGPT-subscription transport. |
 | `src/call-ledger.ts`, `src/call-pricing.ts`, `src/quota-meter.ts` | Cost, cache verdicts, subscription quota. |
 | `src/gate-telemetry.ts`, `src/cache-keepalive-log.ts` | Gateway headers; keepalive logging. |

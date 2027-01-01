@@ -762,10 +762,11 @@ export function runtimeMode(argv: readonly string[] = process.argv, stdinIsTTY =
   return 'tui';
 }
 
-let callLogPath: string | null = null;
+/** This process's call log; `paths` are its files, oldest first. */
+let processCallLog: { readonly paths: readonly string[] } | null = null;
 
-export function setCallLogPath(path: string): void {
-  callLogPath = path;
+export function setCallLog(log: { readonly paths: readonly string[] }): void {
+  processCallLog = log;
 }
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -861,14 +862,21 @@ export function gatherBugReportFacts(opts: GatherOptions): BugReportFacts {
   const root = opts.root ?? ROOT;
   const versions = readHostVersions(root);
   const setup = setupFacts(opts.recipe, opts.live);
-  const callLog = opts.callLog === undefined ? callLogPath : opts.callLog;
+  const callLogs = (opts.callLog === undefined ? processCallLog?.paths ?? [] : opts.callLog === null ? [] : [opts.callLog])
+    .filter((path) => existsSync(path));
   let providerCalls: ProviderCallSummary | null = null;
-  if (callLog && existsSync(callLog)) {
+  if (callLogs.length > 0) {
     const newestFirst: string[] = [];
     let truncated = false;
     let readable = true;
     try {
-      truncated = readLinesFromEnd(callLog, CALL_LOG_READ_BUDGET, (line) => { newestFirst.push(line); }).truncated;
+      let budget = CALL_LOG_READ_BUDGET;
+      for (const path of callLogs.reverse()) {
+        const read = readLinesFromEnd(path, budget, (line) => { newestFirst.push(line); });
+        budget -= read.bytes;
+        truncated = read.truncated;
+        if (truncated) break;
+      }
     } catch {
       newestFirst.length = 0;
       readable = false;

@@ -2,7 +2,8 @@
 // response, and any error to a JSONL log file. Successful calls keep a
 // compact request summary; the full raw request is retained only for
 // refusals, anomalous responses, and the first failing request of each kind
-// of error in a cache lineage's run of failures, within a budget per log,
+// of error in a cache lineage's run of failures, again in each file of the
+// log the run reaches, within a budget per process,
 // where forensic inspection matters (a keepalive poke's only with full
 // payloads: see below).
 //
@@ -17,8 +18,8 @@
 // call that fails before membrane builds its request names none, and a
 // keepalive row names its receipt's key.
 //
-// One file per process lifetime (timestamped at construction). Each line is a
-// JSON object with shape:
+// Rows go to the process's call log (call-log.ts). Each line is a JSON object
+// with shape:
 //   { type: 'call'|'error', kind: 'complete'|'stream'|'keepalive', timestamp, durationMs,
 //     messageId?, requestId?, requestSummary, rawRequest?, requestSha256?, rawRequestOmitted?,
 //     rawResponse, anomaly?, error?, errorType?, httpStatus?, providerErrorCode?, retryable?,
@@ -61,8 +62,9 @@ import type {
   KeepaliveCall,
 } from '@animalabs/membrane';
 import { createHash } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { parseLoggedCall, summarizeCacheControls, type ProviderCallRecord } from './call-ledger.js';
+import { fileCallLog, type CallLog } from './call-log.js';
 import { describeErrorObject } from './logging-error-fields.js';
 import { MAX_RECORD_BYTES, serializeRecordOutcome, type RecordKept } from './logging-record.js';
 
@@ -278,9 +280,12 @@ const FAILED_REQUEST_COPY_REFILL_MS = 24 * 60 * 60 * 1000;
  *  retries fall within one run. */
 const FAILING_RUN_GAP_MS = 60 * 60 * 1000;
 
-type Written = { lineage: string | undefined; kind: string; bytes: number; requestSha256: string };
+type Written = { lineage: string | undefined; kind: string; bytes: number; requestSha256: string; path: string };
 
-type FailingRun = { kinds: Map<string, string>; lastFailureAt: number };
+/** Where a run's full copy of one kind of failure is. */
+type KeptCopy = { requestSha256: string; path: string };
+
+type FailingRun = { kinds: Map<string, KeptCopy>; lastFailureAt: number };
 
 /** membrane types every 5xx as `server`, and a 500 can be an invalid request,
  *  so the kind carries the HTTP status. */
@@ -488,7 +493,7 @@ export function createOffPathRefusalCallback(getFramework: () => {
 }
 
 export class LoggingAnthropicAdapter extends AnthropicAdapter {
-  private readonly logPath: string;
+  private readonly callLog: CallLog;
   private readonly getReasoning?: ReasoningGetter;
   private readonly onCall?: ProviderCallObserver;
   private readonly oauthMode: boolean;
@@ -499,7 +504,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
 
   constructor(
     config: ConstructorParameters<typeof AnthropicAdapter>[0],
-    logPath: string,
+    log: CallLog | string,
     getReasoning?: ReasoningGetter,
     onCall?: ProviderCallObserver,
   ) {
@@ -521,7 +526,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
       },
     });
     observeKeepalive = (call) => this.logKeepaliveCall(call);
-    this.logPath = logPath;
+    this.callLog = typeof log === 'string' ? fileCallLog(log) : log;
     this.getReasoning = getReasoning;
     this.onCall = onCall;
     this.oauthMode = Boolean(config?.authToken);
@@ -664,7 +669,7 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
   private log(record: Record<string, unknown>): LogOutcome {
     try {
       const { line, kept, truncated } = serializeRecordOutcome(record);
-      appendFileSync(this.logPath, line);
+      this.callLog.append(line);
       return truncated === undefined ? { written: true, kept } : { written: true, kept, truncated };
     } catch (err) {
       const message = guarded(() => (err instanceof Error ? err.message : String(err)));
@@ -833,25 +838,34 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     });
     if (aborted) return omitted('a cancelled call (membrane types it `abort`) is never the request\'s doing');
     const run = lineage === undefined ? undefined : this.followRun(lineage);
-    const copySha256 = run?.kinds.get(kind);
-    if (copySha256 !== undefined) {
+    const copy = run?.kinds.get(kind);
+    const path = this.callLog.path;
+    const fits = bytes < MAX_RECORD_BYTES && bytes <= this.failedCopyRoomNow();
+    // A copy in an earlier file of the log is written again in this one, so
+    // that each file can be read, or deleted, without the others. Where that
+    // can't be done now, the row names the earlier file.
+    if (copy !== undefined && (copy.path === path || !fits)) {
+      const copyFile = copy.path === path ? undefined : basename(copy.path);
       const note = omitted('this lineage has failed with this kind of error (its type, or for an untyped error its name, '
         + 'with its HTTP status when it has one) since a call on it last succeeded, with no more than an hour between its '
-        + 'failures, and an earlier error record in this log, whose requestSha256 is copySha256, has in full the first '
-        + 'request of this kind that the log kept '
-        + `since it began following this run (it follows the runs of the ${FAILING_RUNS_REMEMBERED} lineages whose runs began `
+        + 'failures, and an earlier error record in '
+        + `${copyFile ?? 'this file'}, whose requestSha256 is copySha256, has in full the first `
+        + 'request of this kind kept in that file '
+        + `since this writer began following this run (it follows the runs of the ${FAILING_RUNS_REMEMBERED} lineages whose runs began `
         + 'latest), unless the file was rotated, truncated or removed since');
-      return { fields: { ...note.fields, rawRequestOmitted: { ...note.fields.rawRequestOmitted, copySha256 } } };
+      return { fields: { ...note.fields, rawRequestOmitted: {
+        ...note.fields.rawRequestOmitted, copySha256: copy.requestSha256, ...(copyFile ? { copyFile } : {}),
+      } } };
     }
     if (bytes >= MAX_RECORD_BYTES) {
       return omitted('the request alone is at or over the 16 MiB line bound, so no record of it can be written whole');
     }
-    if (bytes > this.failedCopyRoomNow()) {
+    if (!fits) {
       this.tellBudgetRefusal(bytes);
-      return omitted(`this log's budget for failing requests in full (${this.failedCopyBudget} bytes, refilled at that `
+      return omitted(`this process's budget for failing requests in full (${this.failedCopyBudget} bytes, refilled at that `
         + 'much a day) has no room for this one now');
     }
-    return { fields: { rawRequest, requestSha256 }, remember: { lineage, kind, bytes, requestSha256 } };
+    return { fields: { rawRequest, requestSha256 }, remember: { lineage, kind, bytes, requestSha256, path } };
   }
 
   private followRun(lineage: string): FailingRun {
@@ -899,10 +913,10 @@ export class LoggingAnthropicAdapter extends AnthropicAdapter {
     } catch { }
   }
 
-  private rememberFailedRequest({ lineage, kind, bytes, requestSha256 }: Written): void {
+  private rememberFailedRequest({ lineage, kind, bytes, requestSha256, path }: Written): void {
     this.failedCopyRoom = this.failedCopyRoomNow() - bytes;
     this.budgetRefusalTold = false;
-    if (lineage !== undefined) this.failingRuns.get(lineage)?.kinds.set(kind, requestSha256);
+    if (lineage !== undefined) this.failingRuns.get(lineage)?.kinds.set(kind, { requestSha256, path });
   }
 
   /** Not called for a keepalive poke: membrane's poke replays the lineage's

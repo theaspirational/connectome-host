@@ -23,7 +23,7 @@ import {
   frameScope,
   setupFacts,
   type FrameScope,
-  setCallLogPath,
+  setCallLog,
   summarizeProviderCalls,
   tailLines,
   type BugReportFacts,
@@ -622,7 +622,7 @@ describe('what the report says about itself', () => {
     const dir = canaryDataDir();
     try {
       expect(buildBugReport('x', canaryFacts(dir)).full.report).toContain('Provider calls, last hour: 3, 2 failed');
-      setCallLogPath(join(dir, CALL_LOG));
+      setCallLog({ paths: [join(dir, CALL_LOG)] });
       const named = gatherBugReportFacts({ now: NOW, mode: 'tui', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined });
       expect(named.providerCalls).toMatchObject({ calls: 3, failed: 2 });
       const none = gatherBugReportFacts({ now: NOW, mode: 'tui', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined, callLog: null });
@@ -649,6 +649,33 @@ describe('what the report says about itself', () => {
       expect(facts.providerCalls).toMatchObject({ calls: 3, failed: 2, skipped: 0, truncated: false, readable: true });
       expect(facts.providerCalls!.recent.map((f) => f.status)).toEqual([400, 529]);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a call log that has gone on in new files is read back over all of them, within the one budget", () => {
+    const dir = scratch();
+    try {
+      const record = (status: number, pad = 0) => `${JSON.stringify({
+        kind: 'stream', type: 'error', timestamp: '2026-10-11T23:40:00.000Z', durationMs: 900, httpStatus: status, errorType: 'server', rawRequest: 'x'.repeat(pad),
+      })}\n`;
+      const paths = ['20', '30', '40', '50'].map((minute) => join(dir, `llm-calls.2026-10-11T23-${minute}-00-000Z.jsonl`));
+      const MiB = 1024 * 1024;
+      writeFileSync(paths[0]!, record(500));
+      writeFileSync(paths[1]!, record(502, 15 * MiB) + record(503, 15 * MiB));
+      writeFileSync(paths[2]!, record(529));
+      // The last file is begun, and nothing has been written to it yet.
+      setCallLog({ paths });
+      const gather = () => gatherBugReportFacts({ now: NOW, mode: 'batch', dataDir: dir, recipe: {}, liveServers: [], serverConfig: () => undefined });
+      const whole = gather().providerCalls!;
+      expect(whole).toMatchObject({ calls: 4, truncated: false, readable: true });
+      expect(whole.recent.map((f) => f.status)).toEqual([529, 503, 502, 500]);
+      writeFileSync(paths[2]!, record(504, 15 * MiB) + record(520, 15 * MiB) + record(529, 15 * MiB));
+      const cut = gather().providerCalls!;
+      expect(cut).toMatchObject({ calls: 4, truncated: true, readable: true });
+      expect(cut.recent.map((f) => f.status)).toEqual([529, 520, 504, 503]);
+    } finally {
+      setCallLog({ paths: [] });
       rmSync(dir, { recursive: true, force: true });
     }
   });

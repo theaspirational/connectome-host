@@ -22,7 +22,7 @@ import type {
   ProviderRequestOptions,
   StreamCallbacks,
 } from '@animalabs/membrane';
-import { appendFileSync } from 'node:fs';
+import { fileCallLog, type CallLog } from './call-log.js';
 import { describeErrorObject } from './logging-error-fields.js';
 import { serializeRecord } from './logging-record.js';
 
@@ -69,16 +69,16 @@ function summarizeResponse(response: ProviderResponse): Record<string, unknown> 
 }
 
 export class LoggingBedrockAdapter extends BedrockAdapter {
-  private readonly logPath: string;
+  private readonly callLog: CallLog;
 
-  constructor(config: BedrockConfig, logPath: string) {
+  constructor(config: BedrockConfig, log: CallLog | string) {
     super(config);
-    this.logPath = logPath;
+    this.callLog = typeof log === 'string' ? fileCallLog(log) : log;
   }
 
   private log(record: Record<string, unknown>): void {
     try {
-      appendFileSync(this.logPath, serializeRecord(record));
+      this.callLog.append(serializeRecord(record));
     } catch {
     }
   }

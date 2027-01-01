@@ -214,8 +214,7 @@ export class CallLedger {
       files = readdirSync(dataDir)
         .filter((name) => /^llm-calls\..*\.jsonl$/.test(name))
         .map((name) => join(dataDir, name))
-        .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs)
-        .slice(-4);
+        .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
     } catch {
       return;
     }

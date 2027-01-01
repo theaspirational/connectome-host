@@ -47,6 +47,7 @@ import { gateOptionsFor } from './gate-options.js';
 import { heartbeatOptionsFor, withoutHeartbeatMcpl } from './heartbeat-options.js';
 import { CredentialMonitor } from './credential-state.js';
 import { AnthropicOAuthCredentials } from './anthropic-credentials.js';
+import { RotatingCallLog } from './call-log.js';
 import { LoggingProviderAdapter } from './logging-provider-wrapper.js';
 import { mockAdapterConfig } from './mock-provider.js';
 import { gateTelemetryHeaders, stampedTrigger, type TurnTrigger } from './gate-telemetry.js';
@@ -93,7 +94,7 @@ import { createPipedTurns, switchFollowing, traceFollower } from './piped-turns.
 import { openReadlineTerminal, type ReadlineTerminal, type ShownPrompt } from './readline-terminal.js';
 import { opsAlertLine, opsAlertOf, type OpsAlertEntry } from './state/ops-alerts.js';
 import { TURN_SETTLED_TRACES } from './state/turn-trace.js';
-import { readHostVersions, setCallLogPath, type HostVersions } from './bug-report.js';
+import { readHostVersions, setCallLog, type HostVersions } from './bug-report.js';
 import { SessionManager, noStoreRefusal } from './session-manager.js';
 import { startFramework } from './start-framework.js';
 import { stopAfterFailedSetup } from './stop-after-failed-setup.js';
@@ -1109,12 +1110,8 @@ async function main() {
     },
   });
 
-  // One JSONL call log per process lifetime.
-  const llmLogPath = join(
-    config.dataDir,
-    `llm-calls.${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`,
-  );
-  setCallLogPath(llmLogPath);
+  const llmLog = new RotatingCallLog(config.dataDir);
+  setCallLog(llmLog);
   const callLedger = provider === 'anthropic'
     ? new CallLedger({
         dataDir: config.dataDir,
@@ -1179,7 +1176,7 @@ async function main() {
   const bedrockAdapter = provider === 'bedrock'
     ? new LoggingBedrockAdapter(
         { baseURL: process.env.BEDROCK_BASE_URL || undefined },
-        llmLogPath,
+        llmLog,
       )
     : undefined;
   const mockAdapter = provider === 'mock'
@@ -1242,13 +1239,13 @@ async function main() {
           apiKey: config.openaiApiKey!,
           baseURL: process.env.OPENAI_BASE_URL || undefined,
         }),
-        llmLogPath,
+        llmLog,
       )
     : bedrockAdapter
-      ?? (mockAdapter ? new LoggingProviderAdapter(mockAdapter, llmLogPath) : undefined)
-      ?? (openrouterAdapter ? new LoggingProviderAdapter(openrouterAdapter, llmLogPath) : undefined)
-      ?? (openaiCompatibleAdapter ? new LoggingProviderAdapter(openaiCompatibleAdapter, llmLogPath) : undefined)
-      ?? (codexAdapter ? new LoggingProviderAdapter(codexAdapter, llmLogPath) : undefined)
+      ?? (mockAdapter ? new LoggingProviderAdapter(mockAdapter, llmLog) : undefined)
+      ?? (openrouterAdapter ? new LoggingProviderAdapter(openrouterAdapter, llmLog) : undefined)
+      ?? (openaiCompatibleAdapter ? new LoggingProviderAdapter(openaiCompatibleAdapter, llmLog) : undefined)
+      ?? (codexAdapter ? new LoggingProviderAdapter(codexAdapter, llmLog) : undefined)
       ?? new LoggingAnthropicAdapter(
         {
           ...(anthropicCredentials
@@ -1283,7 +1280,7 @@ async function main() {
             onEvent: logKeepaliveEvent,
           },
         },
-        llmLogPath,
+        llmLog,
         () => settingsModule.getReasoning(),
         (record) => callLedger!.record(record),
       );
