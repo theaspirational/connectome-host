@@ -1,7 +1,7 @@
 // An agent with Bundle Memory adds, changes and restarts its own connectors, in real Hosts (src/index.ts) over a fictional
 // bundle, a stand-in for OpenAI's Responses API on the loopback and a tiny MCP server: used in the turn that deploys it, there
 // at the next start, and no entry of the agent's file, nor a change that doesn't connect, takes the host or a connector down.
-import { PROGRAMS, program } from './fixtures/programs.js';
+import { PROGRAMS, program, inJson } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -62,7 +62,7 @@ beforeEach(() => {
   git('add', '-A');
   git('commit', '-qm', 'Synthetic seed');
   const recipe = JSON.parse(fs.readFileSync(join(extension, 'pilots/pilot-recipe.sample.json'), 'utf8')
-    .replaceAll('${MEMORY_BUNDLE_PATH}', bundle).replaceAll('${OKFY_MEMORY_COMMAND}', join(at.root, 'memory-server')));
+    .replaceAll('${MEMORY_BUNDLE_PATH}', inJson(bundle)).replaceAll('${OKFY_MEMORY_COMMAND}', inJson(join(at.root, 'memory-server'))));
   const { mock: _mock, ...agent } = recipe.agent;
   recipe.agent = { ...agent, provider: 'openai-responses', model: 'gpt-5.4', formatter: 'native', contextBudgetTokens: 160_000, maxTokens: 16_384, cacheTtl: '30m' };
   recipe.modules = { ...recipe.modules, notices: false, mcplAdmin: true };

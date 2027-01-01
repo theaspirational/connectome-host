@@ -1,7 +1,7 @@
 // The first start of Bundle Memory over the Chronicle of an agent whose memory was another strategy's. The store is one
 // that agent-framework 0.32.0, context-manager 0.24.2 (autobiographical) and Chronicle 0.5.1 wrote: 16 fictional turns,
 // two chunks and one summary.
-import { program, KILLED } from './fixtures/programs.js';
+import { program, KILLED, inJson } from './fixtures/programs.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync } from 'node:fs';
@@ -128,7 +128,7 @@ test('a Host process whose recipe is changed to Bundle Memory opens the old sess
   try {
     const extension = join(import.meta.dir, '../extensions/bundle-memory');
     const recipe = JSON.parse(fs.readFileSync(join(extension, 'pilots/pilot-recipe.sample.json'), 'utf8')
-      .replaceAll('${MEMORY_BUNDLE_PATH}', join(at.root, 'bundle')).replaceAll('${OKFY_MEMORY_COMMAND}', join(at.root, 'memory')));
+      .replaceAll('${MEMORY_BUNDLE_PATH}', inJson(join(at.root, 'bundle'))).replaceAll('${OKFY_MEMORY_COMMAND}', inJson(join(at.root, 'memory'))));
     recipe.extensions['bundle-memory'].path = join(extension, 'index.ts');
     recipe.agent.contextBudgetTokens = 160_000;
     at.write('recipe.json', recipe);

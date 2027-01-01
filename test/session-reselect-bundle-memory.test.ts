@@ -1,4 +1,5 @@
 import './bundle-memory-host.js';
+import { inJson } from './fixtures/programs.js';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import { join } from 'node:path';
@@ -19,7 +20,7 @@ type State = Record<string, any>;
 
 function recipe(at: Place, config: object = {}) {
   const sample = fs.readFileSync(join(extension, 'pilots/pilot-recipe.sample.json'), 'utf8')
-    .replaceAll('${MEMORY_BUNDLE_PATH}', join(at.root, 'bundle')).replaceAll('${OKFY_MEMORY_COMMAND}', join(at.root, 'memory'));
+    .replaceAll('${MEMORY_BUNDLE_PATH}', inJson(join(at.root, 'bundle'))).replaceAll('${OKFY_MEMORY_COMMAND}', inJson(join(at.root, 'memory')));
   const value = JSON.parse(sample);
   value.extensions['bundle-memory'].path = join(extension, 'index.ts');
   Object.assign(value.extensions['bundle-memory'].config, config);

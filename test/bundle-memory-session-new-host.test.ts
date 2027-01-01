@@ -1,7 +1,7 @@
 // `/session new` with Bundle Memory in real mock Hosts (src/index.ts), over a fictional bundle in a real Git repository
 // with a stand-in memory connector: which memory a session has after the command, a cut at each of its steps, a switch back
 // and forth, a restart, a deletion, a lost index, and the check before a start. No provider, OKFy, network or credentials.
-import { PROGRAMS, program } from './fixtures/programs.js';
+import { PROGRAMS, program, inJson } from './fixtures/programs.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
@@ -28,7 +28,7 @@ const cut = (step: string, input = '/session new Second chat') => at.run([proces
 
 function recipe(config: object) {
   const value = JSON.parse(fs.readFileSync(join(extension, 'pilots/pilot-recipe.sample.json'), 'utf8')
-    .replaceAll('${MEMORY_BUNDLE_PATH}', bundle).replaceAll('${OKFY_MEMORY_COMMAND}', join(at.root, 'memory-server')));
+    .replaceAll('${MEMORY_BUNDLE_PATH}', inJson(bundle)).replaceAll('${OKFY_MEMORY_COMMAND}', inJson(join(at.root, 'memory-server'))));
   value.extensions['bundle-memory'].path = join(extension, 'index.ts');
   Object.assign(value.extensions['bundle-memory'].config, config);
   at.write('recipe.json', value);

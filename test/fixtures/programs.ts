@@ -36,3 +36,6 @@ export function script(path: string, source: string): void {
   writeFileSync(`${path}.mjs`, source);
   program(path, process.execPath, `${path}.mjs`);
 }
+
+/** A path as it stands between the quotes of a JSON text. */
+export const inJson = (path: string): string => JSON.stringify(path).slice(1, -1);
