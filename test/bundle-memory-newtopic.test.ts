@@ -2,8 +2,10 @@
 // real framework, Chronicle and strategy, with a scripted provider. Fictional data only.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { handleCommand, createBranchState } from '../src/commands.js';
-import { clockedHost, closeHosts, json, noChange, text, until, type Reply, type V1Host, type V1HostOptions } from './fixtures/v1-host.js';
+import { clockedHost, closeHosts, json, noChange, prose, text, until, type Reply, type V1Host, type V1HostOptions } from './fixtures/v1-host.js';
 import type { ProviderRequest } from '@animalabs/membrane';
+import { newTopicLines } from '../extensions/bundle-memory/new-topic.js';
+import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
 
 afterEach(closeHosts);
 
@@ -41,7 +43,7 @@ describe('/newtopic', () => {
     h.scripted.reviews.push(noChange(RECORD));
     const answer = await command(h, '/newtopic');
     expect(answer).toBe([
-      'Writing the old topic into memory. This is a Memory Review and can take a few minutes; messages that come meanwhile wait for it...',
+      'Writing the old topic into memory. This is a Memory Review and can take a few minutes. What is written meanwhile belongs to the new topic, and its answer can wait for the Review...',
       'The old topic is in memory.',
       'The new window opens with the next message: with the Timeline record of the old topic, and without the last messages of the old topic.',
     ].join('\n'));
@@ -94,7 +96,8 @@ describe('/newtopic', () => {
     h.scripted.reviews.length = 0;
     expect(answer).toContain('The old topic was not written into memory: ');
     expect(answer).toContain('Nothing is lost: the conversation goes on in the same window, and your words are in it.');
-    expect(answer).toContain('Run /newtopic again without them, or just write on');
+    expect(answer).toContain('Run /newtopic again (without your words: they open the new window then too), or just write on: a later Memory Review covers all of it.');
+    expect(h.state().v1NewTopic).toBeUndefined();
     await h.turn('THREE: a question.');
     for (const mark of ['ONE: ', 'TWO: ', 'WORDS', 'THREE: ']) expect(last(h)).toContain(mark);
     h.scripted.reviews.push(noChange(RECORD));
@@ -102,6 +105,22 @@ describe('/newtopic', () => {
     await h.turn('FOUR: something else.');
     expect(last(h)).toContain('RECORD-OLD');
     for (const mark of ['ONE: ', 'TWO: ', 'WORDS', 'THREE: ']) expect(last(h)).not.toContain(mark);
+  });
+
+  test('after a failure the words need not be given again: the topic ends before them, and they open the new window', async () => {
+    const { h, reopen } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    h.scripted.reviews.push(json({ action: 'nonsense' }));
+    expect(await command(h, '/newtopic WORDS')).toContain('not written into memory');
+    const again = await reopen(h);
+    again.scripted.reviews.length = 0;
+    again.scripted.reviews.push(noChange(RECORD));
+    expect(await command(again, '/newtopic')).toContain('with the Timeline record of the old topic and your words, and without');
+    expect(said(again.requests('review')[0]!)).toContain('<words>\\nWORDS\\n</words>');
+    expect(again.state().reviewedThroughSequence).toBeLessThan(again.row('WORDS')!.sequence);
+    await again.turn('THREE: something else.');
+    expect(last(again)).toContain('WORDS');
+    expect(last(again)).not.toContain('TWO: ');
   });
 
   test('a fleet parent is not told what the provider said', async () => {
@@ -130,6 +149,120 @@ describe('/newtopic', () => {
     expect(last(h).indexOf('WORDS')).toBeGreaterThan(0);
     expect(last(h).indexOf('WORDS')).toBeLessThan(last(h).indexOf('MEANWHILE'));
     expect(last(h)).not.toContain('TWO: ');
+  });
+
+  test('a message that comes before the Review opened is of the new topic, whatever window answers it', async () => {
+    const { h } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    h.scripted.reviews.push(noChange(RECORD));
+    const slow = held(() => text('Answer in between.'));
+    h.scripted.ordinary.push(slow.reply);
+    // Before the Review is opened: its turn goes first.
+    const open = h.coordinator.privateMainRoundOpener!;
+    let came = false;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => {
+      if (!came) {
+        came = true;
+        h.push('MEANWHILE: a question.');
+        await until(slow.asked, 'the turn did not start');
+      }
+      return open(...args);
+    } });
+    const answer = command(h, '/newtopic WORDS');
+    await until(slow.asked, 'the turn did not start');
+    await Bun.sleep(150);
+    expect(h.requests('review')).toHaveLength(0);
+    slow.release();
+    expect(await answer).toContain('The old topic is in memory.');
+    const review = said(h.requests('review')[0]!);
+    expect(review).toContain('TWO: ');
+    for (const mark of ['MEANWHILE', 'Answer in between.', 'Topic Transition']) expect(review).not.toContain(mark);
+    expect(h.state().reviewedThroughSequence).toBeLessThan(h.row('WORDS')!.sequence);
+    await h.turn('THREE: something else.');
+    const window = last(h);
+    for (const mark of ['ONE: ', 'TWO: ']) expect(window).not.toContain(mark);
+    const places = ['RECORD-OLD', 'WORDS', 'MEANWHILE', 'Answer in between.', 'THREE: '].map((mark) => window.indexOf(mark));
+    expect(places.every((at, i) => at >= 0 && (i === 0 || at > places[i - 1]!))).toBe(true);
+  });
+
+  test('a message whose Review was paid meanwhile keeps the new topic in the window', async () => {
+    const { h } = await scene();
+    await topic(h, 'ALPHA', 'BETA');
+    // As a full window's Review leaves it that began after the command: credited through a row of the new topic, its last turns kept.
+    const inner = h.strategy as unknown as { v1LetKeptTurnsGo(ctx: unknown, through: number): unknown; lastStrategyCtx: unknown; v1WindowBoundary: number };
+    const through = h.cm.getAllMessages().at(-1)!.sequence;
+    await topic(h, 'NEW-ONE', 'NEW-TWO');
+    h.scripted.reviews.push(noChange(RECORD));
+    await h.strategy.triggerMemoryReview();
+    expect(inner.v1LetKeptTurnsGo(inner.lastStrategyCtx, through)).toEqual({ what: 'kept-turns', record: true });
+    await h.turn('THREE: a question.');
+    for (const mark of ['NEW-TWO: ', 'RECORD-OLD']) expect(last(h)).toContain(mark);
+    for (const mark of ['ALPHA: ', 'BETA: ']) expect(last(h)).not.toContain(mark);
+  });
+
+  test('a message too long for the old window comes before the Review opened: its own Review makes room, and the command ends', async () => {
+    const { h } = await scene();
+    await topic(h, `ALPHA: ${prose(10_000)}`, 'BETA');
+    const open = h.coordinator.privateMainRoundOpener!;
+    let came = false;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => {
+      if (!came) {
+        came = true;
+        h.push(`LONG: ${prose(62_000)}`);
+        await until(() => (h.strategy as unknown as { admissionPressure: unknown }).admissionPressure !== null, 'the turn was not held');
+      }
+      return open(...args);
+    } });
+    h.scripted.reviews.push(noChange(RECORD), noChange(RECORD));
+    let answer: string | undefined;
+    void command(h, '/newtopic WORDS').then((a) => { answer = a; });
+    for (let i = 0; i < 60 && (answer === undefined || !h.sent('LONG: ')); i++) { await h.tick(); await Bun.sleep(20); }
+    expect(answer).toMatch(/The old topic (is|was) in memory/u);
+    expect(h.sent('LONG: ')).toBe(true);
+    await h.turn('THREE: a question.');
+    for (const mark of ['ALPHA: ', 'BETA: ']) expect(last(h)).not.toContain(mark);
+    expect(last(h)).toContain('RECORD-OLD');
+  });
+
+  test('over a Review that asks for a wake: the Host wakes nobody while the command is at work', async () => {
+    const { h, clock } = await scene({ nativeReview: { v1HandoffWake: 'hint' } });
+    await topic(h, 'ONE', 'TWO');
+    const slow = held(json({ action: 'no_change', handoff: 'RECORD-ONE', need_wake: true, summary: 'Nothing durable.' }));
+    h.scripted.reviews.push(slow.reply);
+    const running = h.strategy.triggerMemoryReview();
+    await until(slow.asked, 'the Review was not sent');
+    const answer = command(h, '/newtopic');
+    slow.release();
+    await running;
+    expect(await answer).toContain('no Memory Review was needed');
+    for (let i = 0; i < 4; i++) { clock.now += 600_000; await h.tick(); }
+    expect(h.requests('stream')).toHaveLength(2);
+    expect(h.requests('review')).toHaveLength(1);
+  });
+
+  test('a topic that two Reviews cover: the second is asked to say what the first recorded of it', async () => {
+    const { h } = await scene();
+    await topic(h, 'ONE', 'TWO');
+    h.scripted.reviews.push(noChange('Decided: EARLIER-RECORD.\nOpen: nothing.\nLast: told.'));
+    await h.strategy.triggerMemoryReview();
+    await topic(h, 'THREE');
+    h.scripted.reviews.push(noChange(RECORD));
+    await command(h, '/newtopic');
+    const review = said(h.requests('review')[1]!);
+    expect(review).toContain('EARLIER-RECORD');
+    expect(review).toContain('say in the record in a few words what the record before it holds of the topic');
+  });
+
+  test('words cut for the Review are never cut within a character', () => {
+    const lines = newTopicLines({ words: 'a'.repeat(1_999) + '\u{1F33F}' + 'b'.repeat(10) }, false, DEFAULT_REVIEW_PROMPTS).join('');
+    expect(lines).toContain('a [...]');
+    expect(lines.isWellFormed()).toBe(true);
+  });
+
+  test('/help speaks of the memory only where an extension keeps it', async () => {
+    const { h } = await scene();
+    expect(await command(h, '/help')).toContain('Write the old topic into memory and start a new window');
+    expect(await command(h, '/help', appOf(h, { topicMemory: undefined }))).toContain('/newtopic [context]    Reset head window (auto-summarize if empty)\n');
   });
 
   test('given twice: the second is refused while the first works, and after it pays for no Review', async () => {
@@ -162,8 +295,7 @@ describe('/newtopic', () => {
     const running = h.strategy.triggerMemoryReview();
     await until(slow.asked, 'the Review was not sent');
     const answer = command(h, '/newtopic WORDS');
-    await Bun.sleep(30);
-    expect(h.row('WORDS')).toBeUndefined();
+    expect(h.row('WORDS')).toBeDefined();
     slow.release();
     expect(await running).toMatchObject({ ok: true });
     expect(await answer).toContain('The old topic was in memory already');

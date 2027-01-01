@@ -592,7 +592,8 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['{record}'],
   },
   newTopicRecord: {
-    text: ' Your timeline record is all that the next window shows of this topic, so a later question about it must find its way from there.',
+    text: ' Your timeline record is all that the next window shows of this topic, so a later question about it must find its way from there. ' +
+      'Where the topic began before this stretch, say in the record in a few words what the record before it holds of the topic.',
   },
   newTopicWords: {
     text: 'With the command they wrote the words below. They belong to the conversation and open your next window word for word. ' +

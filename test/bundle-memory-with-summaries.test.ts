@@ -297,7 +297,7 @@ describe('an agent that must go on', () => {
     expect(systemOf(h.sent.at(-1)!.body)).toContain('transition summary');
   });
 
-  for (const [name, fails] of [['the memory is written first, then the head window starts anew', false], ['a Review that fails does not keep the new topic back', true]] as const) {
+  for (const [name, fails] of [['the head window starts anew, and the old topic is written into the memory', false], ['a Review that fails does not keep the new topic back', true]] as const) {
     test(`/newtopic: ${name}`, async () => {
       const h = await harness({ fail: (kind) => fails && kind === 'review' });
       for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`), false);
@@ -305,8 +305,9 @@ describe('an agent that must go on', () => {
         topicMemory: () => ({ end: (_name: string, topic: object) => h.coordinator.endTopic?.(topic) ?? null }) } as never;
       const before = h.strategy.getState().reviewedThroughSequence;
       const answer = (await handleCommand('/newtopic The harbor next.', app).asyncWork!).lines.map((l) => l.text);
-      expect(answer.at(-2)).toBe('Topic reset. Transition summary:');
-      expect(answer[0]).toStartWith(fails ? 'The old topic was not written into memory: ' : 'The old topic is in memory.');
+      expect(answer.slice(0, 2)).toEqual(['Topic reset. Transition summary:', 'The harbor next.']);
+      expect(answer).toHaveLength(3);
+      expect(answer[2]).toStartWith(fails ? 'The old topic was not written into memory: ' : 'The old topic is in memory.');
       expect(answer.join(' ')).not.toMatch(/timeline|same window/iu);
       expect(h.strategy.getState().reviewedThroughSequence > before).toBe(!fails);
       const review = JSON.stringify(h.of('review')[0]!.messages);
@@ -319,6 +320,29 @@ describe('an agent that must go on', () => {
       expect(h.cm.getAllMessages().filter((m) => JSON.stringify(m.content).includes('Message-'))).toHaveLength(3);
     });
   }
+
+  test('/newtopic given twice, and a message meanwhile: one reset, and the message is of the new topic', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const h = await harness();
+    for (let i = 0; i < 3; i++) await h.turn(words(380, `Message-${i}`), false);
+    const app = { framework: h.fw, agentName: AGENT, branchState: createBranchState(),
+      topicMemory: () => ({ end: (_name: string, topic: object) => h.coordinator.endTopic?.(topic) ?? null }) } as never;
+    // The Review waits before it opens.
+    const open = h.coordinator.privateMainRoundOpener!;
+    Object.defineProperty(h.coordinator, 'privateMainRoundOpener', { value: async (...args: Parameters<typeof open>) => { await gate; return open(...args); } });
+    const first = handleCommand('/newtopic The harbor next.', app).asyncWork!;
+    const second = (await handleCommand('/newtopic Something else.', app).asyncWork!).lines.map((l) => l.text);
+    expect(second).toEqual(['The old topic was not written into memory: another /newtopic is still at work.']);
+    const asked = said(await h.turn('MEANWHILE?', false));
+    expect(asked).toContain('The harbor next.');
+    release();
+    expect((await first).lines.map((l) => l.text)[2]).toStartWith('The old topic is in memory.');
+    expect(JSON.stringify(h.of('review')[0]!.messages)).not.toContain('MEANWHILE?');
+    const rows = h.cm.getAllMessages().map((m) => JSON.stringify(m.content));
+    expect(rows.filter((r) => r.includes('Topic Transition'))).toHaveLength(1);
+    expect(rows.findIndex((r) => r.includes('Topic Transition'))).toBeLessThan(rows.findIndex((r) => r.includes('MEANWHILE?')));
+  });
 });
 
 test('the memory tools of an agent without a timeline do not speak of one, and those of another are as they were', () => {

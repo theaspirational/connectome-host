@@ -12,7 +12,7 @@ const quiet = async (h: Host) => { await passes(); await until(() => h.fw.getHos
 const last = (h: Host) => JSON.stringify(h.adapter.ordinary.at(-1)!.messages);
 const talk = async (h: Host) => { for (const mark of ['ONE', 'TWO', 'THREE']) await h.say(`${mark}: a question.`); };
 /** The command's words, as the Host stores them. */
-const words = (h: Host, text: string) => ({ words: text, store: () => { const id = h.cm.addMessage('Context Manager', [{ type: 'text', text }], { ownRowOf: 'Synthetic', audience: ['Synthetic'] } as never);
+const words = (h: Host, text: string) => ({ words: text, store: () => { const id = h.cm.addMessage('Context Manager', [{ type: 'text', text: `[Topic Transition]\n\n${text}` }], { ownRowOf: 'Synthetic', audience: ['Synthetic'] } as never);
   if (h.cm.windowMode() === 'presented') h.cm.presentRows([id]); } });
 
 beforeEach(() => provision(true));
@@ -54,7 +54,7 @@ for (const command of [true, false]) {
   }, 60_000);
 }
 
-test('while writes are stopped it says so, pays for no Review and stores nothing; afterwards it works', async () => {
+test('while writes are stopped it says so and pays for no Review; afterwards it works', async () => {
   const h = await boot(FILES);
   await talk(h);
   okfy.locked = true;
@@ -63,9 +63,10 @@ test('while writes are stopped it says so, pays for no Review and stores nothing
   expect(await reviews(h)).toMatchObject({ ok: false });
   const rounds = h.adapter.reviews;
   const end = await h.coordinator.endTopic!(words(h, 'WORDS of the command'));
-  expect(end.failed).toStartWith('writes to the memory are stopped: ');
-  expect(end.lines[0]).toContain('Your words were not stored');
-  expect([h.adapter.reviews, JSON.stringify(h.cm.getAllMessages()).includes('WORDS of')]).toEqual([rounds, false]);
+  expect(end.failed).toStartWith('it is not known yet whether the last writes');
+  expect(end.lines[0]).toContain('and your words are in it');
+  expect(end.lines[1]).toContain('the topic ends by itself');
+  expect(h.adapter.reviews).toBe(rounds);
   await settles(h);
   await quiet(h);
   h.adapter.plans.length = 0;

@@ -1413,16 +1413,20 @@ breaks folded to spaces. A `/newtopic <text>` on several lines needs the
 TUI or the Web UI, which send a pasted text whole, or headless mode's
 `command`, which carries its text whole.
 Where an extension keeps the agent's memory (`registerTopicMemory`, as Bundle
-Memory does), `/newtopic` has the old topic written there first. Bundle Memory
-runs a Memory Review at once, which can take minutes; messages that come
-meanwhile wait for it and are answered in the new window. That window opens with
-the Timeline record of the Review and without the last turns that a window
-otherwise keeps. The text given with the command is read by the Review and opens
-the new window word for word. A Review that fails cuts nothing: the window stays
-whole with the text in it, and the answer says why. With nothing new since the
+Memory does), `/newtopic` also has the old topic written there. Bundle Memory
+runs a Memory Review of it at once, which can take minutes. The topic ends at
+the last message before the command: the text given with the command and all
+that is written after it belong to the new one. Once the Review is done, the
+next message opens a new window with the Timeline record of the Review, then
+the text word for word, and without the last turns that a window otherwise
+keeps. A message that comes while the Review runs waits for it; one that comes
+just before it starts is still answered in the old window. A Review that fails
+cuts nothing: the window stays whole with the text in it, the answer says why,
+and `/newtopic` can be given again, without the text. With nothing new since the
 last Review no second one is made. With `bundle-memory-autobiographical` the
-Review comes first and the head window is then reset as described above, also
-after a Review that failed: what it did not write waits for a later one.
+head window is reset first, as described above, and the Review follows; one
+that fails leaves the reset as it is, and what it did not write waits for a
+later one.
 `/checkout`, `/restore` and `/branchto` go through agent-framework's branch
 switch and rollback, which are refused unless every agent sharing the store is
 idle, take every agent's context to the new branch, and are written to the

@@ -240,16 +240,16 @@ export interface TopicMemory {
 export interface EndedTopic {
   /** What was written after the command. */
   words?: string;
-  /** Puts them into the conversation: once at most, after the last row of the old topic, with no turn alive. Throws where it stored nothing. */
+  /** Puts them into the conversation. Called at once, before anything awaits, and throws where it stored nothing. */
   store?: () => void;
+  /** In place of `store`: context-manager resets the agent's head window, with the words or its own summary. True: it did. */
+  reset?: () => Promise<boolean>;
 }
 
 export interface TopicEnd {
   /** Why the topic was not written, or undefined. */
   failed?: string;
   lines: string[];
-  /** The Host resets context-manager's head window after this. */
-  resetsWindow?: true;
 }
 
 /** The parts of the host's ExtensionApi this extension calls. */

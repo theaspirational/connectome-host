@@ -1,16 +1,16 @@
-import type { Sequence } from '@animalabs/context-manager';
+import type { Sequence, StoredMessage } from '@animalabs/context-manager';
 import type { ReviewPrompts } from './review-prompts.js';
 
 /**
- * `/newtopic`: the owner says that the topic of the conversation ends here. The old topic gets an ordinary Memory Review at once, and
- * the next window opens after it, with the Timeline record of that Review and without the last turns that a window otherwise keeps
- * (BundleMemoryStrategy.endTopic).
+ * `/newtopic`: the owner says that the topic of the conversation ends here. The old topic, through the row that is last at the command,
+ * gets an ordinary Memory Review at once, and the next window opens after it, with the Timeline record of that Review and without the
+ * last turns that a window otherwise keeps (BundleMemoryStrategy.endTopic).
  *
- * What was written after the command goes two ways. The Review reads it in its opening message, so it can say what to keep of the old
- * topic. And it is stored as the first row after the old topic, so it opens the new window word for word; where the Review fails, it
- * stays in the old window as any other message does.
+ * What was written after the command is stored at once, as the first row after the old topic, so it opens the new window word for word.
+ * The Review reads it too, in its opening message, as it can say what to keep of the old topic.
  *
- * Where the Review fails nothing is cut: the window stays as it was, and the command can be given again.
+ * Where the Review fails nothing is cut: the window stays as it was, with those words in it, and the command can be given again. Until
+ * somebody writes, the topic then ends before the words once more, so they need not be given twice.
  */
 
 /** The topic that a Review ends (NativeReviewPassOptions.newTopic). */
@@ -26,9 +26,20 @@ export function newTopicLines(topic: ReviewedTopic, record: boolean, p: ReviewPr
   const words = topic.words?.trim();
   return [
     p.text('newTopic', { record: record ? p.text('newTopicRecord') : '' }),
-    ...(words ? [p.text('newTopicWords', { words: words.length > MAX_REVIEW_WORDS ? `${words.slice(0, MAX_REVIEW_WORDS)} [...]` : words })] : []),
+    // A cut never leaves half of a character.
+    ...(words ? [p.text('newTopicWords', { words: words.length > MAX_REVIEW_WORDS
+      ? `${words.slice(0, MAX_REVIEW_WORDS).replace(/[\uD800-\uDBFF]$/, '')} [...]` : words })] : []),
   ];
 }
+
+/** The row that `/newtopic` stores, context-manager's own as well as the Host's: where a new topic begins. */
+const TOPIC_WORDS = '[Topic Transition]\n\n';
+const topicText = (row: StoredMessage): string => {
+  const first = row.content[0];
+  return row.participant === 'Context Manager' && first?.type === 'text' ? first.text : '';
+};
+export const isTopicWords = (row: StoredMessage): boolean => topicText(row).startsWith(TOPIC_WORDS);
+export const topicWordsOf = (row: StoredMessage): string => topicText(row).slice(TOPIC_WORDS.length);
 
 /** Why no Review of the old topic began, by the code of its assessment; for a code without words here, the code. */
 export function notStartedText(code: string | undefined): string {
@@ -54,11 +65,16 @@ export function topicEndedLines(what: 'reviewed' | 'kept-turns' | 'nothing-new',
   ];
 }
 
-/** Said after a topic that could not be ended. `stored`: the words are in the conversation. */
-export function topicStaysLines(words: boolean, stored: boolean): string[] {
+/**
+ * Said after a topic that could not be ended. `stored`: whether the words are in the conversation; null where there are none.
+ * `unsettled`: the Review's writes may have arrived, and then the topic ends by itself.
+ */
+export function topicStaysLines(stored: boolean | null, unsettled = false): string[] {
+  const again = `Run /newtopic again${stored ? ' (without your words: they open the new window then too)' : ''}, or just write on`;
   return [
-    `Nothing is lost: the conversation goes on in the same window${words ? stored ? ', and your words are in it' : '. Your words were not stored' : ''}.`,
-    `Run /newtopic again${words && stored ? ' without them' : ''}, or just write on: a later Memory Review covers all of it.`,
+    `Nothing is lost: the conversation goes on in the same window${stored === null ? '' : stored ? ', and your words are in it' : '. Your words were not stored'}.`,
+    unsettled ? 'If the writes are found in the memory, the topic ends by itself and the next message opens the new window. If not, run /newtopic again.'
+      : `${again}: a later Memory Review covers all of it.`,
   ];
 }
 

@@ -297,11 +297,13 @@ export interface BranchMemory {
 export interface TopicMemory {
   /**
    * End the topic of `agentName`. Null, at once: it keeps no memory of that agent, and the Host goes on as without an extension.
-   * `words`: what was written after the command. `store` puts them into the conversation as the agent's own row; called at most once,
-   * as soon as every row before it is settled to be of the old topic, with no turn alive, and never where the topic can't be ended
-   * now. One that throws stored nothing.
+   * `words`: what was written after the command. The extension calls one of the other two at most, once, and at once (before it awaits
+   * anything), so that no turn is alive and every row after it is of the new topic:
+   * `store` puts the words into the conversation as the agent's own row; one that throws stored nothing.
+   * `reset`, where the agent's context is context-manager's, resets its head window as without an extension, with the words or the
+   * summary it writes; false where it couldn't. The Host tells the operator what came of it.
    */
-  end(agentName: string, topic: { words?: string; store?: () => void }): Promise<TopicEnd> | null;
+  end(agentName: string, topic: { words?: string; store?: () => void; reset: () => Promise<boolean> }): Promise<TopicEnd> | null;
 }
 
 /** What became of the topic. */
@@ -310,8 +312,6 @@ export interface TopicEnd {
   failed?: string;
   /** What else the operator is told, a sentence each. */
   lines: string[];
-  /** The agent's context is context-manager's: the Host now resets its head window, as without an extension, whether or not this failed. */
-  resetsWindow?: true;
 }
 
 export interface ExtensionApi {
