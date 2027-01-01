@@ -103,8 +103,6 @@ export function nearest(word: string, known: Iterable<string>): string[] {
 }
 
 // ---------------------------------------------------------------- the program: what each rule may be worked out from
-/** The event of a day on which somebody does not work. */
-const DAY_OFF = 'day_off';
 const EVENT_ARGS = ['subject', 'object', 'amount', 'until'] as const;
 const isReminder = (name: string): boolean => (REMINDERS as readonly string[]).includes(name);
 /** A rule that no other rests on: what cannot be, and what is told at its time. Each is worked out by itself, so a bad one takes no other with it. */
@@ -112,10 +110,36 @@ const told = ({ head, atom }: Rule): boolean => head === 'never' || (head === 'r
 const atomsOf = (body: readonly Literal[], negative = false): Array<{ name: string; negative: boolean }> => body.flatMap(l =>
   l.l === 'atom' ? [{ name: l.atom.name, negative: negative || l.not }] : l.l === 'agg' ? atomsOf(l.body, true) : []);
 
+/** `D = E` between two variables makes them one, so that what is known of either is known of both. Gives the conditions so, and what each name became. */
+function unified(body: readonly Literal[]): { body: Literal[]; now: (name: string) => string } {
+  const became = new Map<string, string>();
+  const now = (name: string): string => { let own = name; while (became.has(own)) own = became.get(own)!; return own; };
+  const one = (term: Term): string | null => term.t === 'var' && !isWild(term.name) && term.name !== TODAY && term.name !== NOW ? now(term.name) : null;
+  const rest = body.filter(l => {
+    const [a, b] = l.l === 'cmp' && l.op === '=' ? [one(l.a), one(l.b)] : [null, null];
+    if (a === null || b === null) return true;
+    if (a !== b) became.set(b, a);
+    return false;
+  });
+  if (!became.size) return { body: [...rest], now };
+  const visit = (own: unknown): unknown => {
+    if (Array.isArray(own)) return own.map(visit);
+    if (typeof own !== 'object' || own === null) return own;
+    const { t, name } = own as { t?: unknown; name?: unknown };
+    return t === 'const' ? own : t === 'var' ? { ...own, name: now(name as string) } : Object.fromEntries(Object.entries(own).map(([key, value]) => [key, visit(value)]));
+  };
+  return { body: visit(rest) as Literal[], now };
+}
+const withOneName = (rule: Rule): Rule => {
+  const { body, now } = unified(rule.body);
+  const head = (term: Term): Term => term.t === 'var' ? { ...term, name: now(term.name) } : term.t === 'op' ? { ...term, a: head(term.a), b: head(term.b) } : term.t === 'call' ? { ...term, args: term.args.map(head) } : term;
+  return body.length === rule.body.length ? rule : { ...rule, body, atom: { ...rule.atom, args: rule.atom.args.map(head), ...(rule.atom.on ? { on: head(rule.atom.on) } : {}) } };
+};
+
 /** A tuple with what it was worked out from. */
 export interface Tuple { name: string; values: Value[]; uses: Tuple[]; row?: { on?: Value; basis: string; page: string }; rule?: Rule }
 /** One state of some values. `mates`: those of the same values otherwise written, as 100 beside $100, whose ends count here too. `inOrder`: made when it is asked for. */
-interface State { starts: Tuple[]; ends: Tuple[]; mates: State[]; inOrder?: { starts: Tuple[]; ends: Tuple[] } }
+interface State { values: Value[]; starts: Tuple[]; ends: Tuple[]; mates: State[]; inOrder?: { starts: Tuple[]; ends: Tuple[] } }
 /** What was passed over while something was worked out: facts that are a guess or stand against each other, and values that do not fit what is counted. */
 interface Notes { untimed: number; empty: number; unsettled: Set<string>; odd: Set<string> }
 const newNotes = (): Notes => ({ untimed: 0, empty: 0, unsettled: new Set(), odd: new Set() });
@@ -145,6 +169,8 @@ export interface Conclusions {
   /** What a `never` rule finds. */
   contradictions: Array<{ rule: Rule; values: string }>;
   events: Map<string, number>;
+  /** What happened, each event once. */
+  happened: Tuple[];
   /** Rows that no conclusion counts: events that are only a guess, rows and statements that cannot be read, and what else was passed over. */
   leftOut: LeftOut;
   /** Something stopped by the time it took, which may go through at a quieter moment. */
@@ -156,6 +182,9 @@ export interface Conclusions {
   remindersUntil: number;
   /** What `remind` and `alarm` say, each with its instant, the earliest first. `spills`: its time is counted from an hour of today, so it may fall on the day before or after. */
   reminders: Array<{ tuple: Tuple; at: number; alarm: boolean; spills?: true }>;
+  /** Whether there are rules that remind, and among them one that `spills`. */
+  reminds: boolean;
+  spilling: boolean;
   /** Reminders that cannot be worked out, so that none of them is ever told. */
   silent: Array<{ rule: Pick<Rule, 'page' | 'text'>; why: string }>;
   names: RuleNames;
@@ -219,7 +248,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   for (const row of rows.flatMap(page => page.rows)) {
     const begins = row.on.kind === 'day' ? row.on.at ?? atClock(row.on.day, 0, zone) : 0;
     if (row.guess || (begins > now && begins <= askedAt)) continue;
-    const key = [knownName(row.event, names), row.subject.key, row.object?.key, row.amount && plainKey(row.amount), row.until?.key, row.on.key].join('|');
+    const key = [knownName(row.event, names), row.subject.key, row.object?.key, row.amount && (row.amount.kind === 'number' && (row.amount.unit === MINUTES || row.amount.unit === MONTHS) ? row.amount.key : plainKey(row.amount)), row.until?.key, row.on.key].join('|');
     const beside = alike.get(key);
     if (beside) beside.push(row); else alike.set(key, [row]);
   }
@@ -238,7 +267,8 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
 
   /** The days off of somebody or something, for `workday(D, N, W)`: events `day off`, each with all its days through its until. */
   const daysOff = new Map<string, Set<number>>();
-  for (const { values } of events.get(DAY_OFF) ?? []) {
+  const dayOff = knownName('day off', names);
+  for (const { values } of events.get(dayOff) ?? []) {
     const [subject, , , until, on] = values;
     if (on?.kind !== 'day') continue;
     const own = daysOff.get(subject!.key) ?? new Set<number>();
@@ -246,7 +276,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     for (let { day } = on, n = 0; n < 1000 && day <= (until?.kind === 'day' ? until.day : on.day); day++, n++) own.add(day);
   }
 
-  const rules = read.flatMap(page => page.rules);
+  const rules = read.flatMap(page => page.rules).map(withOneName);
   const states = new Set(rules.filter(({ head }) => head === 'starts').map(({ atom }) => atom.name));
   const derived = new Set(rules.filter(rule => rule.head === 'rule' && !told(rule)).map(({ atom }) => atom.name));
   const expected = read.flatMap(page => page.expected);
@@ -265,7 +295,9 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   /** The words that a name in quotes may be a slip for: every subject and object of a row, and what a statement expects. */
   const words = ((): (() => { keys: Set<string>; texts: string[] }) => {
     let made: { keys: Set<string>; texts: string[] } | undefined;
-    return () => made ??= ((texts: string[]) => ({ keys: new Set(texts.map(text => readValue(text, zone, names.subjects).key)), texts }))([
+    // The value of a fact is no slip for a name that is like it.
+    const values = (): string[] => facts.lines.flatMap(({ rows }) => rows.map(({ value }) => value.replace(/^\+\s*/, '')));
+    return () => made ??= ((texts: string[]) => ({ keys: new Set([...texts, ...values()].map(text => readValue(text, zone, names.subjects).key)), texts }))([
       ...facts.lines.flatMap(line => line.subjectNames), ...facts.pages.flatMap(({ title, also }) => title ? [title, ...also] : []),
       ...rows.flatMap(page => page.rows).flatMap(row => [row.subject, ...(row.object ? [row.object] : [])]).filter(({ kind }) => kind === 'text').map(({ text }) => text),
       ...expected.flatMap(one => one.words),
@@ -273,7 +305,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
       ...rules.flatMap(({ atom }) => atom.args).flatMap(term => term.t === 'const' && term.value.kind === 'text' ? [term.value.text] : [])]);
   })();
   const like = (word: string, among: Iterable<string>): string => { const near = nearest(word, among); return near.length ? `: did you mean ${near.map(one => JSON.stringify(one)).join(' or ')}?` : ''; };
-  const wrong = (what: string, near: string, otherwise: string, statement: string): never => { throw new RuleFault(`${what}${near || `.${otherwise}`} If it is right and only has not come up yet, add: expects ${statement}.`, `expects ${statement}.`); };
+  const wrong = (what: string, near: string, otherwise: string, own: string): never => { const statement = /^[\p{Ll}_]/u.test(own) ? own : own.replace(/^[^(]+/, name => JSON.stringify(name.replace(/_/g, ' '))); throw new RuleFault(`${what}${near || `.${otherwise}`} If it is right and only has not come up yet, add: expects ${statement}.`, `expects ${statement}.`); };
   const properties = new Set([...facts.lines.map(line => names.properties.key(line.property)), ...expected.filter(({ expects }) => expects === 'value').flatMap(one => one.words).map(word => names.properties.key(word))]);
   const checkNames = ({ name, args }: Atom): void => {
     if (isReminder(name)) fail(`${name} is told by the host at its time, and no condition asks for it`);
@@ -296,6 +328,16 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
       if (near) wrong(`no row has ${JSON.stringify(arg.value.text)}`, near, '', `${kind === 'event' ? name : [...named][0] ?? 'named'}(${JSON.stringify(arg.value.text)})`);
     }
   };
+  /** Who is named in workday(D, N, W) has to have days off: a slip would leave them out without a word. */
+  const checkTerm = (term: Term | undefined): void => {
+    if (!term || term.t === 'var' || term.t === 'const') return;
+    if (term.t === 'op') { checkTerm(term.a); checkTerm(term.b); return; }
+    term.args.forEach(checkTerm);
+    const whose = term.fn === 'workday' ? term.args[2] : undefined;
+    if (whose?.t !== 'const' || daysOff.has(whose.value.key) || expected.some(({ expects, words: own }) => expects === dayOff && own.some(word => readValue(word, zone, names.subjects).key === whose.value.key))) return;
+    wrong(`there is no event "day off" of ${JSON.stringify(whose.value.text)}`, like(whose.value.text, (events.get(dayOff) ?? []).map(({ values }) => values[0]!.text)), '', `day_off(${JSON.stringify(whose.value.text)})`);
+  };
+  const termsOf = (l: Literal): Array<Term | undefined> => l.l === 'atom' ? [...l.atom.args, l.atom.on] : l.l === 'cmp' ? [l.a, l.b] : [l.a, l.of, ...l.body.flatMap(termsOf)];
   const checkAtom = (atom: Atom): void => {
     const { name, args, on } = atom;
     const kind = kindOf(name);
@@ -379,7 +421,9 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
       if (rule.head === 'rule' && !told(rule) && !rule.atom.on && dayed.has(name)) fail(`${name} has a day in another rule and none here: give it one, or take it out there`);
       if (!told(rule) && wide(rule) !== width.get(name)) fail(`${name} has ${wide(rule)} arguments here and ${width.get(name)} in another rule`);
       if (awaited.has(name) && name !== 'never') fail(`${name} is expected as an event, and a rule gives it: take the "expects" out or give the conclusion another name`);
+      if (rule.head !== 'never' && name === dayOff) fail('a day off is an event, and no rule gives it: say when somebody does not work in a row');
       atomsIn(rule.body).forEach(checkAtom);
+      [...rule.atom.args, rule.atom.on, ...rule.body.flatMap(termsOf)].forEach(checkTerm);
       const head = new Set(ofAtom(rule.atom));
       const order = plan(rule.body, new Set(), head);
       const bound = new Set([TODAY, NOW, ...order.flatMap(l => l.l === 'atom' ? (l.not ? [] : ofAtom(l.atom)) : l.l === 'cmp' ? ofLiteral(l) : variables(l.a))]);
@@ -425,9 +469,9 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   // ---- working out
   const derivedTuples = new Map<string, Tuple[]>();
   const stateTuples = new Map<string, Map<string, State>>();
-  /** The states of a name by their first value, as `narrowed` has it for tuples, and by all of them. */
-  const stateByFirst = new Map<string, Map<string, State[]>>();
-  const stateByAll = new Map<string, State[]>();
+  /** Those of a name that may be written otherwise and be the same: `full` say all that can be said, so only an `open` one is the same as another. */
+  const stateByAll = new Map<string, { full: State[]; open: State[] }>();
+  const stateLists = new Map<string, State[]>();
   let steps = 0;
   let began = performance.now();
   let spent = 0;
@@ -503,13 +547,13 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   const holds = (op: string, a: Value, b: Value): boolean => {
     if (a.kind === 'number' && b.kind === 'number') {
       const [x, y] = inOneUnit(a, b);
-      if (mixesTime(x, y)) {
+      // What has no measure in common is not the same; only a number that lacks its unit is a slip.
+      if (mixesTime(x, y) && !((op === '=' || op === '!=') && a.unit !== undefined && b.unit !== undefined)) {
         const [time, other] = a.unit === MINUTES || a.unit === MONTHS || b.unit === undefined ? [a, b] : [b, a];
         fail(other.unit !== undefined ? `it compares ${a.text} with ${b.text}, which have no measure in common: add them to a day, and compare the days`
           : time.unit === MONTHS ? `it compares ${time.text} with the plain number ${other.text}: add the months to a day, and compare the days`
             : `it compares a length of time (${time.text}) with the plain number ${other.text}: write ${other.text}h or ${other.text}min, or day(...) on both sides for whole days`);
       }
-      if (op === '=' || op === '!=') return (order(x, y) === 0) === (op === '=');
     }
     if (op === '=') return same(a, b);
     if (op === '!=') return !same(a, b);
@@ -540,9 +584,10 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     return out;
   };
   // The tuples of a name by each of their values, where a condition has one: the fewest that may fit.
-  const indexes = new Map<Tuple[], Array<Map<string, Tuple[]> | undefined>>();
-  const listed = (index: Map<string, Tuple[]>, tuple: Tuple, i: number): void => { const k = looseKey(tuple.values[i]!); const at = index.get(k); if (at) at.push(tuple); else index.set(k, [tuple]); };
-  const narrowed = (all: Tuple[], terms: ReadonlyArray<Term | undefined>, env: Env): Tuple[] => {
+  type Listed = { values: Value[] };
+  const indexes = new Map<Listed[], Array<Map<string, Listed[]> | undefined>>();
+  const listed = (index: Map<string, Listed[]>, tuple: Listed, i: number): void => { const k = looseKey(tuple.values[i]!); const at = index.get(k); if (at) at.push(tuple); else index.set(k, [tuple]); };
+  const narrowed = <T extends Listed>(all: T[], terms: ReadonlyArray<Term | undefined>, env: Env): T[] => {
     if (all.length < 8) return all;
     let best = all;
     for (const [i, term] of terms.entries()) {
@@ -553,14 +598,15 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
       indexes.set(all, own);
       let index = own[i];
       if (!index) { own[i] = index = new Map(); for (const tuple of all) listed(index, tuple, i); }
-      const near = index.get(looseKey(value)) ?? [];
+      const near = (index.get(looseKey(value)) ?? []) as T[];
       if (near.length < best.length) best = near;
     }
     return best;
   };
   /** While a conclusion that rests on itself is worked out: the tuples of the last round alone, for the condition that looks at them. */
   let latest: { atom: Atom; tuples: Tuple[] } | undefined;
-  const linesRead = facts.lines.map(line => ({ line, front: [readValue(line.subject, zone, names.subjects), textValue(line.property, names.properties)] }));
+  // Of a day that is over what was written since is left out of the facts too.
+  const linesRead = facts.lines.map(own => askedAt <= now ? own : { ...own, rows: own.rows.filter(({ at }) => at.start <= now || at.start > askedAt) }).map(line => ({ line, front: [readValue(line.subject, zone, names.subjects), textValue(line.property, names.properties)] }));
   const linesOf = new Map<string, typeof linesRead>();
   for (const one of linesRead) { const key = plainKey(one.front[0]!); const at = linesOf.get(key); if (at) at.push(one); else linesOf.set(key, [one]); }
   function* atomTuples(atom: Atom, env: Env): Generator<{ env: Env; tuple: Tuple }> {
@@ -590,13 +636,11 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     if (kind === 'state') {
       const day = on ? evaluate(on, env) : moment;
       if (day?.kind !== 'day') return;
-      const first = args[0] && evaluate(args[0], env);
-      const near = first && first.kind !== 'day' ? stateByFirst.get(name)?.get(plainKey(first)) : stateTuples.get(name)?.values();
-      for (const state of near ?? []) {
+      for (const state of narrowed(stateLists.get(name) ?? [], args, env)) {
         step();
         // An end that no start goes with ends nothing.
         if (!state.starts.length) continue;
-        const next = match(args, state.starts[0]!.values, env);
+        const next = match(args, state.values, env);
         const start = next && startOf(state, day);
         if (start) yield { env: next, tuple: start };
       }
@@ -616,7 +660,22 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     if (!l) { yield { env, used }; return; }
     if (l.l === 'cmp') {
       const [a, b] = [evaluate(l.a, env), evaluate(l.b, env)];
-      if (a && b) { if (holds(l.op, a, b)) yield* solve(body, env, used, at + 1); return; }
+      if (a && b) {
+        let fits: boolean;
+        try {
+          fits = holds(l.op, a, b);
+        } catch (err) {
+          // It is a slip only for what all the other conditions let through: which of them is asked first means nothing.
+          for (const _ of solve(body, env, used, at + 1)) throw err;
+          return;
+        }
+        if (!fits) return;
+        let next = env;
+        // Of two that are the same the one that says more counts for both.
+        if (l.op === '=') for (const [term, had, other] of [[l.a, a, b], [l.b, b, a]] as const) if (term.t === 'var' && term.name !== TODAY && term.name !== NOW && fuller(had, other) !== had && same(had, other)) next = new Map(next).set(term.name, fuller(had, other));
+        yield* solve(body, next, used, at + 1);
+        return;
+      }
       const [target, value] = a ? [l.b, a] : [l.a, b];
       if (l.op === '=' && value && target.t === 'var') yield* solve(body, new Map(env).set(target.name, value), used, at + 1);
       return;
@@ -637,11 +696,18 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
           if (!value) continue;
           if (l.fn === 'sum' && value.kind !== 'number') fail(`it sums ${JSON.stringify(value.text)}, which is no number`);
           if (value.kind === 'text') fail(`${l.fn} of ${JSON.stringify(value.text)}: words have no order`);
-          if (like && (like.kind !== value.kind || (value.kind === 'number' && unitOf(like as NumberValue, value) === null))) fail(`${l.fn} of ${like.text} and ${value.text}: these are of two kinds, so give each its own ${l.fn}`);
+          if (like && (like.kind !== value.kind || (value.kind === 'number' && unitOf(...inOneUnit(like as NumberValue, value)) === null))) fail(`${l.fn} of ${like.text} and ${value.text}: these are of two kinds, so give each its own ${l.fn}`);
           if (!like || (value.kind === 'number' && like.kind === 'number' && like.unit === undefined && (value.unit !== undefined || like.number === 0))) like = value;
           values.push(value);
         } else values.push(today);
         rested.push(...inner.used);
+      }
+      // Hours beside days: both in hours, where a number without a unit could be either.
+      const units = new Set(values.flatMap(value => value.kind === 'number' ? [value.unit] : []));
+      if (units.has(MINUTES) && units.has(DAYS)) {
+        if (values.some(value => value.kind === 'number' && value.unit === undefined && value.number !== 0)) fail(`${l.fn} of hours, of days and of numbers without a unit: give each its unit`);
+        if (l.fn === 'sum') for (const [i, value] of values.entries()) if (value.kind === 'number' && value.unit === DAYS) values[i] = numberValue(value.number * 1440, MINUTES);
+        if (like?.kind === 'number') like = numberValue(0, MINUTES);
       }
       const total = was ? was.total : l.fn === 'count' ? numberValue(values.length)
         : l.fn === 'sum' ? numberValue(values.reduce((n, value) => n + (value.kind === 'number' ? value.number : 0), 0), (like as NumberValue | undefined)?.unit)
@@ -719,19 +785,19 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
             const values = tuple.values.slice(0, -1);
             const key = values.map(value => value.key).join('|');
             const had = of.get(key);
-            const state: State = had ?? { starts: [], ends: [], mates: [] };
+            const state: State = had ?? { values, starts: [], ends: [], mates: [] };
             if (!had) {
               of.set(key, state);
               const loose = `${tuple.name}|${values.map(looseKey).join('|')}`;
-              const like = stateByAll.get(loose) ?? [];
+              const like = stateByAll.get(loose) ?? { full: [], open: [] };
               stateByAll.set(loose, like);
-              for (const mate of like) if (valuesOf(mate).every((value, i) => same(value, values[i]!))) { mate.mates.push(state); state.mates.push(mate); }
-              like.push(state);
-              const by = stateByFirst.get(tuple.name) ?? new Map<string, State[]>();
-              stateByFirst.set(tuple.name, by);
-              const first = values.length ? plainKey(values[0]!) : '';
-              const beside = by.get(first);
-              if (beside) beside.push(state); else by.set(first, [state]);
+              const open = values.some(value => (value.kind === 'day' && value.at === undefined) || (value.kind === 'number' && value.unit === undefined));
+              for (const mate of open ? [...like.full, ...like.open] : like.open) { step(); if (mate.values.every((value, i) => same(value, values[i]!))) { mate.mates.push(state); state.mates.push(mate); } }
+              (open ? like.open : like.full).push(state);
+              const list = stateLists.get(tuple.name) ?? [];
+              stateLists.set(tuple.name, list);
+              list.push(state);
+              indexes.get(list)?.forEach((index, i) => index && listed(index, state, i));
             }
             for (const one of [state, ...state.mates]) delete one.inOrder;
             state[tuple.rule!.head === 'ends' ? 'ends' : 'starts'].push(tuple);
@@ -757,7 +823,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
       faults.push({ page: own.find(({ text }) => text === why)?.page ?? '', line: why, fault: err.message });
     }
     spent += performance.now() - began;
-    if (withheld.has(group[0]!)) for (const name of group) { withhold(name, why); derivedTuples.delete(name); stateTuples.delete(name); }
+    if (withheld.has(group[0]!)) for (const name of group) { withhold(name, why); derivedTuples.delete(name); stateTuples.delete(name); stateLists.delete(name); }
   }
 
   const contradictions: Conclusions['contradictions'] = [];
@@ -778,7 +844,9 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
   }
   const reminders: Conclusions['reminders'] = [];
   const silent: Conclusions['silent'] = [];
-  for (const rule of rules.filter(one => one.head === 'rule' && told(one))) {
+  const reminding = rules.filter(one => one.head === 'rule' && told(one));
+  const [reminds, spilling] = [reminding.length > 0, reminding.some(rule => planned.has(rule) && timeOf(rule).spills)];
+  for (const rule of reminding) {
     const lost = atomsOf(rule.body).find(({ name }) => withheld.has(name));
     if (lost) silent.push({ rule, why: `${lost.name} is not worked out, because of a rule that cannot be used: ${withheld.get(lost.name)}` });
     if (lost || !planned.has(rule)) continue;
@@ -819,24 +887,28 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     later([...stateTuples.values()].flatMap(of => [...of.values()].flatMap(({ starts, ends }) => [...starts, ...ends].flatMap(({ values }) => { const on = values.at(-1)!; return on.kind === 'day' && on.at !== undefined ? [Math.ceil(on.at / MINUTE) * MINUTE] : []; })))));
   const leftOut = (own: Notes): LeftOut => ({ ...own, guesses, unreadable: rows.reduce((n, page) => n + page.faults.length, 0) + facts.faults.length, unreadRules: read.reduce((n, page) => n + page.faults.length, 0) });
   return {
-    at: now, until: minutely.size ? Math.min(steady, minute + MINUTE) : steady, remindersUntil: REMINDERS.some(name => minutely.has(name)) ? Math.min(steady, minute + MINUTE) : steady, reminders, silent, names,
+    at: now, until: minutely.size ? Math.min(steady, minute + MINUTE) : steady, remindersUntil: REMINDERS.some(name => minutely.has(name)) ? Math.min(steady, minute + MINUTE) : steady, reminders, silent, names, reminds, spilling,
     rules, faults, withheld, found, contradictions, abouts: new Map(aboutAll.map(about => [about.name, about])),
-    events: new Map([...events].map(([name, all]) => [name, all.length])),
+    events: new Map([...events].map(([name, all]) => [name, all.length])), happened: [...events.values()].flat(),
     hurried: hurried || faults.some(({ fault }) => fault === NOT_REACHED),
     leftOut: leftOut(notes),
     ask(text) {
-      const body = readQuery(text, zone, names);
+      const ofBody = (asked: string): string[] => readQuery(asked, zone, names).flatMap(ofLiteral).filter(name => !isWild(name));
+      const { body, now: become } = unified(readQuery(text, zone, names));
       for (const atom of atomsIn(body)) {
         if (withheld.has(atom.name)) fail(`${atom.name} is not worked out, because of a rule that cannot be used: ${withheld.get(atom.name)}`);
         checkAtom(atom);
       }
+      body.flatMap(termsOf).forEach(checkTerm);
       const shown = [...new Set(body.flatMap(l => l.l === 'agg' ? variables(l.a) : l.l === 'atom' && l.not ? [] : ofLiteral(l)))].filter(name => !isWild(name) && name !== TODAY && name !== NOW);
       const order = plan(body, new Set(), new Set());
+      // A name that stands for the same as another is answered too.
+      for (const name of new Set(ofBody(text))) if (!shown.includes(name) && shown.includes(become(name))) shown.push(name);
       start();
       notes = newNotes();
       const out = new Map<string, Tuple>();
       for (const { env, used } of solve(order, new Map(), [])) {
-        const values = shown.flatMap(name => env.get(name) ?? []);
+        const values = shown.flatMap(name => env.get(become(name)) ?? []);
         const key = values.map(value => value.key).join('|');
         if (!out.has(key)) out.set(key, { name: 'asked', values, uses: [...new Set(used)] });
         if (out.size > MAX_FOUND) slow();
@@ -860,7 +932,6 @@ function factEnd(day: number, zone: string): number {
   return end;
 }
 
-const valuesOf = ({ starts, ends }: State): Value[] => (starts[0] ?? ends[0])!.values.slice(0, -1);
 const dayOfTuple = (tuple: Tuple): DayValue => tuple.values.at(-1) as DayValue;
 /** How many of some tuples in order are on a day before `day`. */
 function before(tuples: readonly Tuple[], day: number): number {

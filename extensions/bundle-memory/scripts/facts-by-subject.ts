@@ -123,18 +123,23 @@ if (import.meta.main) {
   // Once: a page that was there and was taken out stays out.
   const git = (...args: string[]) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
   const guides = flags.includes('--rules') ? guidePages(hostPageType(parseDeclaredConceptTypes(plan)))
-    .filter(({ id }) => !existsSync(file(id)) && git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`).stdout?.trim() === '') : [];
+    .filter(({ id }) => {
+      if (existsSync(file(id))) return false;
+      const { status, stdout } = git('log', '-1', '--format=%H', 'HEAD', '--', `${id}.md`);
+      if (status !== 0) console.warn(`${id} is not added: git does not say whether it was there before`);
+      return status === 0 && stdout.trim() === '';
+    }) : [];
   if (guides.length) console.log(`pages on how facts and rules are used, to be added: ${guides.map(({ id }) => id).join(', ')}`);
   if (flags.includes('--write')) {
     for (const { id, text } of guides) {
       mkdirSync(dirname(file(id)), { recursive: true });
       writeFileSync(file(id), text);
-      // So that "git commit -am" takes the new files as it takes the changed ones.
-      git('add', '--', `${id}.md`);
     }
     mkdirSync(folder, { recursive: true });
     // Every row is on its new page before the old one goes.
     for (const { id, text } of writes) writeFileSync(file(id), text);
+    // So that "git commit -am" takes the new files as it takes the changed ones.
+    for (const { id } of [...guides, ...writes]) git('add', '--', `${id}.md`);
     for (const id of gone) unlinkSync(file(id));
     if (plan !== planned) writeFileSync(file('meta/extraction-plan'), plan);
     console.log('written; look at it with git diff HEAD, and have the owner of the memory commit it before the agent starts (where the memory takes only proposals, its commit hook refuses anybody else)');

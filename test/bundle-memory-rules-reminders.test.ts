@@ -33,7 +33,7 @@ const QUIET = '| reminders | quiet hours | 22:00-08:00 | 2026-12-01 | | said Ola
 /** One look, and the state after all that is due was told. */
 const step = (facts: Facts, state: ReminderState | null, time: string) => {
   const look = lookAt(facts, state, at(time));
-  const lines = dueLines(look.due, at(time), ZONE);
+  const lines = dueLines(look.due, at(time), ZONE, quietHours(facts, at(time)).hours);
   return { lines: [lines.now, lines.late && `LATE\n${lines.late}`].filter(Boolean).join('\n'), state: told(look.state, look, at(time)), next: new Date(look.next).toISOString(), broken: look.broken };
 };
 
@@ -67,12 +67,14 @@ describe('when a reminder is told', () => {
     expect(evening.lines).toBe('');
     const night = step(facts, evening.state, '2027-01-02T05:00:10');
     expect([night.lines, night.next]).toEqual(['- 05:00: train', new Date(at('2027-01-02T08:00')).toISOString()]);
-    expect(step(facts, night.state, '2027-01-02T08:00:10').lines).toBe('LATE\n- 2027-01-01 23:00: tea');
+    expect(step(facts, night.state, '2027-01-02T08:00:10').lines).toBe('- 2027-01-01 23:00 (waited for the end of the quiet hours): tea');
+    expect(step(facts, night.state, '2027-01-02T10:00').lines).toBe('LATE\n- 2027-01-01 23:00 (waited for the end of the quiet hours): tea');
   });
   test('quiet hours are read in any words, and what is none is said once', () => {
     const quiet = (value: string) => day(DAILY, [`| reminders | quiet hours | ${value} | 2026-12-01 | | said Ola |`]);
     for (const [words, from, to] of [['22:00-24:00', 1320, 0], ['22-8', 1320, 480], ['22:00 to 08:00', 1320, 480], ['10pm-8am', 1320, 480], ['з 22.30 до 08:00', 1350, 480]] as const) expect(quietHours(quiet(words), at('2027-01-01T12:00'))).toEqual({ hours: { from, to } });
     expect(quietHours(quiet('none'), at('2027-01-01T12:00'))).toEqual({ hours: null });
+    for (const words of ['not before 8, not after 22', '22:00-08:00, at weekends 9:00', 'after 22', '2 times, 3 hours']) expect(quietHours(quiet(words), at('2027-01-01T12:00'))).toEqual({ hours: null, unread: words });
     const first = step(quiet('at night'), null, '2027-01-01T12:00');
     expect(first.broken).toEqual([expect.objectContaining({ text: expect.stringContaining('"at night"') })]);
     expect(step(quiet('at night'), first.state, '2027-01-01T12:01').broken).toEqual([]);
@@ -90,7 +92,7 @@ describe('when a reminder is told', () => {
     const rule = 'remind("tea") on time(today, 23:00) :- takes(_).';
     const evening = step(day(rule, [QUIET]), step(day(rule, [QUIET]), null, '2027-01-01T22:00').state, '2027-01-01T23:00:10');
     const morning = step(day(rule.replace('tea', 'green tea'), [QUIET]), evening.state, '2027-01-02T08:00:10');
-    expect(morning.lines).toBe('LATE\n- 2027-01-01 23:00: green tea');
+    expect(morning.lines).toBe('- 2027-01-01 23:00 (waited for the end of the quiet hours): green tea');
     expect(step(day(rule.replace('tea', 'green tea'), [QUIET]), morning.state, '2027-01-02T08:01').lines).toBe('');
   });
   test('one that waited and no longer follows is dropped', () => {
@@ -106,6 +108,25 @@ describe('when a reminder is told', () => {
     expect(second.broken).toEqual([]);
     expect(step(bad, step(day(), second.state, '2027-01-01T09:02').state, '2027-01-01T09:03').broken).toHaveLength(1);
   });
+  test('quiet hours that cannot be read are said also on a day without a reminder', () => {
+    const facts = day('remind("tea") on time(today, 09:00) :- takes(_), weekday(today) = "Monday".', ['| reminders | quiet hours | at night | 2026-12-01 | | said Ola |']);
+    expect(step(facts, null, '2027-01-01T12:00').broken).toHaveLength(1);
+  });
+  test('a rule whose reminder spills over midnight on some days only is asked about the day before all the same', () => {
+    const facts = day('remind("check") on time(today, 22:00) + 4h :- ran(_) on today.', [], [TAKES, '| ran | Ola | | | 2027-01-01 | | said Ola |']);
+    const before = step(facts, null, '2027-01-02T01:00');
+    expect(before.next).toBe(new Date(at('2027-01-02T02:00')).toISOString());
+    expect(step(facts, before.state, '2027-01-02T02:00:05').lines).toBe('- 02:00: check');
+  });
+  test('what waits is not dropped because the rules took too long', () => {
+    const many = Array.from({ length: 500 }, (_, i) => `| called | C${i} | | | 2026-12-10 | | seen |`);
+    const tea = 'remind("tea") on time(today, 23:00) :- takes(_).';
+    const evening = step(day(tea, [QUIET]), step(day(tea, [QUIET]), null, '2027-01-01T22:00').state, '2027-01-01T23:00:10');
+    const slow = day(`${tea}\npairs(A, B) :- called(A), called(B), called(C), A != B, B != C.\nremind("x", A) on time(today, 09:00) :- pairs(A, _).`, [QUIET], [TAKES, ...many]);
+    const soon = step(slow, evening.state, '2027-01-01T23:30');
+    expect(soon.state.waiting).toHaveLength(1);
+    expect(step(slow, soon.state, '2027-01-02T08:00:10').lines).toContain('tea');
+  }, 30_000);
   test('without rules there is nothing to look for', () => {
     const none = { ...day(), rules: [] };
     expect(lookAt(none, null, at('2027-01-01T09:00'))).toMatchObject({ due: [], broken: [], next: Infinity });
@@ -190,6 +211,19 @@ describe('the clock over a bundle', () => {
     own.stop();
     expect(host.asks).toBe(1);
     expect(own.take()).toMatchObject({ late: '- 20:00: take, vitamin' });
+  });
+  test('word of a broken rule that never got into the conversation is told again too', async () => {
+    const { root } = bundle({ ...files, 'notes/rules/main': rulesText('Main', 'remind("take", T) on time(today, 08:00) :- taks(T).') });
+    const { host, own } = clock(root, '2027-01-01T12:00');
+    expect(own.take()).toMatchObject({ due: '', broken: expect.stringContaining('taks') });
+    expect(own.take()).toBeNull();
+    host.message = 'none';
+    host.time = at('2027-01-01T12:03');
+    own.start();
+    await Bun.sleep(1300);
+    own.stop();
+    expect(host.asks).toBe(1);
+    expect(own.take()).toMatchObject({ broken: expect.stringContaining('taks') });
   });
   test('memory--rules answers from the commit, is there with the option alone, and a search leaves pages of rules out', async () => {
     const { root, write } = bundle(files);

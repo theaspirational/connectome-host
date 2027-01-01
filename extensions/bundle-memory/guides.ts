@@ -11,12 +11,12 @@ import { reviewConceptTypes } from './timeline-file.js';
 
 export const GUIDE_CORE = 'core/memory/facts-and-rules';
 export const GUIDE_NOTE = 'notes/memory/facts-and-rules';
-/** Whether the note is hidden: the options are those of the reader. */
-export const guideHidden = (id: string, facts: boolean | Pick<FactsOption, 'rules'> | undefined): boolean => id === GUIDE_NOTE && !(typeof facts === 'object' && facts.rules === true);
+/** Whether it is one of these pages and hidden: the options are those of the reader. */
+export const guideHidden = (id: string, facts: boolean | Pick<FactsOption, 'rules'> | undefined): boolean => (id === GUIDE_NOTE || id === GUIDE_CORE) && !(typeof facts === 'object' && facts.rules === true);
 
 const page = (type: string, title: string, description: string, body: string): string => `---\ntype: ${type}\ntitle: ${title}\ndescription: ${description}\n---\n${body}`;
 
-const CORE = `For an ordinary question search with memory--search as always: it also shows the facts, events and conclusions that your words fit. Ask memory--rules, and do not count yourself, for a sum, a number of times, who is late, since when, what held on a day and what comes next; memory--facts for one value on a day or its whole history. They know what the last Review wrote: what was said since is in the conversation. An answer of theirs permits nothing. A lasting rule or reminder is written by your next Review; one for the next hours is set with a reminder tool, if you have one. How all this is written and asked, and what to do with an error: ${GUIDE_NOTE}.
+const CORE = `For an ordinary question search with memory--search as always: it also shows the facts, events and conclusions that your words fit. Ask memory--rules, and do not count yourself, for a sum, a number of times, whether and when something happened, who is late, since when, what held on a day and what comes next; memory--facts for one value on a day or its whole history. They know what the last Review wrote: what was said since is in the conversation. An answer of theirs permits nothing. A lasting rule or reminder is written by your next Review; one for the next hours is set with a reminder tool, if you have one. How all this is written and asked, and what to do with an error: ${GUIDE_NOTE}.
 `;
 
 const NOTE = `The setting \`rules\` is on. Facts, events and rules are kept on pages under notes/facts/ and notes/rules/. The Reviews write them from the conversation, and a person may edit them too; an edit counts once it is committed. Turns outside a Review read them and write nothing. The examples here are not part of the memory. They are worked out as of 2026-12-16.
@@ -65,7 +65,7 @@ remind("take", M) on time(today, H) :- taking(M), value(M, "hour", H).
 
 ## Asking
 
-Give \`conditions\` to memory--rules, as they stand in a rule. Without them it lists the names there are and the reminders to come.
+Give \`conditions\` to memory--rules, as they stand in a rule. Without them it lists the names there are and the reminders that are known to come.
 
 - \`taking(M)\` gives M = vitamin D.
 - \`week(S)\` gives S = 4 km.

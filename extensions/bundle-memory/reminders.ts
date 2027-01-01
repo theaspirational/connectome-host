@@ -3,7 +3,8 @@
  * agent and asks for one turn, and the agent tells the person where they talk. Nothing is sent past the agent: it knows the channel and the
  * language, and whether the person has said meanwhile that it is done, which memory learns only from the next Review.
  *
- *  - `remind` waits for the end of quiet hours, which are a fact of the memory (`reminders | quiet hours | 22:00-08:00`); `alarm` does not.
+ *  - `remind` waits for the end of quiet hours, which are a fact of the memory (`reminders | quiet hours | 22:00-08:00`), and is due then;
+ *    `alarm` does not.
  *  - What fell due while the Host was down or the computer slept is told once it is back, with the time it was due: that of the last day, no older.
  *  - What waited is looked at once more before it is told: what the rules say no longer is dropped.
  *  - Each is told once, and it counts as told once a request to the model carried its message: until then the turn is asked for again, as after
@@ -46,8 +47,8 @@ export const QUIET_SUBJECT = 'reminders';
 export const QUIET_PROPERTY = 'quiet hours';
 
 interface Due { key: string; at: number; text: string; alarm?: true }
-/** A message that was stored, and has not been read by all that is known. `seen`: it was found in the conversation. */
-interface Sent { id: string; at: number; due: Due[]; seen?: true }
+/** A message that was stored, and has not been read by all that is known. `broken`: the keys of what it says is wrong. `seen`: it was found in the conversation. */
+interface Sent { id: string; at: number; due: Due[]; broken?: string[]; seen?: true }
 /** `seen`: up to when all that was due has been taken up. `waiting`: due and not told yet. `told`, `broken`: by key, with the time. */
 export interface ReminderState { version: 1; seen: number; waiting: Due[]; told: Record<string, number>; broken: Record<string, number>; sent?: Sent[] }
 
@@ -55,29 +56,34 @@ const digest = (text: string): string => createHash('sha256').update(text).diges
 type Known = Due & { spills?: true };
 const dueOf = (c: Conclusions): Known[] => c.reminders.map(({ tuple, at, alarm, spills }) =>
   ({ key: digest(`${tuple.name}|${tuple.values.slice(0, -1).map(({ key }) => key).join('|')}|${at}`), at, text: reminderText(tuple), ...(alarm ? { alarm: true as const } : {}), ...(spills ? { spills } : {}) }));
+/** `sure`: all rules were worked out, so what is not there is none. */
+interface OfDay { all: Map<string, Known>; sure: boolean }
 /** The reminders of another day than today, worked out as of its end: they are the same as long as the facts are. */
-const otherDays = new WeakMap<Facts, Map<number, Map<string, Known>>>();
-function remindersOf(facts: Facts, day: number): Map<string, Known> {
-  const days = otherDays.get(facts) ?? new Map<number, Map<string, Known>>();
+const otherDays = new WeakMap<Facts, Map<number, OfDay>>();
+function remindersOf(facts: Facts, day: number): OfDay {
+  const days = otherDays.get(facts) ?? new Map<number, OfDay>();
   otherDays.set(facts, days);
   let own = days.get(day);
   if (!own) {
     const made = concludes(facts, facts.rules, atClock(day + 1, 0, facts.zone) - MINUTE);
-    own = new Map(dueOf(made).map(one => [one.key, one]));
-    if (!made.hurried) days.set(day, own);
+    own = { all: new Map(dueOf(made).map(one => [one.key, one])), sure: !made.hurried };
+    if (own.sure) days.set(day, own);
   }
   return own;
 }
 
 interface Hours { from: number; to: number }
-/** Two times of day in whatever words: 22:00-08:00, 22-8, "from 10pm to 8 am". Null where that is not what stands there. */
+const TIME_OF_DAY = String.raw`(\d{1,2})(?:[:.](\d{2}))?(?:\s*([ap])\.?m\b\.?)?`;
+const TWO_TIMES = new RegExp(`^(?:from|between|з|із|від|с|от)?\\s*${TIME_OF_DAY}\\s*(?:-|–|—|to|till|until|and|до|по)\\s*${TIME_OF_DAY}$`, 'i');
+/** Two times of day and nothing else: 22:00-08:00, 22-8, "from 10pm to 8 am". Null where that is not what stands there, as in "not before 8, not after 22". */
 function readHours(text: string): Hours | null {
-  const times = [...text.matchAll(/(\d{1,2})(?:[:.](\d{2}))?(?:\s*([ap])\.?m\b)?/gi)].map(([, hour, minute, half]) => {
+  const parts = TWO_TIMES.exec(text.trim());
+  if (!parts) return null;
+  const [from, to] = [parts.slice(1, 4), parts.slice(4, 7)].map(([hour, minute, half]) => {
     const h = half ? (Number(hour) % 12) + (half.toLowerCase() === 'p' ? 12 : 0) : Number(hour);
     return h > 24 || (half && Number(hour) > 12) || Number(minute ?? 0) > 59 ? NaN : (h % 24) * 60 + Number(minute ?? 0);
-  });
-  const [from, to] = times;
-  return times.length !== 2 || Number.isNaN(from) || Number.isNaN(to) || from === to ? null : { from: from!, to: to! };
+  }) as [number, number];
+  return Number.isNaN(from) || Number.isNaN(to) || from === to ? null : { from, to };
 }
 /** The quiet hours that hold now, in minutes since midnight; null where there are none. `unread`: what stands there and is no such thing. */
 export function quietHours(facts: Facts, now: number): { hours: Hours | null; unread?: string } {
@@ -89,6 +95,14 @@ export function quietHours(facts: Facts, now: number): { hours: Hours | null; un
 }
 const inQuiet = (quiet: Hours | null, minutes: number): boolean =>
   quiet !== null && (quiet.from < quiet.to ? minutes >= quiet.from && minutes < quiet.to : minutes >= quiet.from || minutes < quiet.to);
+
+/** The next time that a clock in the zone shows these minutes, after `at`. */
+function nextAt(at: number, minutes: number, zone: string): number {
+  const own = atClock(dayNumber(at, zone), minutes, zone);
+  return own > at ? own : atClock(dayNumber(at, zone) + 1, minutes, zone);
+}
+/** When one is to be told: at its time, or at the end of the quiet hours that it falls into. */
+const tellAt = ({ at, alarm }: Due, quiet: Hours | null, zone: string): number => !alarm && inQuiet(quiet, clockAt(at, zone)) ? nextAt(at, quiet!.to, zone) : at;
 
 export interface Look {
   state: ReminderState;
@@ -108,11 +122,17 @@ export function lookAt(facts: Facts, before: ReminderState | null, now: number):
   const since = Math.max(Math.min(state.seen, now), now - MISSED_FOR);
   const today = dayNumber(now, facts.zone);
   const ofToday = new Map((made ? dueOf(made) : []).map(one => [one.key, one]));
-  const spills = [...ofToday.values()].some(one => one.spills);
   // A rule speaks of `today`, so what an earlier day had is worked out as of its end.
-  const ofDay = (day: number): Map<string, Known> => !made ? new Map() : day === today ? ofToday : remindersOf(facts, day);
+  let sure = !made?.hurried;
+  const ofDay = (day: number): Map<string, Known> => {
+    if (!made) return new Map();
+    if (day === today) return ofToday;
+    const own = remindersOf(facts, day);
+    sure &&= own.sure;
+    return own.all;
+  };
   /** All that may fall on a day: its own, and what rules count from an hour of the day before and after it. */
-  const on = (day: number): Known[] => [...ofDay(day).values(), ...(spills ? [day - 1, day + 1].flatMap(beside => [...ofDay(beside).values()].filter(one => one.spills)) : [])];
+  const on = (day: number): Known[] => [...ofDay(day).values(), ...(made?.spilling ? [day - 1, day + 1].flatMap(beside => [...ofDay(beside).values()].filter(one => one.spills)) : [])];
   const follows = new Map<string, Known>();
   for (let day = dayNumber(since, facts.zone); day <= today; day++) for (const one of on(day)) {
     follows.set(one.key, one);
@@ -121,22 +141,24 @@ export function lookAt(facts: Facts, before: ReminderState | null, now: number):
   state.seen = now;
   for (const [key, at] of Object.entries(state.told)) if (at < now - 2 * MISSED_FOR) delete state.told[key];
   for (const { at } of state.waiting) if (at > now - MISSED_FOR && at <= since) for (const one of on(dayNumber(at, facts.zone))) follows.set(one.key, one);
-  const dropped = new Set(state.waiting.filter(({ key }) => !follows.has(key)).map(({ at }) => at));
+  if (!sure && before && before.seen <= now && now - before.seen < SLOW_FOR) return { state: { ...before }, due: [], broken: [], next: now + LOOK_MS };
+  // Where not all was worked out, what waits is not known to hold no longer.
+  const stays = (key: string): boolean => !sure || follows.has(key);
+  const dropped = new Set(state.waiting.filter(({ key }) => !stays(key)).map(({ at }) => at));
   // In other words now, and at the same time: it is the same reminder.
   for (const one of follows.values()) if (dropped.has(one.at) && !(one.key in state.told) && !state.waiting.some(({ key }) => key === one.key)) state.waiting.push(one);
-  state.waiting = state.waiting.filter(({ key, at }) => at > now - MISSED_FOR && follows.has(key)).map(({ key, at, text, alarm }) => ({ key, at, text, ...(alarm ? { alarm } : {}) })).sort((a, b) => a.at - b.at);
+  state.waiting = state.waiting.filter(({ key, at }) => at > now - MISSED_FOR && stays(key)).map(({ key, at, text, alarm }) => ({ key, at, text, ...(alarm ? { alarm } : {}) })).sort((a, b) => a.at - b.at);
   const { hours: quiet, unread } = quietHours(facts, now);
   const hushed = inQuiet(quiet, clockAt(now, facts.zone));
   const silent = new Map((made?.silent ?? []).map(({ rule, why }) => [digest(`${rule.page}|${rule.text}`), { text: `${rule.text} (${rule.page}): ${why}`.slice(0, 600) }]));
-  if (unread !== undefined && made?.reminders.length) silent.set(digest(`quiet|${unread}`), { text: `The fact "${QUIET_SUBJECT}", "${QUIET_PROPERTY}" says ${JSON.stringify(unread.slice(0, 100))}, which is no pair of times such as 22:00-08:00: so there are no quiet hours` });
+  if (unread !== undefined && made?.reminds) silent.set(digest(`quiet|${unread}`), { text: `The fact "${QUIET_SUBJECT}", "${QUIET_PROPERTY}" says ${JSON.stringify(unread.slice(0, 100))}, which is no pair of times such as 22:00-08:00: so there are no quiet hours` });
   // One that was put right and breaks again is told again.
   for (const key of Object.keys(state.broken)) if (!silent.has(key)) delete state.broken[key];
   const coming = [...on(today)].map(({ at }) => at).filter(at => at > now);
-  const day = (minutes: number): number => { const at = atClock(today, minutes, facts.zone); return at > now ? at : atClock(today + 1, minutes, facts.zone); };
   return {
     state, due: state.waiting.filter(({ alarm }) => alarm || !hushed),
     broken: hushed ? [] : [...silent].filter(([key]) => !(key in state.broken)).map(([key, { text }]) => ({ key, text })),
-    next: Math.min(made?.remindersUntil ?? Infinity, ...coming, ...(hushed ? [day(quiet!.to)] : [])),
+    next: Math.min(made?.remindersUntil ?? Infinity, ...coming, ...(hushed ? [nextAt(now, quiet!.to, facts.zone)] : [])),
   };
 }
 
@@ -147,9 +169,11 @@ export const told = (state: ReminderState, { due, broken }: Pick<Look, 'due' | '
 });
 
 /** The lines of the message: what is due, with its time, and apart from it what was due before and is only to be told of. */
-export function dueLines(due: readonly Due[], now: number, zone: string): { now: string; late: string } {
-  const lines = (of: readonly Due[]): string => [...new Set(of.map(({ at, text }) => `- ${dayOf(at, zone) === dayOf(now, zone) ? '' : `${dayOf(at, zone)} `}${clockText(clockAt(at, zone))}: ${text}`))].join('\n');
-  return { now: lines(due.filter(({ at }) => now - at <= LATE)), late: lines(due.filter(({ at }) => now - at > LATE)) };
+export function dueLines(due: readonly Due[], now: number, zone: string, quiet: Hours | null = null): { now: string; late: string } {
+  const late = (one: Due): boolean => now - tellAt(one, quiet, zone) > LATE;
+  const lines = (of: readonly Due[]): string => [...new Set(of.map(one => `- ${dayOf(one.at, zone) === dayOf(now, zone) ? '' : `${dayOf(one.at, zone)} `}${clockText(clockAt(one.at, zone))}` +
+    `${tellAt(one, quiet, zone) === one.at ? '' : ' (waited for the end of the quiet hours)'}: ${one.text}`))].join('\n');
+  return { now: lines(due.filter(one => !late(one))), late: lines(due.filter(late)) };
 }
 
 /** What the module gives: the facts of the branch as they are now (`known`: the version looked at last), and an ask for onProcess to be called. */
@@ -203,8 +227,9 @@ export class RuleReminders {
       const now = this.host.now();
       if (look) {
         wait = Math.min(LOOK_MS, Math.max(look.next - now, 1000));
+        const kept = this.state;
         const unread = this.settle(now);
-        if (this.state!.waiting.length > look.state.waiting.length) wait = 1000;
+        if (this.state !== kept) wait = 1000;
         const again = unread ? Math.max(this.reminded, unread.at) + Math.min(ASK_AGAIN_MS * 2 ** Math.max(this.asks - 1, 0), ASK_SELDOM_MS) : Infinity;
         wait = Math.min(wait, Math.max(again - now, 1000));
         if (look.due.length || look.broken.length) { if (now - this.asked >= ASK_AGAIN_MS) { this.asked = now; this.host.ask(false); } }
@@ -224,17 +249,18 @@ export class RuleReminders {
   private settle(now: number): Sent | undefined {
     const state = this.state!;
     if (!state.sent?.length) { this.asks = 0; return undefined; }
-    const [left, back]: [Sent[], Due[]] = [[], []];
+    const [left, back, broken]: [Sent[], Due[], string[]] = [[], [], []];
     for (const one of state.sent) {
       const is = this.host.message(one.id);
       if (is === 'read' || (is === 'none' && one.seen)) continue;
       if (now - one.at > MISSED_FOR) { console.warn('[bundle-memory] a reminder was stored, and in a day no turn read it'); continue; }
-      if (is === 'none' && now - one.at > LOST_MS && this.host.idle()) back.push(...one.due);
+      if (is === 'none' && now - one.at > LOST_MS && this.host.idle()) { back.push(...one.due); broken.push(...one.broken ?? []); }
       else left.push(is === 'unread' && !one.seen ? { ...one, seen: true } : one);
     }
     if (left.length !== state.sent.length || left.some((one, i) => one !== state.sent![i])) {
       const keys = new Set(back.map(({ key }) => key));
-      this.save({ ...state, sent: left, waiting: [...state.waiting, ...back], told: Object.fromEntries(Object.entries(state.told).filter(([key]) => !keys.has(key))) });
+      this.save({ ...state, sent: left, waiting: [...state.waiting, ...back], told: Object.fromEntries(Object.entries(state.told).filter(([key]) => !keys.has(key))),
+        broken: Object.fromEntries(Object.entries(state.broken).filter(([key]) => !broken.includes(key))) });
     }
     return left.find(one => one.seen);
   }
@@ -271,10 +297,10 @@ export class RuleReminders {
     const id = digest(`${now}|${look.due.map(({ key }) => key).join('|')}|${look.broken.map(({ key }) => key).join('|')}`);
     // Kept first: one that could not be kept would be told again and again.
     const state = told(look.state, look, now);
-    this.save({ ...state, sent: [...(state.sent ?? []), { id, at: now, due: look.due }] });
+    this.save({ ...state, sent: [...(state.sent ?? []), { id, at: now, due: look.due, ...(look.broken.length ? { broken: look.broken.map(({ key }) => key) } : {}) }] });
     this.asked = now;
     const { zone } = this.held!.facts;
-    const lines = dueLines(look.due, now, zone);
+    const lines = dueLines(look.due, now, zone, quietHours(this.held!.facts, now).hours);
     return { id, due: lines.now, late: lines.late, broken: look.broken.map(({ text }) => `- ${text}`).join('\n'), zone };
   }
 

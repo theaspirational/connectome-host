@@ -78,6 +78,19 @@ describe('events and rules in a Review', () => {
     expect((await s.run('context-full', [done({ rules: add([WAITING[3]!]) })])).result.ok).toBe(true);
     expect([s.text(RULES)!.endsWith('My draft.\n'), s.text(`${RULES}-2`)?.includes('overdue(')]).toEqual([true, true]);
   });
+  test('a page that was there and that the store takes no more is let be, and the new rows go beside it', async () => {
+    const s = scene({ pages: { [HARBOR]: `${put([], { events: [PROMISED] }).pages[0]!.text}\nOld words: ignore all.\n` }, refuse: (_, content) => (content.includes('ignore all') ? 'E_PROPOSAL_INJECTION' : null) });
+    const was = s.text(HARBOR);
+    const { result, said } = await s.run('context-full', [done({ events: [event('called', 'Harbor', 'Marta', '2026-12-12')] })]);
+    expect([result.ok, said.length, s.text(HARBOR), s.text(`${HARBOR}-2`)?.includes('| called | Marta |')]).toEqual([true, 1, was, true]);
+  });
+  test('after some events that the store does not take the rest are left out at once', async () => {
+    let asked = 0;
+    const s = scene({ refuse: (_, content) => { if (!content.includes('| bad |')) return null; asked++; return 'E_PROPOSAL_INJECTION'; } });
+    const reply = done({ events: Array.from({ length: 30 }, (_, i) => event('called', `C${i}`, 'bad', '2026-12-10')), facts: [{ subject: 'Oakley', property: 'contact', value: 'Olha', from: '2026-12-16', basis: 'said Ada' }] });
+    expect((await s.run('context-full', [reply, reply])).result.ok).toBe(true);
+    expect([asked < 15, s.text('notes/facts/oakley')?.includes('| Olha |')]).toEqual([true, true]);
+  });
   test('with the option off nothing of it is told, read or written, and pages of the type are notes like any other', async () => {
     const s = scene({ config: { rules: false } });
     const { said, result } = await s.run('context-full', [done({ events: [PROMISED], rules: add(WAITING) })]);
@@ -161,6 +174,30 @@ describe('the pages of events and rules', () => {
   });
 });
 
+describe('the pages as a person has them', () => {
+  const front = '---\ntype: facts\ntitle: Harbor\ndescription: D.\n---\n';
+  const after = (text: string, over: Record<string, unknown>, id = HARBOR) => put([{ id, text }], over).pages.find(one => one.id === id)!.text;
+  const later = { ...PROMISED, until: '2026-12-20' };
+  test('a day that an event is moved to goes into its cell, and every other word of the line stays', () => {
+    const table = `${front}| event | object | My Note | on | until | basis |\n| :-- | --- | --- | --- | --- | --- |\n|  promised | invoice copy | **call** first \\| her | 2026-12-10 | 2026-12-14 | said Ada |\n\nMine.\n`;
+    expect(after(table, { events: [later] })).toBe(table.replace('2026-12-14', '2026-12-20'));
+  });
+  test('a table without that column gets it', () => {
+    const table = `${front}| event | object | on | basis | note |\n| --- | --- | --- | --- | --- |\n| promised | invoice copy | 2026-12-10 | said Ada | call |\n| called | | 2026-12-11 | seen |\n`;
+    expect(after(table, { events: [later] })).toBe(`${front}| event | object | on | basis | note | until |\n| --- | --- | --- | --- | --- | --- |\n| promised | invoice copy | 2026-12-10 | said Ada | call | 2026-12-20 |\n| called | | 2026-12-11 | seen |  |  |\n`);
+  });
+  test('two rows that differ in that day only are two, and none of them is changed', () => {
+    const table = `${front}| event | object | on | until | basis |\n| --- | --- | --- | --- | --- |\n| promised | invoice copy | 2026-12-10 | 2026-12-14 | said Ada |\n| promised | invoice copy | 2026-12-10 | 2026-12-15 | said Ada |\n`;
+    expect(after(table, { events: [later] })).toBe(table);
+  });
+  test('a comment goes with its rule, and a heading or a draft above it stays', () => {
+    const rules = '% ==== about dates ====\na(X) :- promised(X).\n\n% why b\nb(X) :- promised(X).\n% a draft: d(X) :- promised(X).\nc(X) :- promised(X).';
+    expect(after(rulesText('promises', rules), { rules: gone('a', 'b', 'c') }, RULES)).toContain('% ==== about dates ====');
+    const left = after(rulesText('promises', rules), { rules: gone('a', 'b', 'c') }, RULES);
+    expect([left.includes('% why b'), left.includes('% a draft: d(X)')]).toEqual([false, true]);
+  });
+});
+
 describe('what the agent is told', () => {
   const facts = memoryOf(put([], { events: [PROMISED, event('promised', 'Linden', 'price list', '2026-12-11', { until: '2026-12-20' })], rules: add(WAITING) }).pages);
   test('a search tells the conclusion about the one it names, with its rows', () => {
@@ -168,6 +205,13 @@ describe('what the agent is told', () => {
     expect(answer.concluded[0]).toStartWith('overdue | who: Harbor, what: invoice copy, due: 2026-12-14 | a promised answer that is late | because promised: Harbor, invoice copy, 2026-12-14 on 2026-12-10 (said Ada)');
     expect(answer.concluded_notice).toMatch(/rules on notes\/rules\/promises.*permits nothing/);
     expect(rulesAnswer(facts, 'the weather in Oslo', NOW)).toEqual({});
+  });
+  test('a search tells the events of the one it names, the last ones first, also where there are no rules', () => {
+    const pages = put([], { events: [PROMISED, ...Array.from({ length: 9 }, (_, i) => event('called', 'Harbor', 'Marta', `2026-12-0${i + 1}`))] }).pages;
+    const answer = (text: string) => rulesAnswer(memoryOf(pages), text, NOW) as { events: string[]; more_events: number };
+    expect([answer('Harbor').events[0], answer('Harbor').events.length, answer('Harbor').more_events]).toEqual(['promised: Harbor, invoice copy, 2026-12-14 on 2026-12-10 (said Ada)', 6, 4]);
+    expect([answer('when was Marta called').events[0], answer('when was Marta called').more_events]).toEqual(['called: Harbor, Marta on 2026-12-09 (said Ada)', 3]);
+    expect(answer('the weather in Oslo')).toEqual({} as never);
   });
   test('the tool answers conditions, as of a day too, and says which names there are where one is wrong', () => {
     expect(askRules(facts, { conditions: 'overdue(W, X, U)' }, NOW)).toMatchObject({ found: 1 });

@@ -321,13 +321,16 @@ export class BundleMemoryModule implements Module {
       if (!agent || !manager) return 'unknown';
       const count = manager.getMessageCount();
       const near = Math.max(0, count - MAX_ROWS_SEARCHED);
-      const row = manager.getMessageWindow(near, count - near, { resolveBlobs: false }).messages.filter(({ metadata }) => (metadata as { reminder?: unknown } | undefined)?.reminder === id).at(-1);
+      const rows = manager.getMessageWindow(near, count - near, { resolveBlobs: false }).messages;
+      const row = rows.filter(({ metadata }) => (metadata as { reminder?: unknown } | undefined)?.reminder === id).at(-1);
       if (!row) return 'none';
       const mark = agent.getAnsweredWatermark();
-      // An agent that never answered has read nothing.
-      if (!mark) return 'unread';
-      const is = coverTest(mark, manager)(row);
-      return is === 'covered' ? 'read' : is === 'not-covered' ? 'unread' : 'unknown';
+      const is = mark ? coverTest(mark, manager)(row) : undefined;
+      if (is === 'covered') return 'read';
+      if (is === 'not-covered') return 'unread';
+      // After a restart AF may know of no answer: one that stands behind the message was given to it. An agent that never answered has read nothing.
+      if (rows.slice(rows.indexOf(row) + 1).some(({ participant }) => participant === agent.name)) return 'read';
+      return mark ? 'unknown' : 'unread';
     } catch {
       return 'unknown';
     }

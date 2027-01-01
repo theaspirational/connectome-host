@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test';
 import { concludes } from '../extensions/bundle-memory/rules.js';
 import { askRules, rulesAnswer } from '../extensions/bundle-memory/rules-read.js';
-import { mendRules, parseGivenRules, writeRules, type GivenRules } from '../extensions/bundle-memory/rules-write.js';
+import { mendRules, parseGivenRules, withoutGiven, writeRules, type GivenRules } from '../extensions/bundle-memory/rules-write.js';
 import { memoryOf, rulesText, world, type Pages } from './fixtures/rules-memory.js';
 
 const NOW = Date.parse('2026-12-16T12:00Z');
@@ -182,5 +182,53 @@ describe('what the second review found', () => {
   test('words about a name are no rule that gives it', () => {
     expect(mended({ rules: change(['about answered(who): "an answer came".', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([expect.stringContaining('expects answered.')]);
     expect(mended({ rules: change(['about answered(who): "an answer came".', 'expects answered.', 'silent(W) :- promised(W), not answered(W).']) }, world(PROMISED, '')).faults).toEqual([]);
+  });
+});
+
+describe('what the third look found', () => {
+  const found = (events: string[], rules: string, facts: string[] = [], names = '') => { const c = work(world(events, rules, facts, names)); return { faults: c.faults.map(({ fault }) => fault), all: (name: string) => said(c, name), c }; };
+  test('"D = E" makes two variables one, in whatever order the conditions stand', () => {
+    const rows = [row('gave', 'Ann', '', '', '2026-12-10'), row('took', 'Ann', '', '', '2026-12-10T09:00Z')];
+    for (const body of ['gave(W) on D, took(W) on E, D = E', 'D = E, took(W) on E, gave(W) on D']) expect(found(rows, `both(W) :- ${body}.`).all('both')).toEqual(['Ann']);
+    expect(ask(world(rows, 'x(W) :- gave(W).'), { conditions: 'gave(W) on D, took(W) on E, D = E' })).toMatchObject({ answers: [expect.stringMatching(/D = .*E = |E = .*D = /)] });
+  });
+  test('what cannot be measured is a slip only where nothing else rules the row out', () => {
+    const rows = [row('spent', 'Ann', 'taxi', '$15'), row('spent', 'Ann', 'sport', '3 h')];
+    for (const body of ['A > 10, X = "taxi"', 'X = "taxi", A > 10']) expect(found(rows, `big(W, A) :- spent(W, X, A), ${body}.`)).toMatchObject({ faults: [] });
+    expect(found(rows, 'big(W, A) :- spent(W, X, A), A > 10, kept(X).\nexpects kept.').faults).toEqual([]);
+    expect(found(rows, 'big(W, A) :- spent(W, _, A), A > 10.').faults).toEqual([expect.stringContaining('compares a length of time')]);
+  });
+  test('who is named in workday() has days off, or it is a slip', () => {
+    const rows = [row('due', 'Ann'), row('day off', 'exchange', '', '', '2026-12-11')];
+    expect(found(rows, 'w(W, E) :- due(W) on D, E = workday(D, 1, "exchange").').all('w')).toEqual(['Ann, 2026-12-14']);
+    expect(found(rows, 'w(W, E) :- due(W) on D, E = workday(D, 1, "exchagne").').faults).toEqual([expect.stringContaining('did you mean "exchange"?')]);
+    expect(found(rows, 'w(W, E) :- due(W) on D, E = workday(D, 1, "Harbor").\nexpects day_off("Harbor").').faults).toEqual([]);
+    expect(found([row('due', 'Ann')], 'day_off("Ann") on D :- due(_) on D.').faults).toEqual([expect.stringContaining('is an event')]);
+  });
+  test('as of a day that is over, a fact written since is left out as an event is', () => {
+    const pages = world([], '', ['| Ann | limit | 5 | 2026-12-01 | | said |', '| Ann | limit | 7 | 2026-12-15 | | said |', '| Ann | limit | 9 | 2026-12-20 | | said |']);
+    const values = (today: string) => (ask(pages, { conditions: 'value("Ann", "limit", V) on 2026-12-15', today }) as { answers: string[] }).answers.map(one => /V = (\d)/.exec(one)![1]);
+    expect(values('2026-12-16')).toEqual(['7']);
+    expect(values('2026-12-12')).toEqual(['5']);
+  });
+  test('hours and days in one sum are hours; a number without a unit beside them is asked about', () => {
+    expect(found([row('took', 'a', '', '24 h'), row('took', 'b', '', '2 days')], 'all(S) :- S = sum{A : took(_, _, A)}.').all('all')).toEqual(['72 h']);
+    expect(found([row('took', 'a', '', '24 h'), row('took', 'b', '', '2 days'), row('took', 'c', '', '5')], 'all(S) :- S = sum{A : took(_, _, A)}.').faults).toEqual([expect.stringContaining('give each its')]);
+  });
+  test('`1 год` may be a year, and is no hour; `2 год` is', () => {
+    const c = found([row('took', 'a', '', '1 год'), row('took', 'b', '', '2 год')], 'hour(W) :- took(W, _, A), A = 1h.\ntwo(W) :- took(W, _, A), A = 2h.\nlong(W) :- took(W, _, A), A >= 2h.');
+    expect([c.all('hour'), c.all('two'), c.faults]).toEqual([[], ['b'], [expect.stringContaining('1 год')]]);
+  });
+  test('the value of a fact is no slip for a subject that is like it', () => {
+    expect(found([row('due', 'Oda')], 'ok(W) :- due(W), value(W, "state", "open").', ['| Oden | state | open | 2026-12-01 | | said |', '| Oda | state | open | 2026-12-01 | | said |']).all('ok')).toEqual(['Oda']);
+  });
+  test('amounts in minutes and a plain number beside them are two events', () => {
+    const c = found([row('ran', 'Ann', 'park', '30 min'), row('ran', 'Ann', 'park', '30')], 'n(C) :- C = count{A : ran(_, _, A)}.');
+    expect(c.c.happened).toHaveLength(2);
+  });
+  test('a removal waits with the new rule that the store did not take', () => {
+    const all = given({ events: [], rules: change(['late(W) :- promised(W).', 'late(W) :- called(W).', 'other(W) :- called(W).'], ['late']) });
+    const left = withoutGiven(all, new Set([all.rules[0]!]));
+    expect(left!.rules.map(one => one.rule)).toEqual(['other(W) :- called(W).']);
   });
 });

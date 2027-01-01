@@ -130,8 +130,8 @@ function cells(line: string): string[] {
   const inner = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
   return inner.split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
 }
-const isTableLine = (line: string): boolean => line.trimStart().startsWith('|');
-const isRule = (line: string): boolean => isTableLine(line) && /^[|\s:-]+$/.test(line) && line.includes('-');
+export const isTableLine = (line: string): boolean => line.trimStart().startsWith('|');
+export const isRule = (line: string): boolean => isTableLine(line) && /^[|\s:-]+$/.test(line) && line.includes('-');
 
 /** `at`: which line of the text; `columns`: the names in the head of its table, in their order. */
 export interface TableRow { line: string; at: number; columns: string[]; cell: (name: string) => string; tooLong: boolean }

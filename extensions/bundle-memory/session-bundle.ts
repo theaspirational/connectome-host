@@ -112,6 +112,8 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
   take(startCommit(ask, head));
   for (const path of files.keys()) if (now(path)) files.delete(path);
   take(head, ...AS_COMMITTED_NOW);
+  const about = guides?.(hostPageType(current.declaredConceptTypes(true))) ?? [];
+  for (const { id } of about) files.delete(`${id}.md`);
 
   for (const [path, { mode, blob }] of files) {
     const { status, stdout } = current.gitAnswer(['cat-file', 'blob', blob]);
@@ -125,7 +127,7 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
     fs.chmodSync(file, there?.isFile() ? there.mode & 0o777 : mode === '100755' ? 0o755 : 0o644);
   }
 
-  for (const { id, text } of guides?.(hostPageType(current.declaredConceptTypes(true))) ?? []) {
+  for (const { id, text } of about) {
     const path = `${id}.md`;
     if (!ask(['ls-tree', '--name-only', '--full-tree', head, '--', path]).trim()) continue;
     fs.mkdirSync(dirname(join(stage, path)), { recursive: true });

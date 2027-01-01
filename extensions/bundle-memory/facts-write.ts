@@ -190,7 +190,7 @@ export function faultsText({ unusable, open }: GivenFaults): string | null {
 }
 
 // ---------------------------------------------------------------- pages
-const escape = (cell: string): string => cell.replace(/\|/g, '\\|');
+export const escape = (cell: string): string => cell.replace(/\|/g, '\\|');
 const HEAD = [`| ${FACT_COLUMNS.join(' | ')} |`, `|${' --- |'.repeat(FACT_COLUMNS.length)}`];
 /** A row as a line of a table with these columns. */
 export const tableLine = (row: Record<string, string>, columns: readonly string[] = FACT_COLUMNS): string => `| ${columns.map(name => escape(row[name] ?? '')).join(' | ')} |`;

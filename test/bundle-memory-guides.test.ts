@@ -85,6 +85,14 @@ describe('they are shown only while the rules are on', () => {
 });
 
 describe('scripts/facts-by-subject.ts --rules', () => {
+  test('a new page for a subject is in that commit too', () => {
+    const old = '---\ntype: Memory\ntitle: Facts\ndescription: Values that change, a dated row for each change\n---\n| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| Harbor | contact | Ihor | 2026-12-01 |  | said Ada |\n';
+    const root = bundle({ ...PLAN, 'notes/facts/main.md': old });
+    run(root, '--rules', '--write');
+    git(root, 'commit', '-qam', 'x');
+    expect(git(root, 'status', '--porcelain')).toBe('');
+    expect(git(root, 'show', 'HEAD:notes/facts/harbor.md')).toContain('| contact | Ihor |');
+  });
   const PLAN = { 'meta/extraction-plan.md': '---\ntype: ExtractionPlan\ntypes: [Memory, timeline]\n---\nText.\n', 'notes/b.md': '---\ntype: Memory\n---\nB.\n' };
   const run = (root: string, ...args: string[]) => execFileSync('bun', [join(import.meta.dir, '../extensions/bundle-memory/scripts/facts-by-subject.ts'), root, ...args], { encoding: 'utf8' });
   const path = (root: string, id: string) => join(root, `${id}.md`);
@@ -100,6 +108,11 @@ describe('scripts/facts-by-subject.ts --rules', () => {
     git(root, 'rm', '-q', `${GUIDE_CORE}.md`);
     git(root, 'commit', '-qam', 'Mine');
     expect(run(root, '--rules', '--write')).not.toContain(GUIDE_CORE);
+    // Where git says nothing of the past they are not taken for new.
+    const bare = bundle(PLAN);
+    rmSync(join(bare, '.git'), { recursive: true });
+    run(bare, '--rules', '--write');
+    expect(existsSync(path(bare, GUIDE_CORE))).toBe(false);
     expect([existsSync(path(root, GUIDE_CORE)), readFileSync(path(root, GUIDE_NOTE), 'utf8').endsWith('Mine.\n'), git(root, 'status', '--porcelain')]).toEqual([false, true, '']);
   });
 });

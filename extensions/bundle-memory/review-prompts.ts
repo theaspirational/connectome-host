@@ -696,7 +696,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['due', 'timeZone'],
   },
   reminderNow: { text: 'It is time to tell the person:\n{due}', vars: ['due'] },
-  reminderLate: { text: 'These were due earlier and were not told, since nobody was running then. Say only that, each with its time, and not that it is to be done now:\n{due}', vars: ['due'] },
+  reminderLate: { text: 'These were due earlier and were not told at their time. Say only that, each with its time, and not that it is to be done now:\n{due}', vars: ['due'] },
   reminderBroken: {
     text: '[from the rules of your memory] With these something is wrong, so reminders may not come, or not at the right time. Tell the person what, in plain words, and what you think they meant; once they confirm it, the next Review can put it right:\n{rules}',
     vars: ['rules'],

@@ -6,8 +6,8 @@
  * never gets a rule that would take others down with it. Pure functions over what the pages hold.
  */
 import { factSlug } from './fact-id.js';
-import { allFacts, cellOf, closedFor, factsPage, FACTS_NAMES_PAGE, FACTS_PREFIX, nameKey, tableRows, titleOf, type Facts, type TableRow } from './facts.js';
-import { FACTS_PAGE_BYTES, frontmatter, refusedLine, tableLine, type WriteOptions } from './facts-write.js';
+import { allFacts, cellOf, closedFor, factsPage, FACTS_NAMES_PAGE, FACTS_PREFIX, isRule, isTableLine, nameKey, tableRows, titleOf, type Facts, type TableRow } from './facts.js';
+import { escape, FACTS_PAGE_BYTES, frontmatter, refusedLine, tableLine, type WriteOptions } from './facts-write.js';
 import { noteBytes } from './note-size.js';
 import { concludes, eventRows, isEventHead, NOT_REACHED, type Conclusions } from './rules.js';
 import { blocksOf, knownName, readRules, readStatement, REMINDERS, ruleName, RULES_MARK, RULES_PREFIX, RULES_TYPE, statementName, statements, withoutComments, type RuleNames } from './rules-language.js';
@@ -69,6 +69,31 @@ function eventFault(row: GivenEvent, zone: string, names: RuleNames): string | n
 
 interface Sheet { id: string; title: string | undefined; before: string | undefined; text: string; closed: boolean }
 const isOpen = ({ id, text }: { id: string; text: string }, still: ReadonlySet<string>): boolean => !still.has(id) && closedFor(text) === null;
+
+/** How much longer than the limit a page may get by one cell, so that its row can stay where it is. */
+const ROOM_FOR_A_CELL = 512;
+/** The line of the head of the table that a line is in. */
+function headOf(lines: readonly string[], at: number): number { let i = at; while (i > 0 && !isRule(lines[i]!)) i--; return i - 1; }
+/** Which part of a line, split at its bars, is the cell of that name. */
+function cellAt(lines: readonly string[], at: number, name: string): number | null {
+  const names = lines[headOf(lines, at)]!.split(/(?<!\\)\|/).map(cell => cell.trim().toLowerCase());
+  const i = names.lastIndexOf(name);
+  return i < 1 ? null : i;
+}
+/** One more column at the end of the table. */
+function widened(lines: string[], at: number, name: string): boolean {
+  const head = headOf(lines, at);
+  if (head < 0 || !isTableLine(lines[head]!)) return false;
+  const width = (line: string): number => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).length;
+  const columns = width(lines[head]!);
+  for (let i = head; i < lines.length && isTableLine(lines[i]!); i++) {
+    const own = lines[i]!.trimEnd();
+    if (width(own) > columns) return false;
+    const missing = i > head + 1 ? '  |'.repeat(columns - width(own)) : '';
+    lines[i] = `${own}${/(?<!\\)\|$/.test(own) ? '' : ' |'}${missing} ${i === head ? name : i === head + 1 ? '---' : ''} |`;
+  }
+  return true;
+}
 
 /** The text with the row after the last event of its subject, else in a table of its own at the end; null where no table gives it back as it is. */
 function withEvent({ text, title }: Sheet, row: EventCells, names: RuleNames): string | null {
@@ -142,28 +167,31 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     sheets.push(made);
     return made;
   };
-  /** The row in the place of the one that says less. What a person wrote in columns of their own stays, and a column that the table lacks is added. */
+  /**
+   * What is new of an event goes into its row: its `until` and its basis, each in its cell, and everything else of the line stays as it is, as
+   * the words that a person wrote in columns of their own. A table without a column for `until` gets one.
+   */
   const replaced = (sheet: Sheet, row: EventCells): boolean => {
     const mine = (text: string): TableRow[] => tableRows(text, isEventHead).filter(one => key(cellsOf(one, sheet.title)) === key(row));
-    const at = mine(sheet.text);
-    if (at.length !== 1) return false;
-    const old = at[0]!;
-    const lacks = EVENT_COLUMNS.filter(name => row[name] && name !== 'subject' && !old.columns.includes(name));
-    const cells = { ...Object.fromEntries(old.columns.map(name => [name, old.cell(name)])), ...Object.fromEntries(Object.entries(row).filter(([name]) => old.columns.includes(name) || lacks.some(one => one === name))) };
+    const old = mine(sheet.text);
     const lines = sheet.text.split('\n');
-    lines[old.at] = tableLine(cells, [...old.columns, ...lacks]);
-    if (lacks.length) {
-      const more = (i: number, added: string): void => { const own = lines[i]!.trimEnd(); lines[i] = `${own}${own.endsWith('|') && !own.endsWith('\\|') ? '' : ' |'} ${added} |`; };
-      let head = old.at;
-      while (lines[head - 1]?.includes('|')) head--;
-      for (let i = head; lines[i]?.includes('|'); i++) if (i !== old.at) for (const name of lacks) more(i, i === head ? name : i === head + 1 ? '---' : '');
+    for (const one of old) for (const name of ['until', 'basis'] as const) {
+      if (!row[name] || one.cell(name) === row[name]) continue;
+      if (!one.columns.includes(name) && !widened(lines, one.at, name)) return false;
+      const at = cellAt(lines, one.at, name);
+      const parts = lines[one.at]!.split(/(?<!\\)\|/);
+      if (at === null || parts.length <= at) return false;
+      parts[at] = ` ${escape(row[name])} `;
+      lines[one.at] = parts.join('|');
     }
     const text = lines.join('\n');
     const now = mine(text);
-    if (noteBytes(text) > limit || tableRows(text, isEventHead).length !== tableRows(sheet.text, isEventHead).length || now.length !== 1 || EVENT_COLUMNS.some(name => cellsOf(now[0]!, sheet.title)[name] !== (name === 'subject' ? cellsOf(old, sheet.title).subject : row[name]))) return false;
+    if (noteBytes(text) > limit + ROOM_FOR_A_CELL || tableRows(text, isEventHead).length !== tableRows(sheet.text, isEventHead).length || now.length !== old.length || now.some(one => one.tooLong || (['until', 'basis'] as const).some(name => row[name] && one.cell(name) !== row[name]))) return false;
     sheet.text = text;
     return true;
   };
+  /** Whether a row holds more than the Host wrote there. */
+  const withOwnWords = (one: TableRow): boolean => one.columns.some(name => !(EVENT_COLUMNS as readonly string[]).includes(name) && one.cell(name) !== '') || one.line.split(/(?<!\\)\|/).length > one.columns.length + 2;
   for (const one of given.events) {
     const { remove, ...own } = one;
     if (remove) continue;
@@ -173,11 +201,16 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     const [oldGuess, newGuess] = [/^guess/i.test(had?.cells.basis ?? ''), /^guess/i.test(row.basis)];
     // A guess takes nothing from what was said, and a pass over older messages changes no row that is there.
     if (had && (had.sheet.closed || (newGuess && !oldGuess) || (given.late && !(oldGuess && !newGuess)) || ((nameKey(had.cells.until) === nameKey(row.until) || !row.until) && !(oldGuess && !newGuess)))) { out.known++; continue; }
+    // Two rows of it that differ in their day are two events to the rules: this one is one of them, or nobody knows which.
+    if (had && new Set(tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)).map(one => nameKey(one.cell('until')))).size > 1) { out.known++; continue; }
     // What the row said beside that still holds.
     if (had && !row.until) row = { ...row, until: had.cells.until };
     // The same event with what was not known of it before: its row says it now.
     if (had && replaced(had.sheet, row)) { known.set(key(row), { sheet: had.sheet, cells: row }); out.placed.set(one, had.sheet.id); out.added++; continue; }
-    if (had) drop(had.sheet, tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)));
+    const old = had ? tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)) : [];
+    // A person's words are not moved and not lost for it.
+    if (old.some(withOwnWords)) { out.known++; continue; }
+    if (had) drop(had.sheet, old);
     const sheet = put(row);
     if (!sheet) { out.unusable++; if (had) had.sheet.text = withEvent(had.sheet, had.cells, names) ?? had.sheet.text; continue; }
     known.set(key(row), { sheet, cells: row });
@@ -186,15 +219,15 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
   }
 
   const removals = given.rules.filter(({ remove }) => remove).map(({ rule }) => removes(rule, names));
+  // A rule that cannot be removed, as on a page that somebody is changing, would stand beside the one that is to replace it: then all of that name waits.
+  const stuck = new Set(topics.filter(({ closed }) => closed).flatMap(({ text }) => statementsOn(text)).filter(own => removals.some(goes => goes(own))).flatMap(own => statementName(own, names) ?? []));
   if (removals.length) for (const sheet of topics) {
     if (sheet.closed) continue;
-    const { text, count } = withoutRules(sheet.text, own => removals.some(goes => goes(own)));
+    const { text, count } = withoutRules(sheet.text, own => !stuck.has(statementName(own, names) ?? '') && removals.some(goes => goes(own)));
     sheet.text = text;
     out.rulesRemoved += count;
   }
   const have = new Set(topics.flatMap(({ text }) => statementsOn(text)));
-  // A rule that could not be removed, as on a page that somebody is changing, would stand beside the one that was to replace it: then the new one waits.
-  const stuck = new Set(topics.filter(({ closed }) => closed).flatMap(({ text }) => statementsOn(text)).filter(own => removals.some(goes => goes(own))).flatMap(own => statementName(own, names) ?? []));
   for (const one of given.rules) {
     const { remove, rule, topic, note } = one;
     if (remove || have.has(rule)) continue;
@@ -228,11 +261,18 @@ export function refusedGiven(page: string, text: string, message: string | undef
   return new Set(found);
 }
 
-/** `given` without some of it. A rule that goes takes the removal of the one it was to replace with it; what the Host added to them by itself goes with all the rest. */
+/**
+ * `given` without some of it. Where it replaces something, all of the replacement waits with it: nothing old goes that the new one was to stand
+ * for, and no half of a conclusion's new rules stands beside its old ones.
+ */
 export function withoutGiven(given: GivenRules, gone: ReadonlySet<GivenEvent | GivenRule>): GivenRules | undefined {
-  const names = new Set([...gone].flatMap(one => 'rule' in one ? statementName(one.rule) ?? [] : []));
-  const events = given.events.filter(one => !gone.has(one));
-  const rules = given.rules.filter(one => !gone.has(one) && !(one.remove && names.has(statementName(one.rule) ?? '')));
+  const nameOf = (rule: string): string => statementName(rule) ?? '';
+  const removed = new Set(given.rules.filter(({ remove }) => remove).map(({ rule }) => nameOf(rule)));
+  const waits = new Set([...gone].flatMap(one => 'rule' in one && removed.has(nameOf(one.rule)) ? [nameOf(one.rule)] : []));
+  const of = ({ event, subject }: GivenEvent): string => `${nameKey(event)}|${nameKey(subject)}`;
+  const put = new Set([...gone].flatMap(one => 'rule' in one ? [] : [of(one)]));
+  const events = given.events.filter(one => !gone.has(one) && !(one.remove && put.has(of(one))));
+  const rules = given.rules.filter(one => !gone.has(one) && !waits.has(nameOf(one.rule)));
   return events.length + rules.length === given.events.length + given.rules.length || !(events.length + rules.length) ? undefined : { ...given, events, rules };
 }
 
@@ -283,7 +323,9 @@ function withoutRules(text: string, goes: (own: string) => boolean): { text: str
       if (!goes(statement(own))) return text + beside[i]!;
       count++;
       // The one line above it is its note, as the Host writes it. What stands higher may be about more than this.
-      const above = text.slice(0, text.search(/^[ \t]*[^\s%]/m)).replace(/[ \t]*%[^\n]*\n$/, '');
+      const before = text.slice(0, text.search(/^[ \t]*[^\s%]/m));
+      const alone = !/%[^\n]*\n[ \t]*%[^\n]*\n$/.test(before) && !/%[^\n]*(?::-|[=*#-]{3})[^\n]*\n$/.test(before);
+      const above = alone ? before.replace(/[ \t]*%[^\n]*\n$/, '') : before;
       return /%/.test(above) ? above : '';
     }).join('') + rest.slice(beside.at(-1)?.length ?? 0);
     if (kept !== block.text) lines.splice(block.open + 1, end - block.open - 1, ...kept.replace(/^\n+/, '').split('\n').filter((own, i, every) => own !== '' || i < every.length - 1));

@@ -7,10 +7,11 @@ import { askedForms, sameWord, wordForms } from './fact-words.js';
 import { dayOf, factDate, titleOf, type Facts } from './facts.js';
 import { concludes, RuleFault, type Conclusions, type LeftOut, type Tuple } from './rules.js';
 import { atomsIn, blocksOf, statements, type Rule } from './rules-language.js';
-import { clockAt, clockText, MINUTE } from './rules-values.js';
+import { clockAt, clockText, DAY, MINUTE } from './rules-values.js';
 
 /** The most conclusions a search tells, and the most answers to one question. */
 const MAX_TOLD = 12;
+const MAX_EVENTS = 6;
 const MAX_ANSWERS = 50;
 /** The most rows named as the ground of one conclusion. */
 const MAX_BECAUSE = 5;
@@ -117,7 +118,6 @@ export function rulesAnswer(facts: Facts, text: string, now: number): object {
   }
 }
 function answerOf(facts: Facts, text: string, now: number): object {
-  if (!hasRules(facts)) return {};
   const c = conclusionsOf(facts, now);
   const said = wordForms(text);
   const asked = askedForms(text);
@@ -132,17 +132,47 @@ function answerOf(facts: Facts, text: string, now: number): object {
   const wanted = ranked.filter(({ named, topic }) => named > 0 || topic >= 2 || (topic === 1 && asked.length <= 2));
   const own = wanted.some(({ named }) => named > 0) ? wanted.filter(({ named }) => named > 0) : wanted;
   own.sort((a, b) => (b.named * 10 + b.topic) - (a.named * 10 + a.topic));
+  const events = eventsFor(c, asked, whole);
   if (!own.length) {
     // A conclusion that was asked for and cannot be had is said, so that nobody takes its absence for a no.
     const lost = [...c.withheld.keys()].filter(name => asked.some(one => wordForms(`${name.replace(/_/g, ' ')} ${c.abouts.get(name)?.text ?? ''}`).some(word => sameWord(word, one))));
-    return lost.length ? { concluded_notice: `Not worked out, because a rule cannot be used: ${lost.slice(0, MAX_LISTED).join(', ')}. That is not a no.` } : {};
+    return { ...events, ...(lost.length ? { concluded_notice: `Not worked out, because a rule cannot be used: ${lost.slice(0, MAX_LISTED).join(', ')}. That is not a no.` } : {}) };
   }
   const lines = fitting(own.slice(0, MAX_TOLD).map(({ tuple }) => cut(told(c, tuple, isState(c, tuple.name)))), MAX_TOLD);
   return {
+    ...events,
     concluded: lines,
     ...(own.length > lines.length ? { more_concluded: own.length - lines.length } : {}),
     concluded_notice: `Worked out by the rules on ${[...new Set(own.flatMap(({ tuple }) => c.rules.filter(rule => rule.atom.name === tuple.name).map(rule => rule.page)))].slice(0, 3).join(', ')} from the rows named after "because", ` +
       `as of ${stamp(now, facts.zone)}. A conclusion permits nothing. Ask for another one with memory--${RULES_TOOL_NAME}.${leftOut(c)}`,
+  };
+}
+
+/** The events that a search names, the last ones first. */
+function eventsFor(c: Conclusions, asked: string[][], whole: (words: string[][]) => boolean): object {
+  const names = new Map<string, number>();
+  const topicOf = (name: string): number => {
+    const words = wordForms(name.replace(/_/g, ' '));
+    const had = names.get(name) ?? asked.filter(one => words.some(word => sameWord(word, one))).length;
+    names.set(name, had);
+    return had;
+  };
+  const named = new Map<string, boolean>();
+  const isNamed = (text: string): boolean => { const had = named.get(text) ?? whole(wordForms(text)); named.set(text, had); return had; };
+  const all = c.happened.flatMap(tuple => {
+    const on = tuple.row?.on;
+    const score = tuple.values.filter(value => value.kind === 'text' && isNamed(value.text)).length * 10 + topicOf(tuple.name);
+    return score >= 10 || score >= 2 || (score === 1 && asked.length <= 2) ? [{ tuple, score, at: on?.kind === 'day' ? on.at ?? on.day * DAY : 0 }] : [];
+  });
+  const own = all.some(({ score }) => score >= 10) ? all.filter(({ score }) => score >= 10) : all;
+  // Who and what, else who: of these the last ones.
+  const both = own.filter(({ score }) => score % 10 > 0);
+  const shown = (both.length ? both : own).sort((a, b) => b.score - a.score || b.at - a.at);
+  if (!shown.length) return {};
+  const lines = fitting(shown.slice(0, MAX_EVENTS).map(({ tuple }) => cut(`${shownTuple(tuple)} (${tuple.row!.basis})`)), MAX_EVENTS);
+  return {
+    events: lines, ...(shown.length > lines.length ? { more_events: shown.length - lines.length } : {}),
+    events_notice: `What happened, as the rows of memory have it: a subject, an object, an amount and the day it is due or lasts to. Count or compare them with memory--${RULES_TOOL_NAME}.`,
   };
 }
 

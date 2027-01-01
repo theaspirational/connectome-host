@@ -24,7 +24,7 @@ const UNITS: Record<string, string> = { usd: '$', eur: '€', uah: '₴', грн
 export const MINUTES = 'min';
 export const DAYS = 'days';
 export const MONTHS = 'months';
-/** Each with its size in the unit, as people write them. `г` is none: it may be a gram. */
+/** Each with its size in the unit, as people write them. `г` is none, which may be a gram. */
 const LENGTHS: Record<string, { unit: string; size: number }> = Object.fromEntries(([
   [MINUTES, 60, 'h hr hrs hour hours год год. година години годин годину ч час часа часов'],
   [MINUTES, 1, 'min min. mins minute minutes хв хв. хвилина хвилини хвилин хвилину мин мин. минут минута минуты минуту'],
@@ -82,7 +82,9 @@ function readNumber(text: string): NumberValue | null {
   const n = Number(`${whole!.replace(/[, \u00a0]/g, '')}.${dot ?? comma ?? '0'}`) * (sign === '-' ? -1 : 1);
   const word = (before || after || '').toLowerCase();
   const length = LENGTHS[word];
-  if (length !== undefined) return numberValue(n * length.size, length.unit, text);
+  // `1 год` is an hour in Ukrainian and a year in Russian; `2 год` and `1,5 год` are hours.
+  const year = word === 'год' && Number.isInteger(n) && Math.abs(n) % 10 === 1 && Math.abs(n) % 100 !== 11;
+  if (length !== undefined && !year) return numberValue(n * length.size, length.unit, text);
   return numberValue(n, word ? UNITS[word] ?? word : undefined, text);
 }
 
