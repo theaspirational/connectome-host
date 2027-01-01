@@ -794,10 +794,33 @@ describe("the TUI's fleet rows, through runTui", () => {
     test(`${scenario}: each fork's row shows its own context figure, beside a fork whose name is its own plus a suffix`, async () => {
       const fleet = (await play(scenario)).get('fleet');
       if (!fleet) throw new Error('missing fleet frame');
-      expect(fleet.frame).toMatch(/web-retry1  \[sending \d+s\] 50\.0kctx/);
-      expect(fleet.frame).toMatch(/web  \[sending \d+s\] 20\.0kctx/);
+      expect(fleet.frame).toMatch(/web-retry1  \[sending \d+s\] 50\.0k\/180\.0kctx/);
+      expect(fleet.frame).toMatch(/web  \[sending \d+s\] 20\.0k\/180\.0kctx/);
     }, 40000);
   }
+
+  test("a running spawn's row shows its context against its budget, as the root's does", async () => {
+    const { frame } = (await play('spawn-gauge')).get('fleet')!;
+    expect(frame).toMatch(/web  \[sending \d+s\] 50\.0k\/180\.0kctx/);
+    expect(frame).toMatch(/agent  \[… thinking\] 30\.0k\/180\.0kctx/);
+  }, 40000);
+
+  test("a retried fork's row shows its current attempt's figure, gauge and summary, and keeps the last attempt's once it has finished", async () => {
+    const steps = await play('retried-fork');
+    const first = steps.get('first attempt')!.frame;
+    expect(first).toMatch(/web  \[sending \d+s\] 50\.0k\/180\.0kctx/);
+    expect(first).toContain('┈ SUMMARY OF THE FIRST ATTEMPT');
+    const started = steps.get('retry, before its usage')!.frame;
+    expect(started).toMatch(/web  \[sending \d+s\]  ⏎/);
+    expect(started).not.toContain('SUMMARY');
+    const retried = steps.get('retry')!.frame;
+    expect(retried).toMatch(/web  \[sending \d+s\] 20\.0k\/180\.0kctx/);
+    expect(retried).toContain('┈ SUMMARY OF THE SECOND ATTEMPT');
+    const finished = steps.get('finished')!.frame;
+    expect(finished).toMatch(/web  \[done \d+s\] 21\.0kctx/);
+    expect(finished).toContain('┈ SUMMARY OF THE SECOND ATTEMPT');
+    expect(steps.get('a later run ended')!.frame).toMatch(/web  \[done \d+s\] 21\.0kctx/);
+  }, 40000);
 });
 
 describe('a finished spawn and a later fork of its name, through runTui', () => {

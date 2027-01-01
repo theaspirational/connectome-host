@@ -325,7 +325,8 @@ type FleetNodeKind = 'researcher' | 'subagent' | 'fleet-child' | 'fleet-child-ag
 
 interface FleetNode {
   name: string;
-  fullName: string;
+  /** The framework agent the row shows, or a fleet child's name. A subagent's is its current or last attempt's, and it has none until its first is created. */
+  fullName?: string;
   kind: FleetNodeKind;
   agent?: ActiveSubagent;
   reducerNode?: AgentNode;
@@ -1288,7 +1289,7 @@ export async function runTui(app: AppContext): Promise<void> {
     const byKey = new Map<string, FleetNode>();
     for (const sa of state.subagents) {
       const key = entryKeyOf(sa);
-      byKey.set(key, { name: key, fullName: key, kind: 'subagent', agent: sa, children: [] });
+      byKey.set(key, { name: key, fullName: subMod?.frameworkAgentOf(sa), kind: 'subagent', agent: sa, children: [] });
     }
 
     // Newest first. A parent's name can lead to a later run of that name, which the child itself may have
@@ -1494,10 +1495,10 @@ export async function runTui(app: AppContext): Promise<void> {
     if (node.kind === 'fleet-child-agent') {
       const v = node.reducerNode?.tokens.input;
       if (typeof v === 'number' && v > 0) ctxTokens = v;
-    } else if (node.kind !== 'fleet-child') {
-      ctxTokens = agentContextTokens.get(node.fullName) ?? agentContextTokens.get(node.name);
+    } else if (node.kind !== 'fleet-child' && node.fullName) {
+      ctxTokens = agentContextTokens.get(node.fullName);
     }
-    const ctxBudget = ctxTokens && node.kind !== 'fleet-child-agent' && node.kind !== 'fleet-child'
+    const ctxBudget = ctxTokens && node.fullName && node.kind !== 'fleet-child-agent' && node.kind !== 'fleet-child'
       ? getAgentBudget(node.fullName)
       : undefined;
     const ctxStr = ctxTokens
@@ -1588,8 +1589,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
     const fullName = node.kind === 'fleet-child' || node.kind === 'fleet-child-agent'
       ? null
-      : node.kind === 'researcher' ? rootAgentName
-      : [...agentTranscripts.keys()].find(k => k === node.name || agentEntryKey(k) === node.name);
+      : node.fullName;
     if (fullName) {
       const summary = summaryCache.get(fullName);
       if (summary) {
@@ -2000,7 +2000,6 @@ export async function runTui(app: AppContext): Promise<void> {
     streamUsage.set(agent, step.total);
     if (step.prompt === undefined) return;
     agentContextTokens.set(agent, step.prompt);
-    agentContextTokens.set(agentEntryKey(agent), step.prompt);
     if (state.viewMode === 'fleet') updateFleetView();
     if (agent === rootAgentName) {
       state.ctxTokens = step.prompt;
@@ -2181,7 +2180,6 @@ export async function runTui(app: AppContext): Promise<void> {
             if (prev) {
               const delta = Math.ceil(content.length / 4);
               agentContextTokens.set(agent, prev + delta);
-              agentContextTokens.set(agentEntryKey(agent), prev + delta);
             }
           }
         }
@@ -2546,9 +2544,7 @@ export async function runTui(app: AppContext): Promise<void> {
             const truncated = summary.length > 100 ? summary.slice(0, 97) + '...' : summary;
             appendPeekLog(name, `── done: ${truncated} ──`, DIM_GRAY);
 
-            if (event.lastInputTokens) {
-              agentContextTokens.set(name, event.lastInputTokens);
-            }
+            if (event.agentName && event.lastInputTokens) agentContextTokens.set(event.agentName, event.lastInputTokens);
           }
 
           const limit = verboseChat ? 200 : 100;
@@ -2639,9 +2635,8 @@ export async function runTui(app: AppContext): Promise<void> {
     if (state.viewMode === 'fleet') {
       generateSummary(rootAgentName);
       for (const sa of state.subagents) {
-        const key = entryKeyOf(sa);
-        const full = [...agentTranscripts.keys()].find(k => k === key || agentEntryKey(k) === key);
-        if (full) generateSummary(full);
+        const agent = subMod?.frameworkAgentOf(sa);
+        if (agent) generateSummary(agent);
       }
     }
   }, 500);

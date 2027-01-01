@@ -20,6 +20,9 @@ const { runTui } = await import('../src/tui.js');
 type Trace = Record<string, unknown>;
 type Listener = (event: Trace) => void;
 
+/** The subagents' framework agents running now, which the fake framework holds beside the root. */
+const runningAgents = new Set<string>();
+
 let ready!: () => void;
 const initialized = new Promise<void>(resolve => { ready = resolve; });
 const aborts: string[] = [];
@@ -35,6 +38,8 @@ const subagents = {
   /** The live run's snapshot, which the module gives by name alone. */
   peek: async () => (scenario === 'peek-after-switch' ? [{ currentStream: 'the live run streams', pendingToolCalls: [] }] : []),
   onPeekStream(name: string, listener: Listener) { peekListeners.set(name, listener); return () => { peekListeners.delete(name); }; },
+  /** The module's answer for a run: here, what the scenario put on its entry. */
+  frameworkAgentOf: (run: { onAgent?: string }) => run.onAgent,
   isSubagentAgent: (agentName: string) => agentName === 'spawn-1',
   cancelAll() { aborts.push('cancelAll'); return 1; },
 };
@@ -96,7 +101,12 @@ function fakeFramework(name: string) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
     getAllModules: () => (scenario === 'compression-hold' ? [fleet]
-      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name', 'name-reused-below', 'peek-after-switch'].includes(scenario) ? [subagents] : []),
+      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name', 'name-reused-below', 'peek-after-switch', 'spawn-gauge', 'retried-fork'].includes(scenario) ? [subagents] : []),
+    // As agent-framework's: a name it holds no agent under throws.
+    getAgentRuntimeSettings: (agentName: string) => {
+      if (agentName !== 'agent' && !runningAgents.has(agentName)) throw new Error(`Unknown agent: ${agentName}`);
+      return { contextBudgetTokens: 180000 };
+    },
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -164,7 +174,12 @@ const sessions = [{ id: 's1', name: 'first' }, { id: 's2', name: 'other' }];
 let active = sessions[0];
 let endSwitch!: (outcome: 'switched' | 'failed') => void;
 const app = {
-  membrane: {},
+  membrane: {
+    // A summary that names the attempt whose words it was given.
+    complete: async (request: { messages: Array<{ content: Array<{ text: string }> }> }) => ({
+      content: [{ type: 'text', text: `SUMMARY OF THE ${/(first|second) attempt/.exec(request.messages[0]!.content[0]!.text)?.[1]?.toUpperCase()} ATTEMPT` }],
+    }),
+  },
   recipe: { name: 'tui-turns-test', agent: { name: 'agent' } },
   credentials: { provider: 'anthropic', snapshot: () => ({ kind: 'ok' }) },
   branchState: { checkpoints: new Map() },
@@ -459,13 +474,14 @@ async function play(): Promise<void> {
     await tab();
     await step('after');
   } else if (scenario === 'fork-figures' || scenario === 'fork-figures-reversed') {
-    for (const name of ['web-retry1', 'web']) {
+    const usage: Array<[string, number]> = [['web-retry1-d1-1700000000000', 50000], ['web-d1-1700000000001', 20000]];
+    for (const [i, name] of ['web-retry1', 'web'].entries()) {
       subagents.activeSubagents.set(name, {
         name, status: 'running', startedAt: Date.now(),
-        task: 'Check each row reads its own figure', toolCallsCount: 0,
+        task: 'Check each row reads its own figure', toolCallsCount: 0, onAgent: usage[i]![0],
       });
+      runningAgents.add(usage[i]![0]);
     }
-    const usage: Array<[string, number]> = [['web-retry1-d1-1700000000000', 50000], ['web-d1-1700000000001', 20000]];
     if (scenario === 'fork-figures-reversed') usage.reverse();
     for (const [agentName, input] of usage) {
       first.send('inference:started', { agentName });
@@ -475,6 +491,60 @@ async function play(): Promise<void> {
     await pressed(() => mockInput.pressTab(), 'Tab');
     await until(async () => /web  \[sending /.test(await frame()), 'the rows');
     await step('fleet');
+  } else if (scenario === 'spawn-gauge') {
+    const agentName = 'spawn-web-1700000000000';
+    subagents.activeSubagents.set('spawn-web', {
+      name: 'web', type: 'spawn', status: 'running', startedAt: Date.now(), task: 'Check the gauge', toolCallsCount: 0, onAgent: agentName,
+    });
+    runningAgents.add(agentName);
+    for (const [name, input] of [[agentName, 50000], ['agent', 30000]] as const) {
+      first.send('inference:started', { agentName: name });
+      first.send('inference:usage', { agentName: name, tokenUsage: { input, output: 10 } });
+    }
+    await until(async () => (await frame()).includes('Session: first'), 'initial render');
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(async () => /web  \[sending /.test(await frame()), 'the row');
+    await step('fleet');
+  } else if (scenario === 'retried-fork') {
+    const [one, two] = ['web-d1-1700000000000', 'web-d1-retry1-1700000000001'];
+    const entry = { name: 'web', type: 'fork', status: 'running', startedAt: Date.now(), task: 'Check the retry', toolCallsCount: 0, onAgent: one };
+    subagents.activeSubagents.set('web', entry);
+    runningAgents.add(one);
+    const words = (agentName: string, content: string) => first.send('inference:tokens', { agentName, content });
+    const usage = (agentName: string, input: number) => first.send('inference:usage', { agentName, tokenUsage: { input, output: 10 } });
+    await until(async () => (await frame()).includes('Session: first'), 'initial render');
+    await until(() => peekListeners.has('web'), 'the stream subscription');
+    first.send('inference:started', { agentName: one });
+    words(one, 'first attempt reading the logs carefully, line by line, for the error');
+    usage(one, 50000);
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(async () => /web  \[/.test(await frame()), 'the row');
+    await pressed(() => mockInput.pressArrow('down'), 'Down');
+    await pressed(() => mockInput.pressEnter(), 'Enter');
+    await until(async () => (await frame()).includes('┈ SUMMARY'), 'the first summary');
+    await step('first attempt');
+
+    first.send('inference:failed', { agentName: one, error: 'first attempt failed' });
+    runningAgents.delete(one);
+    entry.onAgent = two;
+    runningAgents.add(two);
+    first.send('inference:started', { agentName: two });
+    await until(async () => !/web  \[.*ctx/.test(await frame()), 'the row to leave the first attempt');
+    await step('retry, before its usage');
+    words(two, 'second attempt reading the config instead, key by key, for the cause');
+    usage(two, 20000);
+    await until(async () => (await frame()).includes('┈ SUMMARY'), "the retry's summary");
+    await step('retry');
+
+    runningAgents.delete(two);
+    Object.assign(entry, { status: 'completed', completedAt: Date.now() });
+    peekListeners.get('web')!({ type: 'done', summary: 'found it', agentName: two, lastInputTokens: 21000 });
+    await until(async () => /web  \[done /.test(await frame()), 'the end');
+    await step('finished');
+
+    // A later run of the name ends after an undo that took its entry away and left this one.
+    peekListeners.get('web')!({ type: 'done', summary: 'the later one', agentName: 'web-d1-1700000000002', lastInputTokens: 99000 });
+    await step('a later run ended');
   } else if (scenario === 'fleet-parents') {
     for (const name of ['web', 'web-retry1', 'saved-child', 'live-child']) {
       subagents.activeSubagents.set(name, {
@@ -498,14 +568,14 @@ async function play(): Promise<void> {
     const lead = 'lead-d1-1700000000001';
     const forked = 'web-d2-1700000000002';
     const launched = Date.now();
-    const add = (key: string, name: string, type: string, task: string, parent: string, startedAt: number) => subagents.activeSubagents.set(key, {
-      name, type, task, parent, startedAt, status: 'running', toolCallsCount: 0,
+    const add = (key: string, name: string, type: string, task: string, parent: string, startedAt: number, onAgent: string) => subagents.activeSubagents.set(key, {
+      name, type, task, parent, startedAt, status: 'running', toolCallsCount: 0, onAgent,
     });
     const call = (tool: string, name: string) => ({ calls: [{ name: `subagent--${tool}`, input: { name } }] });
     await until(async () => (await frame()).includes('Session: first'), 'initial render');
 
     first.send('inference:tool_calls_yielded', call('spawn', 'web'));
-    add('spawn-web', 'web', 'spawn', 'the spawned task', 'agent', launched - 9000);
+    add('spawn-web', 'web', 'spawn', 'the spawned task', 'agent', launched - 9000, spawned);
     await until(() => peekListeners.has('web'), 'the stream subscription');
     first.send('inference:started', { agentName: spawned });
     first.send('inference:usage', { agentName: spawned, tokenUsage: { input: 50000, output: 10 } });
@@ -516,11 +586,11 @@ async function play(): Promise<void> {
     peekListeners.get('web')!({ type: 'done', summary: 'never ran', neverStarted: true });
 
     first.send('inference:tool_calls_yielded', call('fork', 'lead'));
-    add('lead', 'lead', 'fork', 'the lead task', 'agent', launched - 1000);
+    add('lead', 'lead', 'fork', 'the lead task', 'agent', launched - 1000, lead);
     // Refused, as its name would be the spawn's key: it launches nothing.
     first.send('inference:tool_calls_yielded', { agentName: lead, ...call('fork', 'spawn-web') });
     first.send('inference:tool_calls_yielded', { agentName: lead, ...call('fork', 'web') });
-    add('web', 'web', 'fork', 'the forked task', lead, launched);
+    add('web', 'web', 'fork', 'the forked task', lead, launched, forked);
     first.send('inference:started', { agentName: forked });
     first.send('inference:usage', { agentName: forked, tokenUsage: { input: 20000, output: 10 } });
     peekListeners.get('web')!({ type: 'tool:started', tool: 'forked-tool' });

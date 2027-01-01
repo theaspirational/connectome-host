@@ -306,8 +306,9 @@ export type SubagentStreamEvent =
   | { type: 'inference:failed'; error: string }
   | { type: 'inference:exhausted'; error: string }
   | { type: 'stream_resumed' }
-  /** `neverStarted`: it was stopped while it waited for a slot, so it has no entry, and one of its name is an earlier run's. */
-  | { type: 'done'; summary: string; lastInputTokens?: number; neverStarted?: true };
+  /** `neverStarted`: it was stopped while it waited for a slot, so it has no entry, and one of its name is an earlier run's.
+   *  `agentName`: the framework agent the run ended on, whose context `lastInputTokens` measures. */
+  | { type: 'done'; summary: string; agentName?: string; lastInputTokens?: number; neverStarted?: true };
 
 export type SubagentStreamCallback = (event: SubagentStreamEvent) => void;
 
@@ -1095,6 +1096,8 @@ export class SubagentModule implements Module {
   private liveSubagents = new Map<string, LiveSubagentState>();
   private frameworkNameIndex = new Map<string, string>();
   private runOfAttempt = new Map<string, string>();
+  /** The framework agent of each run's current attempt, or its last, by attemptKey. It outlasts the run's entry, which a branch switch replaces. */
+  private attemptOfRun = new Map<string, string>();
   private callIdIndex = new Map<string, string>();
   private streamSubscribers = new Map<string, Set<SubagentStreamCallback>>();
   private lastInputTokens = new Map<string, number>();
@@ -1847,7 +1850,7 @@ export class SubagentModule implements Module {
     const notice = this.concurrencyNotice(waitedMs);
     const output = err.partialOutput || (run.started ? '(no output yet)' : '(no output: it was stopped before its run began, so nothing ran)');
     const summary = notice + `[${stopLabel(err.reason, err.stop)}] ` + output;
-    this.emit(name, { type: 'done', summary, lastInputTokens: this.lastInputTokens.get(name) });
+    this.emit(name, { type: 'done', summary, lastInputTokens: this.lastInputTokens.get(name), agentName: run.agentName });
     return { summary, findings: [], issues: [], toolCallsCount: entry.toolCallsCount, ...(run.agentName !== undefined ? { frameworkAgentName: run.agentName } : {}) };
   }
 
@@ -1967,6 +1970,15 @@ export class SubagentModule implements Module {
     return found;
   }
 
+  private attemptKey(run: ActiveSubagent): string {
+    return `${subagentKey(run.type, run.name)}@${run.startedAt}`;
+  }
+
+  /** The name of the framework agent a run is on, or ended on: a retry's is new. None before its first is created, or for a run of an earlier process. */
+  frameworkAgentOf(run: ActiveSubagent): string | undefined {
+    return this.attemptOfRun.get(this.attemptKey(run));
+  }
+
   isSubagentAgent(frameworkAgentName: string): boolean {
     return this.frameworkNameIndex.has(frameworkAgentName);
   }
@@ -2077,6 +2089,8 @@ export class SubagentModule implements Module {
     launch: Pick<ResumableLaunch, 'systemPrompt' | 'strategy' | 'maxTokens'>,
     contextManager: ContextManager,
   ): void {
+    // An earlier attempt's, which this one's end would report as its own.
+    this.lastInputTokens.delete(displayName);
     this.liveSubagents.set(displayName, {
       frameworkAgentName,
       displayName,
@@ -3312,6 +3326,7 @@ export class SubagentModule implements Module {
       }
       const { agent, contextManager, cleanup } = created;
       run.agentName = record.name;
+      this.attemptOfRun.set(this.attemptKey(entry), record.name);
       this.agentDepths.set(record.name, (record.metadata as { depth?: number }).depth ?? 1);
       this.registerLive(name, record.name, launch, contextManager);
       this.runOfAttempt.set(record.name, name);
@@ -3330,7 +3345,7 @@ export class SubagentModule implements Module {
         entry.toolCallsCount = toolCallsCount;
         this.onSubagentSuccess();
         const finalSummary = this.concurrencyNotice(waitedMs) + speech;
-        this.emit(name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(name) });
+        this.emit(name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(name), agentName: record.name });
         return { summary: finalSummary, findings: [], issues: [], toolCallsCount, frameworkAgentName: record.name };
       } catch (err) {
         if (err instanceof SubagentTerminated) return this.endTerminated(name, entry, err, waitedMs, run);
@@ -3453,6 +3468,7 @@ export class SubagentModule implements Module {
         }
         const { agent, contextManager, cleanup } = created;
         run.agentName = agentName;
+        this.attemptOfRun.set(this.attemptKey(entry), agentName);
 
         this.agentDepths.set(agentName, childDepth);
 
@@ -3514,7 +3530,7 @@ export class SubagentModule implements Module {
           this.onSubagentSuccess();
           const notice = this.concurrencyNotice(waitedMs);
           const finalSummary = notice + speech;
-          this.emit(input.name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(input.name) });
+          this.emit(input.name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(input.name), agentName });
           return { summary: finalSummary, findings: [], issues: [], toolCallsCount, frameworkAgentName: agentName };
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err));
@@ -3659,6 +3675,7 @@ export class SubagentModule implements Module {
         }
         const { agent, contextManager, cleanup } = created;
         run.agentName = agentName;
+        this.attemptOfRun.set(this.attemptKey(entry), agentName);
 
         this.agentDepths.set(agentName, childDepth);
 
@@ -3819,7 +3836,7 @@ export class SubagentModule implements Module {
           this.onSubagentSuccess();
           const notice = this.concurrencyNotice(waitedMs);
           const finalSummary = notice + speech;
-          this.emit(input.name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(input.name) });
+          this.emit(input.name, { type: 'done', summary: finalSummary, lastInputTokens: this.lastInputTokens.get(input.name), agentName });
           return { summary: finalSummary, findings: [], issues: [], toolCallsCount, frameworkAgentName: agentName };
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err));

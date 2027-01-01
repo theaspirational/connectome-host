@@ -1258,6 +1258,46 @@ describe('a name means one subagent until its result has come back', () => {
     } finally { held.open(); await h.cleanup(); }
   }, 20_000);
 
+  for (const call of [spawn, fork]) {
+    test(`a ${call.name}'s run is on its current attempt's framework agent, through a branch switch and a retry, and keeps the last one's name`, async () => {
+      const gates = [gate(), gate()];
+      const names: string[] = [];
+      const ends: unknown[] = [];
+      const h = await harness({ maxRetries: 1 }, async (agent) => {
+        const at = names.push(agent.name) - 1;
+        await gates[at]!.wait;
+        if (at === 0) throw new Error('503 overloaded');
+        return ran('done');
+      });
+      const sub = internal(h.subagent);
+      sub.waitOrStop = async () => null;
+      const shown = () => h.subagent.frameworkAgentOf([...h.subagent.activeSubagents.values()][0]!);
+      try {
+        h.subagent.onPeekStream('scout', (event) => { if (event.type === 'done') ends.push([event.agentName, event.lastInputTokens]); });
+        await h.subagent.handleToolCall(call('scout'));
+        await until(() => names.length === 1);
+        expect(shown()).toBe(names[0]);
+        sub.lastInputTokens.set('scout', 1234);
+
+        // The switch restores the entry from the saved state; the run goes on.
+        h.subagent.restoreFromStore();
+        expect(shown()).toBe(names[0]);
+        gates[0]!.open();
+        await until(() => names.length === 2);
+        expect(names[1]).not.toBe(names[0]);
+        expect(shown()).toBe(names[1]);
+        // The budget the fleet view's gauge reads by that name.
+        expect(h.framework.getAgentRuntimeSettings(shown()!).contextBudgetTokens).toBeGreaterThan(0);
+
+        gates[1]!.open();
+        await until(() => ends.length === 1);
+        expect(shown()).toBe(names[1]);
+        // The first attempt's context size isn't the second's.
+        expect(ends).toEqual([[names[1], undefined]]);
+      } finally { for (const held of gates) held.open(); await h.cleanup(); }
+    }, 20_000);
+  }
+
   test('a fork from inside a subagent can\'t take another running subagent\'s name', async () => {
     const held = gate();
     const h = await harness({ maxRetries: 0 }, async () => { await held.wait; return ran('done'); });
