@@ -1,8 +1,10 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadRecipe, loadRecipeDocument, readRecipeDocument, substituteEnvVars } from '../src/recipe.js';
+import {
+  loadRecipe, loadRecipeDetailed, loadRecipeDocument, loadSavedRecipe, readRecipeDocument, savedRecipePath, saveRecipe, substituteEnvVars,
+} from '../src/recipe.js';
 
 describe('substituteEnvVars', () => {
   const originalEnv = process.env;
@@ -99,6 +101,28 @@ describe('loadRecipe — end-to-end with env substitution', () => {
 
     const loaded = await loadRecipe(recipePath);
     expect(loaded.agent.systemPrompt).toBe('Your token is tok-abc.');
+  });
+
+  test('modules.webui.port from the environment loads as a number, and the saved recipe keeps the reference', async () => {
+    const webui = (port: unknown) => ({ name: 'Env Test', agent: { systemPrompt: '' }, modules: { webui: { port, host: '127.0.0.1' } } });
+    const load = async (port: unknown) => {
+      writeFileSync(recipePath, JSON.stringify(webui(port)), 'utf-8');
+      const { recipe, persistable } = await loadRecipeDetailed(recipePath);
+      expect(persistable).toEqual(webui(port));
+      saveRecipe(tmpDir, persistable);
+      expect(JSON.parse(readFileSync(savedRecipePath(tmpDir), 'utf-8')).modules.webui.port).toEqual(port);
+      expect((await loadSavedRecipe(tmpDir))?.modules).toEqual(recipe.modules!);
+      return recipe.modules?.webui;
+    };
+    delete process.env.FAKE_PORT;
+    expect(await load('${FAKE_PORT:-7340}')).toEqual({ port: 7340, host: '127.0.0.1' });
+    for (const port of [0, 8787, 65535]) {
+      process.env.FAKE_PORT = String(port);
+      expect(await load('${FAKE_PORT}')).toEqual({ port, host: '127.0.0.1' });
+    }
+    process.env.FAKE_PORT = '87';
+    expect(await load('${FAKE_PORT}40')).toEqual({ port: 8740, host: '127.0.0.1' });
+    expect(await load(8787)).toEqual({ port: 8787, host: '127.0.0.1' });
   });
 
   test('missing env var surfaces a clear error from loadRecipe', async () => {

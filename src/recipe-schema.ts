@@ -1958,8 +1958,17 @@ const fleet: z.ZodType<FleetShape> = z.looseObject(fleetShape, takes('an object'
 
 const basicAuthShape = { username: text(), password: text() };
 const basicAuth: z.ZodType<Exact<typeof basicAuthShape>> = z.looseObject(basicAuthShape, takes('an object { username, password }'));
+/** A port given by a `${VAR}` reference is a string once the reference is filled in: its digits become the number. */
+const portNumber = () => {
+  const phrase = 'a finite number, or a string of digits from 0 to 65535 with no leading zero';
+  return z.union([
+    number(),
+    textWhere(phrase, (s) => /^(0|[1-9][0-9]{0,4})$/.test(s) && Number(s) <= 65535).transform(Number),
+  ], takes(phrase));
+};
 const webuiShape = {
-  port: number().optional(),
+  /** The port to listen on, 7340 when left out; 0 lets the OS pick one. `${VAR}`-substitutable from .env. */
+  port: portNumber().optional(),
   host: text().optional(),
   /**
    * No longer read: the observer grant tools (observers--get/grant/revoke)

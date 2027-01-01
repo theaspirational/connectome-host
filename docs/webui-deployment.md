@@ -82,7 +82,9 @@ Add Basic-Auth credentials sourced from `.env` (never literal in the recipe):
 ```
 
 `${VAR}` substitution happens at recipe-load time, so credentials live in
-your gitignored `.env` rather than committed to the recipe.
+your gitignored `.env` rather than committed to the recipe. `port` takes a
+reference too, such as `"port": "${WEBUI_PORT:-7340}"`; its value must be
+digits alone, from 0 to 65535, with no leading zero.
 
 ## Authentication
 

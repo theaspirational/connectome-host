@@ -109,6 +109,10 @@ A recipe is a JSON file that configures everything specific to one agent:
 
 Every string value may reference the environment as `${VAR}` or
 `${VAR:-default}`; a missing required variable fails the load, naming it.
+What a reference gives is a string, so a setting that takes only a number or
+only `true`/`false` refuses one. `modules.webui.port` is the exception: it also
+takes a string of digits from 0 to 65535 with no leading zero, so
+`"port": "${WEBUI_PORT:-7340}"` works.
 Values and combinations are validated at load time and fail loudly, naming
 the key, with each fault on its own line. An unrecognized key (`mcplServers`,
 a leftover `modules.files`) doesn't stop the load: the host warns, naming

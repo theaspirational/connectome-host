@@ -86,7 +86,7 @@ describe('one message for every fault that one parse can judge', () => {
 });
 
 describe('a message prints no value that came from the environment', () => {
-  const env = { TOKEN: 's3cret', MAX: 'many', PORT: '7343' };
+  const env = { TOKEN: 's3cret', MAX: 'many' };
   const recipe = base({ mcpServers: { x: { command: 'node', token: '${TOKEN}' } }, modules: { history: '${TOKEN}' } },
     { maxTokens: '${MAX}', cacheTtl: 'x-${TOKEN}' });
 
@@ -170,9 +170,13 @@ describe('a message prints no value that came from the environment', () => {
     expect(message).toBe('Recipe agent.cacheTtl must be "5m" or "1h", got a string.');
   });
 
-  test('a number from the environment is a string, and its refusal names the reference', async () => {
-    expect(await loadsFrom(base({ modules: { webui: { port: '${PORT}', host: '127.0.0.1' } } }), env))
-      .toBe('Recipe modules.webui.port must be a number, got "${PORT}".');
+  test('a port from the environment that isn\'t one is refused by its reference', async () => {
+    const webui = (port: string) => base({ modules: { webui: { port, host: '127.0.0.1' } } });
+    const refused = 'Recipe modules.webui.port must be a finite number, or a string of digits from 0 to 65535 with no leading zero, got "${PORT}".';
+    for (const PORT of ['', ' 8080', '8080\n', '08080', '-1', '+1', '80.0', '1e3', '0x50', '65536', '99999999999999999999', 'http']) {
+      expect([PORT, await loadsFrom(webui('${PORT}'), { PORT })]).toEqual([PORT, refused]);
+    }
+    expect(refusal(() => validateRecipe(base({ modules: { webui: { port: Infinity } } })))).toContain('must be a finite number');
   });
 
   test('a value the author wrote is printed, and an object or a list by its kind', () => {
