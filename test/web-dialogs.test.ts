@@ -2,8 +2,9 @@
  * The Web UI's dialogs: the page's own components, mounted by Solid on stand-in
  * elements. The stand-in `<dialog>` does the browser's part: it starts on the
  * `autofocus` button, Escape asks with `cancel`, then closes, and closing gives
- * focus back. A control that is disabled or taken off the page loses focus, and
- * one beneath the dialog can be given it, as in Safari.
+ * focus back. A control that is taken off the page loses focus, one that is
+ * disabled still has it, as in a browser until it next draws the page, and one
+ * beneath the dialog can be given it, as in Safari.
  */
 import { createRequire } from 'node:module';
 import { plugin } from 'bun';
@@ -69,10 +70,7 @@ page.standIns = {
   createTextNode: (text: string) => new Node('#text', text),
   replaceText: (node: Node, text: string) => { node.text = text; },
   isTextNode: (node: Node) => node.tag === '#text',
-  setProperty: (node: Node, name: string, value: unknown) => {
-    node.props[name] = value;
-    if (name === 'disabled' && value && page.document.activeElement === node) page.document.activeElement = null;
-  },
+  setProperty: (node: Node, name: string, value: unknown) => { node.props[name] = value; },
   insertNode(parent: Node, node: Node, before?: Node) {
     if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1);
     parent.children.splice(before ? parent.children.indexOf(before) : parent.children.length, 0, node);
@@ -205,6 +203,14 @@ describe.each(Object.entries(DIALOGS))('the %s dialog', (_what, { file, componen
     expect(dialog.open).toBe(false);
     expect(did).toEqual([]);
   });
+});
+
+test('a click on a picture opens it, and one on the open image closes it', async () => {
+  const { root } = await mount('Surgery', 'Lightbox', {});
+  const picture = await mount('Surgery', 'MediaView', { mediaType: 'image/png', mediaRef: 'm/0' });
+  picture.root.all('button')[0]!.click();
+  root.all('dialog')[0]!.all('img')[0]!.click();
+  expect(root.all('dialog')).toEqual([]);
 });
 
 describe('while a rollback runs', () => {
