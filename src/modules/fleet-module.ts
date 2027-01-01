@@ -188,6 +188,7 @@ function exitText(code: number | null, signal: NodeJS.Signals | string | null): 
 
 const CONNECT_ANSWER_MS = 3_000;
 
+const DETACHED_BEFORE_CONNECT = 'this host began shutting down before it connected to the child';
 const KILL_ENDED_RESTARTS = 'fleet--kill ended automatic restarts; fleet--restart or fleet--launch starts it again';
 
 function withLaunchFailure(failure: string, exit: string): string {
@@ -2247,6 +2248,7 @@ export class FleetModule implements Module {
         }
         throw new Error(`the child ${exited} before its socket appeared`);
       }
+      if (this.stopping && this.detachMode) throw new Error(DETACHED_BEFORE_CONNECT);
       if (existsSync(child.socketPath)) return;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -2286,7 +2288,7 @@ export class FleetModule implements Module {
       if (this.stopping && this.detachMode) {
         // stop() has already dropped the children's sockets: one taken now would hold this process open.
         socket.destroy();
-        throw new Error('this host began shutting down before it connected to the child');
+        throw new Error(DETACHED_BEFORE_CONNECT);
       }
       this.attach(child, socket);
       return;

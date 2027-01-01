@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -15,6 +16,7 @@ type Internal = {
   handleLaunch: (input: Launch, opts: { viaAutoStart: boolean; autoRestartOf?: Child }) => Promise<Result>;
   tryAutoRestart: (child: Child) => void;
   connectChildSocket: (child: Child) => Promise<void>;
+  openSocket: (socketPath: string) => Promise<Socket>;
   waitForSocket: (child: Child, deadline?: number, lastRefusal?: unknown) => Promise<void>;
   waitForExit: (proc: ChildProcess, timeoutMs: number) => Promise<boolean>;
   waitForReady: (child: Child) => Promise<void>;
@@ -1255,31 +1257,42 @@ describe('FleetModule lifecycle: every launch answers to stop, kill and newer la
     }
   });
 
-  test('a launch that connects only after a detaching stop keeps no connection, and leaves the child running', async () => {
-    const { fleet, input } = fixture();
-    const launch = internal(fleet).handleLaunch(input, { viaAutoStart: true });
-    await until(() => fleet.getChildren().get('leaf')?.process != null, 'child spawned');
-    const child = fleet.getChildren().get('leaf')!;
-    expect(child.socket).toBeNull();
-    try {
-      fleet.setDetachMode(true);
-      await fleet.stop();
-      expect((await launch).error).toBe(
-        "Child 'leaf' didn't start (launch failed: this host began shutting down before it connected to the child): " +
-        'this host is shutting down and leaves it running for the next host to adopt, so there is nothing to retry here.',
-      );
-      expect(child.socket).toBeNull();
-      expect(isAlive(child.pid!)).toBe(true);
-    } finally {
-      fleet.setDetachMode(false);
-      try { process.kill(child.pid!, 'SIGKILL'); } catch { }
+  test('a launch not yet connected at a detaching stop ends at once without a connection, and leaves the child running', async () => {
+    for (const connecting of [false, true]) {
+      const { fleet, input } = fixture({ noSocket: !connecting });
+      const api = internal(fleet);
+      const detach = () => { fleet.setDetachMode(true); return fleet.stop(); };
+      const open = api.openSocket.bind(fleet);
+      let opened: Socket | undefined;
+      api.openSocket = async (path) => {
+        opened = await open(path);
+        await detach();
+        return opened;
+      };
+      const launch = api.handleLaunch(input, { viaAutoStart: true });
+      await until(() => fleet.getChildren().get('leaf')?.process != null, 'child spawned');
+      const child = fleet.getChildren().get('leaf')!;
+      try {
+        if (!connecting) await detach();
+        const result = await Promise.race([launch, Bun.sleep(3_000).then(() => null)]);
+        expect(result?.error, `connecting: ${connecting}`).toBe(
+          "Child 'leaf' didn't start (launch failed: this host began shutting down before it connected to the child): " +
+          'this host is shutting down and leaves it running for the next host to adopt, so there is nothing to retry here.',
+        );
+        expect(child.socket).toBeNull();
+        expect(opened?.destroyed).toBe(connecting ? true : undefined);
+        expect(isAlive(child.pid!)).toBe(true);
+      } finally {
+        fleet.setDetachMode(false);
+        try { process.kill(child.pid!, 'SIGKILL'); } catch { }
+      }
     }
   });
 
-  test("a host that detaches while a fleet--await waits on a starting child exits, and not at the await's timeout", async () => {
+  test("a host that detaches while a fleet--await waits on a starting child exits, and not at the await's or the launch's timeout", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'fleet-lifecycle-'));
     const recipe = join(dir, 'recipe.json');
-    writeFileSync(recipe, '{}');
+    writeFileSync(recipe, JSON.stringify({ noSocket: true }));
     const input = { name: 'leaf', recipe, dataDir: join(dir, 'leaf') };
     const host = Bun.spawn([process.execPath, '-e', `
       import { FleetModule } from ${JSON.stringify(join(import.meta.dir, '../src/modules/fleet-module.ts'))};
