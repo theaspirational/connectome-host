@@ -783,6 +783,13 @@ describe("the TUI's fleet rows, through runTui", () => {
     expect(parents.get('live-child')).toBe('web-retry1');
   }, 40000);
 
+  test('a subagent and the later run it launched under its own launcher\'s name are both drawn, the later one below', async () => {
+    const fleet = (await play('name-reused-below')).get('fleet')!;
+    const rows = fleet.frame.split('\n').flatMap((line) => /[▼►─] (\S+)  \[/.exec(line)?.slice(1) ?? []);
+    expect(rows.slice(1)).toEqual(['lead', 'web']);
+    expect(parentRows(fleet.frame).get('web')).toBe('lead');
+  }, 40000);
+
   for (const scenario of ['fork-figures', 'fork-figures-reversed']) {
     test(`${scenario}: each fork's row shows its own context figure, beside a fork whose name is its own plus a suffix`, async () => {
       const fleet = (await play(scenario)).get('fleet');
@@ -819,6 +826,7 @@ describe('a finished spawn and a later fork of its name, through runTui', () => 
     expect(spawned).toContain('spawned-tool');
     expect(spawned).toContain('── done: the spawn is done ──');
     expect(spawned).not.toContain('forked-tool');
+    expect(spawned).not.toContain('never ran');
     for (const frame of [forked, spawned]) expect(frame).toContain('| peek: web');
   }, 40000);
 });

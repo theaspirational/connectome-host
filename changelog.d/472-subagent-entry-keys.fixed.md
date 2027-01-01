@@ -1,11 +1,12 @@
-- A spawned subagent and a fork no longer share an entry in the fleet view,
-  the fleet status and the saved state (#472). `spawn("web")` and
-  `fork("spawn-web")` were both accepted and kept under one key, so the second
-  hid the first while both ran. `subagent--fork` now refuses a name beginning
-  with `spawn-` and says to choose another. `subagent--resume` refuses a fork
-  that an earlier release launched under such a name, and says to fork it
-  again. A resumed spawn keeps its spawn's key.
-- In the TUI, a finished spawn and a later fork of the same name each have
-  their own fleet row, parent, phase, context figure and peek log. They shared
-  one, so the finished run's row disappeared and the live one was drawn twice
-  (#472).
+- A resumed spawn keeps its spawn's entry in the fleet view, the fleet status
+  and the saved state (#472). It was kept under its bare name, where a fork of
+  that name replaced it. Entries saved that way move to the spawn's key when
+  they're restored.
+- In the TUI's fleet view, a finished spawn and a later fork of the same name
+  each have their own row, parent, phase, context figure and peek log. They
+  shared one, so the finished run's row disappeared and the live one was drawn
+  twice (#472). The Web UI's tree and the trees of fleet children still show
+  one row for both.
+- In the TUI's fleet view, a subagent no longer disappears when it launches one
+  under its own launcher's name, and a subagent stopped while it waited for a
+  slot no longer writes to the peek log of an earlier run of its name.

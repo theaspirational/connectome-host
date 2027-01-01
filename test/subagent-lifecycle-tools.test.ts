@@ -956,7 +956,7 @@ describe('a resume that ends before its run starts', () => {
       expect(await h.call('resume', { name: 'spawn-web' })).toEqual({
         success: false,
         isError: true,
-        error: "Nothing was resumed: a fork can't be named 'spawn-web', since names beginning with 'spawn-' are kept for spawned subagents. Fork it again and choose another name.",
+        error: "Nothing was resumed: a fork can't be named 'spawn-web', since 'spawn' and names beginning with 'spawn-' are kept for spawned subagents. Fork it again and choose another name.",
       });
       expect(h.framework.getAgentRecord('spawn-web-d1-1')!.incarnation).toBe(1);
       expect(h.subagent.activeSubagents.size).toBe(0);

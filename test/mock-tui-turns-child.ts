@@ -95,7 +95,7 @@ function fakeFramework(name: string) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
     getAllModules: () => (scenario === 'compression-hold' ? [fleet]
-      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name'].includes(scenario) ? [subagents] : []),
+      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name', 'name-reused-below'].includes(scenario) ? [subagents] : []),
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -511,6 +511,8 @@ async function play(): Promise<void> {
     peekListeners.get('web')!({ type: 'tool:started', tool: 'spawned-tool' });
     Object.assign(subagents.activeSubagents.get('spawn-web')!, { status: 'completed', completedAt: launched - 2000 });
     peekListeners.get('web')!({ type: 'done', summary: 'the spawn is done' });
+    // A fork of its name that was stopped while it waited for a slot.
+    peekListeners.get('web')!({ type: 'done', summary: 'never ran', neverStarted: true });
 
     first.send('inference:tool_calls_yielded', call('fork', 'lead'));
     add('lead', 'lead', 'fork', 'the lead task', 'agent', launched - 1000);
@@ -539,6 +541,21 @@ async function play(): Promise<void> {
       await step(at);
       await pressed(() => mockInput.pressKey('p'), 'p');
     }
+  } else if (scenario === 'name-reused-below') {
+    // A spawn `web` launched `lead` and ended, and `lead` then spawned a `web` of its own, which took the first one's entry.
+    const launched = Date.now();
+    for (const [key, name, type, parent, startedAt] of [
+      ['lead', 'lead', 'fork', 'spawn-web-1700000000000', launched - 1000],
+      ['spawn-web', 'web', 'spawn', 'lead-d2-1700000000001', launched],
+    ] as const) {
+      subagents.activeSubagents.set(key, { name, type, task: 'Check that both rows are drawn', parent, startedAt, status: 'running', toolCallsCount: 0 });
+    }
+    await until(async () => (await frame()).includes('Session: first'), 'initial render');
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(async () => (await frame()).includes('| 2 sub | fleet view'), 'the two runs');
+    await pressed(() => mockInput.pressArrow('down'), 'Down');
+    await pressed(() => mockInput.pressEnter(), 'Enter');
+    await step('fleet');
   } else if (scenario === 'repeated-failures') {
     const sub = 'spawn-web-1700000000000';
     for (let i = 0; i < 3; i++) {

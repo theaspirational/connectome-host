@@ -274,7 +274,7 @@ export interface ActiveSubagent {
 
 const SPAWN_KEY_PREFIX = 'spawn-';
 
-/** A run's key in activeSubagents. A fork's name can't begin with the prefix, so a spawn and a fork never share one. */
+/** A run's key in activeSubagents. A fork's name can't begin with the prefix (reservedForkName), so a spawn and a fork never share one. */
 export function subagentKey(type: 'spawn' | 'fork', name: string): string {
   return type === 'spawn' ? `${SPAWN_KEY_PREFIX}${name}` : name;
 }
@@ -306,7 +306,8 @@ export type SubagentStreamEvent =
   | { type: 'inference:failed'; error: string }
   | { type: 'inference:exhausted'; error: string }
   | { type: 'stream_resumed' }
-  | { type: 'done'; summary: string; lastInputTokens?: number };
+  /** `neverStarted`: it was stopped while it waited for a slot, so it has no entry, and one of its name is an earlier run's. */
+  | { type: 'done'; summary: string; lastInputTokens?: number; neverStarted?: true };
 
 export type SubagentStreamCallback = (event: SubagentStreamEvent) => void;
 
@@ -1305,7 +1306,13 @@ export class SubagentModule implements Module {
     this.parentMap.clear();
     this.launcherShownOf.clear();
 
-    for (const [key, pa] of Object.entries(persisted.agents)) {
+    for (const [savedKey, pa] of Object.entries(persisted.agents)) {
+      // Earlier releases kept a resumed spawn under its bare name, which is a fork's key, beside the
+      // spawn's own entry. It moves to its own key, unless a fork they let have that name is there.
+      const ownKey = subagentKey(pa.type, pa.name);
+      const key = persisted.agents[ownKey]?.type === 'fork' ? savedKey : ownKey;
+      const kept = this.activeSubagents.get(key);
+      if (kept && kept.startedAt > pa.startedAt) continue;
       const sa: ActiveSubagent = {
         name: pa.name,
         type: pa.type,
@@ -1892,7 +1899,7 @@ export class SubagentModule implements Module {
 
   private endQueued(name: string, err: SubagentTerminated, run?: RunProgress): SubagentResult {
     const summary = `[${stopLabel(err.reason, err.stop)}] (no output: it was still waiting for a concurrency slot, and never started)`;
-    this.emit(name, { type: 'done', summary });
+    this.emit(name, { type: 'done', summary, neverStarted: true });
     return { summary, findings: [], issues: [], toolCallsCount: 0, ...(run?.agentName !== undefined ? { frameworkAgentName: run.agentName } : {}) };
   }
 
@@ -2623,10 +2630,11 @@ export class SubagentModule implements Module {
     return this.runOfAttempt.get(agentName) ?? agentName;
   }
 
-  /** Why a fork can't have this name, if it can't: it would be the key of a spawn's entry (subagentKey). */
+  /** Why a fork can't have this name, if it can't: it would be the key of a spawn's entry (subagentKey),
+   *  or its agent's name, `<name>-d<depth>-<stamp>`, would read as a spawn's, as a fork named 'spawn' has it. */
   private reservedForkName(name: string): string | null {
-    if (!name.startsWith(SPAWN_KEY_PREFIX)) return null;
-    return `a fork can't be named '${name}', since names beginning with '${SPAWN_KEY_PREFIX}' are kept for spawned subagents.`;
+    if (!`${name}-`.startsWith(SPAWN_KEY_PREFIX)) return null;
+    return `a fork can't be named '${name}', since 'spawn' and names beginning with '${SPAWN_KEY_PREFIX}' are kept for spawned subagents.`;
   }
 
   private nameInUse(name: string): ToolResult | null {

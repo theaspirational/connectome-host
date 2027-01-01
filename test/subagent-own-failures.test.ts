@@ -863,13 +863,14 @@ describe('a cancel reaches the whole run', () => {
     try {
       await h.subagent.handleToolCall(spawn('long'));
       await until(() => h.running('long'));
+      const streamed: unknown[] = [];
+      h.subagent.onPeekStream('waiting', (event) => streamed.push(event));
       await h.subagent.handleToolCall(spawn('waiting'));
       await until(() => h.subagent.getConcurrencyStatus().queued === 1);
       expect(h.subagent.cancelSubagent('waiting')).toBe(true);
-      expect(await outcome(h, 'waiting')).toEqual({
-        ok: true,
-        text: '[Stopped by user] (no output: it was still waiting for a concurrency slot, and never started)',
-      });
+      const text = '[Stopped by user] (no output: it was still waiting for a concurrency slot, and never started)';
+      expect(await outcome(h, 'waiting')).toEqual({ ok: true, text });
+      expect(streamed).toEqual([{ type: 'done', summary: text, neverStarted: true }]);
       expect(h.subagent.getConcurrencyStatus()).toMatchObject({ active: 1, queued: 0 });
       await outcome(h, 'long');
       await sleep(50);
@@ -1205,18 +1206,18 @@ describe('a name means one subagent until its result has come back', () => {
     } finally { held.open(); await h.cleanup(); }
   }, 20_000);
 
-  test('a fork can\'t have a name beginning with spawn-, which would take a running spawn\'s entry', async () => {
+  test('a fork can\'t be named spawn or have a name beginning with spawn-, which a spawn\'s entry or agent could have', async () => {
     const held = gate();
     const h = await harness({ maxRetries: 0 }, async () => { await held.wait; return ran('done'); });
     try {
       await h.subagent.handleToolCall(spawn('web'));
       await until(() => h.running('web'));
       const entry = internal(h.subagent).activeSubagents.get('spawn-web');
-      for (const sync of [false, true]) {
-        expect(await h.subagent.handleToolCall(fork('spawn-web', { sync, timeoutMs: 100 }))).toEqual({
+      for (const [name, sync] of [['spawn-web', false], ['spawn-web', true], ['spawn', false]] as const) {
+        expect(await h.subagent.handleToolCall(fork(name, { sync, timeoutMs: 100 }))).toEqual({
           success: false,
           isError: true,
-          error: "Nothing was started: a fork can't be named 'spawn-web', since names beginning with 'spawn-' are kept for spawned subagents. Choose another name.",
+          error: `Nothing was started: a fork can't be named '${name}', since 'spawn' and names beginning with 'spawn-' are kept for spawned subagents. Choose another name.`,
         });
       }
       expect(h.runs()).toBe(1);

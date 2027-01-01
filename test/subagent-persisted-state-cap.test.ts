@@ -1,7 +1,8 @@
 /**
- * The subagent module's persisted state is rewritten whole on every status
- * change, so it keeps every running subagent but only the most recently ended
- * ones: a long-lived resident had 1,603 ended entries (2.8 MB per write).
+ * The subagent module's persisted state, and what a restore makes of it. The
+ * state is rewritten whole on every status change, so it keeps every running
+ * subagent but only the most recently ended ones: a long-lived resident had
+ * 1,603 ended entries (2.8 MB per write).
  */
 import { test, expect } from 'bun:test';
 import { SubagentModule, type ActiveSubagent } from '../src/modules/subagent-module.js';
@@ -70,4 +71,31 @@ test('persisted subagent state under the limit keeps every entry', () => {
   for (let i = 0; i < 10; i++) mod.activeSubagents.set(`spawn-a${i}`, entry(i, i < 2 ? 'running' : 'cancelled'));
   (mod as unknown as { persistState(): void }).persistState();
   expect(Object.keys(store.state().agents).length).toBe(10);
+});
+
+test("a restored spawn that an earlier release resumed under its bare name takes a spawn's key, and its newest run stays", () => {
+  const saved = (name: string, type: 'spawn' | 'fork', startedAt: number) => ({ ...entry(startedAt, 'failed'), name, type });
+  const restore = (agents: Record<string, unknown>) => {
+    const mod = new SubagentModule({ parentAgentName: 'parent' });
+    (mod as unknown as { ctx: unknown }).ctx = withState({ agents }).ctx;
+    mod.restoreFromStore();
+    return [...mod.activeSubagents].map(([key, sa]) => [key, sa.name, sa.type, sa.startedAt]);
+  };
+  const launched = saved('web', 'spawn', 1);
+  const resumed = saved('web', 'spawn', 2);
+  for (const agents of [{ 'spawn-web': launched, web: resumed }, { web: resumed, 'spawn-web': launched }, { web: resumed }]) {
+    expect(restore(agents)).toEqual([['spawn-web', 'web', 'spawn', 2]]);
+  }
+  // A spawn launched anew after the resume is the newest.
+  expect(restore({ 'spawn-web': saved('web', 'spawn', 3), web: resumed })).toEqual([['spawn-web', 'web', 'spawn', 3]]);
+  // Its key can be held by a fork that an earlier release let have that name: both stay.
+  expect(restore({ web: resumed, 'spawn-web': saved('spawn-web', 'fork', 3) })).toEqual([
+    ['web', 'web', 'spawn', 2],
+    ['spawn-web', 'spawn-web', 'fork', 3],
+  ]);
+  // A fork's bare name is its own key.
+  expect(restore({ 'spawn-web': launched, web: saved('web', 'fork', 2) })).toEqual([
+    ['spawn-web', 'web', 'spawn', 1],
+    ['web', 'web', 'fork', 2],
+  ]);
 });

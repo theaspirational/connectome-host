@@ -1291,13 +1291,19 @@ export async function runTui(app: AppContext): Promise<void> {
       byKey.set(key, { name: key, fullName: key, kind: 'subagent', agent: sa, children: [] });
     }
 
-    for (const node of byKey.values()) {
+    // Newest first. A parent's name can lead to a later run of that name, which the child itself may have
+    // launched. So a loop is cut at its oldest run, which goes under the root.
+    const parentOf = new Map<FleetNode, FleetNode>();
+    for (const node of [...byKey.values()].sort((a, b) => b.agent!.startedAt - a.agent!.startedAt)) {
       const parentFullName = node.agent!.parent;
       if (parentFullName && parentFullName !== rootAgentName) {
         const entryKey = byKey.has(parentFullName) ? parentFullName : agentEntryKey(parentFullName);
         const parentKey = byKey.has(entryKey) ? entryKey : entryKey.replace(/-retry\d+$/, '');
         const parent = byKey.get(parentKey);
-        if (parent) {
+        let above = parent;
+        while (above && above !== node) above = parentOf.get(above);
+        if (parent && !above) {
+          parentOf.set(node, parent);
           parent.children.push(node);
           continue;
         }
@@ -2529,18 +2535,20 @@ export async function runTui(app: AppContext): Promise<void> {
         }
 
         case 'done': {
-          subagentPhase.set(name, 'done');
-          const pendingTok = peekTokenLine.get(name);
-          if (pendingTok?.trim()) appendPeekLog(name, pendingTok, WHITE);
-          peekTokenLine.delete(name);
-          peekCurrentTool.set(name, null);
-
           const summary = event.summary;
-          const truncated = summary.length > 100 ? summary.slice(0, 97) + '...' : summary;
-          appendPeekLog(name, `── done: ${truncated} ──`, DIM_GRAY);
+          if (!event.neverStarted) {
+            subagentPhase.set(name, 'done');
+            const pendingTok = peekTokenLine.get(name);
+            if (pendingTok?.trim()) appendPeekLog(name, pendingTok, WHITE);
+            peekTokenLine.delete(name);
+            peekCurrentTool.set(name, null);
 
-          if (event.lastInputTokens) {
-            agentContextTokens.set(name, event.lastInputTokens);
+            const truncated = summary.length > 100 ? summary.slice(0, 97) + '...' : summary;
+            appendPeekLog(name, `── done: ${truncated} ──`, DIM_GRAY);
+
+            if (event.lastInputTokens) {
+              agentContextTokens.set(name, event.lastInputTokens);
+            }
           }
 
           const limit = verboseChat ? 200 : 100;
