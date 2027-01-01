@@ -61,6 +61,15 @@ function parseOriginHint(text: string): { channelId: string; topic: string } | n
   return null;
 }
 
+/**
+ * A reaction, an edit, move or deletion, or a system notice arrives as
+ * `mcpl:channel-incoming` too, but is no message of the conversation: its
+ * topic is that of the message it is about, or it names none.
+ */
+function isMarker(metadata: Record<string, unknown> | undefined): boolean {
+  return metadata?.reaction === true || typeof metadata?.change === 'string' || metadata?.system === true;
+}
+
 export class ActivityModule implements Module {
   readonly name = 'activity';
 
@@ -205,6 +214,7 @@ export class ActivityModule implements Module {
         threadId?: string;
         metadata?: Record<string, unknown>;
       };
+      if (isMarker(e.metadata)) return {};
       const merged: Record<string, unknown> = { ...(e.metadata ?? {}) };
       if (e.threadId !== undefined && merged.threadId === undefined) {
         merged.threadId = e.threadId;
