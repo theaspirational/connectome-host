@@ -1042,7 +1042,7 @@ export function App() {
         },
         setOpenFile: (file) => {
           // The viewer was closed before its file came.
-          if (!fileLoading()) return;
+          if (!fileLoading() && !openFile()) return;
           setOpenFile(file);
           setFileLoading(false);
         },

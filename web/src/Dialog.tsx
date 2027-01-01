@@ -31,6 +31,8 @@ export function Dialog(props: {
       onClick={(e) => {
         if (e.target === e.currentTarget && props.backdropCancels !== false && !props.busy) props.onCancel();
       }}
+      // A held Enter would press the button that focus has just moved to.
+      onKeyDown={(e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }}
     >
       {props.children}
     </dialog>

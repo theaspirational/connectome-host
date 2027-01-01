@@ -1,11 +1,13 @@
 /**
  * The Web UI's dialogs: the page's own components, mounted by Solid on stand-in
  * elements. The stand-in `<dialog>` does the browser's part: it starts on the
- * `autofocus` button, and Escape asks with `cancel`, then closes.
+ * `autofocus` button, Escape asks with `cancel`, then closes, and closing gives
+ * focus back. A control that is disabled or taken off the page loses focus, and
+ * one beneath the dialog can be given it, as in Safari.
  */
 import { createRequire } from 'node:module';
 import { plugin } from 'bun';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { UpdateStatus } from '../src/web/update-text.js';
 
 const WEB = new URL('../web/', import.meta.url).pathname;
@@ -22,6 +24,7 @@ class Node extends EventTarget {
   children: Node[] = [];
   parent: Node | undefined;
   open = false;
+  private before: Node | null = null;
   constructor(readonly tag: string, public text = '') { super(); }
 
   all(tag: string): Node[] { return this.children.flatMap((c) => [...(c.tag === tag ? [c] : []), ...c.all(tag)]); }
@@ -35,13 +38,21 @@ class Node extends EventTarget {
     expect(selector).toBe('[autofocus]:enabled');
     return this.all('button').find((b) => b.props.autofocus && !b.props.disabled);
   }
-  focus(): void { page.document.activeElement = this; }
+  get onPage(): boolean { return this.tag === 'root' || this.parent?.onPage === true; }
+  focus(): void {
+    if (this.onPage && !this.props.disabled) page.document.activeElement = this;
+  }
   click(target: Node = this): void { this.props.onClick?.({ target, currentTarget: this }); }
 
-  showModal(): void { this.open = true; this.querySelector('[autofocus]:enabled')?.focus(); }
+  showModal(): void {
+    this.open = true;
+    this.before = page.document.activeElement;
+    this.querySelector('[autofocus]:enabled')?.focus();
+  }
   close(): void {
     if (!this.open) return;
     this.open = false;
+    this.before?.focus();
     this.dispatchEvent(new Event('close'));
   }
   escape(asks: (typeof ESCAPES)[number] = 'refusable'): void {
@@ -58,13 +69,20 @@ page.standIns = {
   createTextNode: (text: string) => new Node('#text', text),
   replaceText: (node: Node, text: string) => { node.text = text; },
   isTextNode: (node: Node) => node.tag === '#text',
-  setProperty: (node: Node, name: string, value: unknown) => { node.props[name] = value; },
+  setProperty: (node: Node, name: string, value: unknown) => {
+    node.props[name] = value;
+    if (name === 'disabled' && value && page.document.activeElement === node) page.document.activeElement = null;
+  },
   insertNode(parent: Node, node: Node, before?: Node) {
     if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1);
     parent.children.splice(before ? parent.children.indexOf(before) : parent.children.length, 0, node);
     node.parent = parent;
   },
-  removeNode(parent: Node, node: Node) { parent.children.splice(parent.children.indexOf(node), 1); node.parent = undefined; },
+  removeNode(parent: Node, node: Node) {
+    parent.children.splice(parent.children.indexOf(node), 1);
+    node.parent = undefined;
+    if (page.document.activeElement && node.contains(page.document.activeElement)) page.document.activeElement = null;
+  },
   getParentNode: (node: Node) => node.parent,
   getFirstChild: (node: Node) => node.children[0],
   getNextSibling: (node: Node) => node.parent?.children[node.parent.children.indexOf(node) + 1],
@@ -109,8 +127,9 @@ afterEach(() => {
   page.document = pageBefore;
 });
 
+beforeEach(() => { page.document = { activeElement: null }; });
+
 async function mount(file: string, component: string, given: object) {
-  page.document = { activeElement: null };
   const module = await import(`${WEB}src/${file}.tsx`);
   const [props, setProps] = createStore({ ...given });
   const root = new Node('root');
@@ -194,7 +213,10 @@ describe('while a rollback runs', () => {
     expect(dialog.props.closedby).toBe('closerequest');
     setProps({ pending: true });
     expect(dialog.props.closedby).toBe('none');
+    let closes = 0;
+    dialog.addEventListener('close', () => { closes++; });
     dialog.escape(asks);
+    expect(closes).toBe(asks === 'refusable' ? 0 : 1);
     dialog.click();
     expect(dialog.open).toBe(true);
     expect(did).toEqual([]);
@@ -207,7 +229,7 @@ describe('while a rollback runs', () => {
     const { dialog, setProps, button } = await mount('Surgery', 'SurgeryDialog', rollback);
     button('Roll back').focus();
     setProps({ pending: true });
-    dialog.focus();
+    expect(page.document.activeElement).toBe(dialog);
     setProps({ pending: false });
     setProps({ result: refused });
     expect(page.document.activeElement!.words).toBe('Close');
@@ -220,6 +242,102 @@ describe('while a rollback runs', () => {
     setProps({ pending: true });
     setProps({ pending: false });
     expect(page.document.activeElement).toBe(note);
+  });
+});
+
+test('focus is in the dialog beneath when the one over it closes, also if what had it is gone', async () => {
+  const { dialog, setProps, button } = await mount('Surgery', 'SurgeryDialog', rollback);
+  dialog.all('input')[0]!.focus();
+  const quit = await mount('App', 'QuitConfirmModal', DIALOGS.quit!.props);
+  setProps({ result: refused });
+  expect(page.document.activeElement).toBe(quit.button('Cancel'));
+  quit.unmount();
+  expect(page.document.activeElement).toBe(button('Close'));
+});
+
+test('focus stays in the dialog on top when the one beneath it goes', async () => {
+  const { unmount } = await mount('Surgery', 'SurgeryDialog', rollback);
+  const { button, dialog } = await mount('App', 'QuitConfirmModal', DIALOGS.quit!.props);
+  unmount();
+  expect(page.document.activeElement).toBe(button('Cancel'));
+  const over = await mount('Update', 'UpdateDialog', DIALOGS.update!.props);
+  page.document.activeElement = null;
+  over.unmount();
+  expect(dialog.contains(page.document.activeElement!)).toBe(true);
+});
+
+test('a held Enter presses nothing in a dialog', async () => {
+  const { dialog } = await mount('Surgery', 'SurgeryDialog', rollback);
+  const pressed = (repeat: boolean): boolean => {
+    const key = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', repeat });
+    dialog.props.onKeyDown(key);
+    return !key.defaultPrevented;
+  };
+  expect([pressed(false), pressed(true)]).toEqual([true, false]);
+});
+
+describe('the file viewer on the page', () => {
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    static last: Socket;
+    readyState = 1;
+    constructor() { super(); Socket.last = this; }
+    send(): void {}
+    close(): void {}
+  }
+  const stubs: Record<string, unknown> = {
+    WebSocket: Socket,
+    ResizeObserver: class { observe(): void {} disconnect(): void {} },
+    fetch: async () => new Response('{}'),
+    window: Object.assign(new EventTarget(), { setInterval, clearInterval, location: { protocol: 'http:', host: 'page' } }),
+  };
+  const all = globalThis as unknown as Record<string, unknown>;
+  const before = Object.keys(stubs).map((name) => [name, Object.getOwnPropertyDescriptor(all, name)] as const);
+  afterAll(() => {
+    for (const [name, was] of before) if (was) Object.defineProperty(all, name, was); else delete all[name];
+  });
+
+  async function filesPanel() {
+    Object.assign(all, stubs);
+    page.document = Object.assign(new EventTarget(), { activeElement: null, visibilityState: 'hidden', hasFocus: () => false });
+    const { root } = await mount('App', 'App', {});
+    const says = (message: object): void => {
+      Socket.last.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+    };
+    const press = (words: string): void => {
+      const button = root.all('button').find((b) => b.words.includes(words))!;
+      button.focus();
+      button.click();
+    };
+    press('Files');
+    says({ type: 'workspace-mounts', loaded: true, mounts: [{ name: 'work', path: '/work', mode: 'read-only' }] });
+    press('work');
+    says({ type: 'workspace-tree', mount: 'work', entries: [{ path: 'a.txt', size: 1 }, { path: 'b.txt', size: 1 }] });
+    return {
+      press,
+      viewer: () => root.all('dialog')[0],
+      comes: (name: string) => says({ type: 'workspace-file', path: `work/${name}`, totalLines: 1, fromLine: 1, toLine: 1, content: name, truncated: false }),
+    };
+  }
+
+  test('stays closed when its file comes after Escape', async () => {
+    const { press, viewer, comes } = await filesPanel();
+    press('a.txt');
+    expect(page.document.activeElement!.words).toBe('close');
+    viewer()!.escape();
+    expect(page.document.activeElement!.words).toStartWith('a.txt');
+    comes('a.txt');
+    expect(viewer()).toBeUndefined();
+  });
+
+  test('shows the file opened next, also when the one given up on comes first', async () => {
+    const { press, viewer, comes } = await filesPanel();
+    press('a.txt');
+    viewer()!.escape();
+    press('b.txt');
+    comes('a.txt');
+    comes('b.txt');
+    expect(viewer()!.all('h2')[0]!.words).toBe('work/b.txt');
   });
 });
 
