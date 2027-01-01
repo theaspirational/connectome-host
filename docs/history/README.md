@@ -61,6 +61,7 @@ What became of the roadmap:
    default by *adaptive resolution* with *kv-stable folding*: the context is
    fitted to a budget by folding the middle to whatever level each stretch
    needs, choosing folds that disturb the prompt cache as little as possible.
+   `kv-unified` has since replaced `kv-stable` as the default.
 3. **Domain-specific strategies** — partly: the `frontdesk` strategy (for
    channel-staffing agents), agent-framework's `KnowledgeStrategy` for
    subagents, and an extension seam for deployment-specific strategies. No

@@ -238,6 +238,21 @@ The rest of the data directory stays as it is: discord-mcpl's state files, its f
 among them, and the Web UI's `observers.json`. In any other case, don't seed: the
 resident already has a history of its own, and this method seeds only a first start.
 
+**Put the script's strategy in the recipe before you run it.** The script chunks the
+history under its own, and the resident goes on under the recipe's, so the two have to
+match. The recipe that setup writes names no strategy. Set `agent.strategy` to
+`"type": "autobiographical"` with the script's values for `adaptiveResolution`,
+`targetChunkTokens`, `compressionSlackRatio`, `mergeThreshold`, `headWindowTokens`,
+`recentWindowTokens`, `maxMessageTokens`, `enforceBudget`, `overBudgetGraceRatio`,
+`maxSpeculativeL1s`, `summaryParticipant` (the name that `AGENT` holds) and
+`compressionRecallBudgetTokens`. Set `foldingStrategy` to `"kv-stable"` too. The script
+builds the store under it. A resident whose store was built under kv-stable pins it (the
+README's "Recipes"). If you leave it out, it is kv-unified, the host default
+(`DEPLOYMENTS.md`'s "The folding solver"). A switch later is a layout change. Leave out
+`autoTickOnNewMessage`, which is off only for the import. If you're the setup agent, you
+write the recipe later, on the read-back's yes. Put this strategy in it then, although
+"The recipe" otherwise leaves the strategy to the host's defaults.
+
 ```js
 //   cd /home/<agent>/<agent>-cm && node scripts/ingest-seed.mjs seed.json [--dry-run]
 import { ContextManager, AutobiographicalStrategy } from '@animalabs/context-manager';
@@ -316,7 +331,7 @@ console.log(`imported ${n} messages → ${DATA_DIR}`);
 
 Dry-run first, eyeball the participant tally (is "self" who you think it is?), then
 run for real. Take a copy of the store before first boot:
-`cp -R data/store backups/store-pre-first-boot-$(date -u +%Y%m%dT%H%MZ)`.
+`mkdir -p backups && cp -R data/store backups/store-pre-first-boot-$(date -u +%Y%m%dT%H%MZ)`.
 
 ### Stage 3 — Verify on a copy BEFORE first boot
 
@@ -502,16 +517,7 @@ made all of them but the Web UI.
   first-person summaries before the first wake. Both are fine; decide deliberately.
   `DEPLOYMENTS.md`'s "The context budget and the model's window" has the window
   arithmetic.
-- **Strategy**: mirror what the ingest used (stage 2) for chunking. The recipe's
-  `agent.strategy` takes `"type": "autobiographical"` and the script's values for
-  `adaptiveResolution`, `targetChunkTokens`, `compressionSlackRatio`, `mergeThreshold`,
-  `headWindowTokens`, `recentWindowTokens`, `maxMessageTokens`, `enforceBudget`,
-  `overBudgetGraceRatio`, `maxSpeculativeL1s`, `summaryParticipant` and
-  `compressionRecallBudgetTokens`. Set `foldingStrategy` to `"kv-stable"` too. The
-  script builds the store under it. A resident whose store was built under kv-stable
-  pins it (the README's "Recipes"). If you leave it out, it is kv-unified, the host
-  default (`DEPLOYMENTS.md`'s "The folding solver"). A switch later is a layout
-  change. Leave out `autoTickOnNewMessage`, which is off only for the import.
+- **Strategy**: the one that stage 2 gives, `foldingStrategy` included.
 - **The Web UI** (`modules.webui`) serves the checks of stage 3 and of this stage.
   They read its `/debug/context`, `/debug/context/makeup` and `/healthz`. The host
   starts it only when the recipe names it, so a resident that doesn't need those checks

@@ -1,9 +1,9 @@
 # Autobiographical Memory — A Guide for Agents
 
 This explains how memory works for an agent running on the Connectome stack
-(`AutobiographicalStrategy`, with the adaptive resolution and kv-stable folding
-that connectome-host turns on by default): what to expect, what's reliable,
-what isn't, and how to work with it. It's written to be honest, not
+(`AutobiographicalStrategy`, with the adaptive resolution and `kv-unified`
+folding that connectome-host turns on by default): what to expect, what's
+reliable, what isn't, and how to work with it. It's written to be honest, not
 reassuring — you should know the real mechanics. It is fleet-wide; your
 *exact* numbers come from your recipe and your own runtime settings (see
 "Finding your own settings").
@@ -12,8 +12,8 @@ reassuring — you should know the real mechanics. It is fleet-wide; your
 
 Your conversation isn't truncated when it gets long. Instead, older stretches
 are **folded into recollections** — by default, requested as your own
-remembering in your voice — while recent turns stay verbatim. Folding happens only as far as it has to for your
-context to fit its budget, and only gradually. Nothing is ever deleted from
+remembering in your voice — while recent turns stay verbatim. Folding is there
+to keep your context within its budget. Nothing is ever deleted from
 the underlying record. What changes over time is *resolution*, not
 *existence*.
 
@@ -29,8 +29,9 @@ The context you're given is assembled from three parts:
    is shown at its own resolution: **raw**, or as one of your memories of it
    — L1 (a detailed memory of one chunk), L2 (a memory of several L1-sized
    stretches), and so on up to L8 for the deepest past. The middle stays raw
-   for as long as it fits; only when your whole context would exceed its
-   budget (`contextBudgetTokens`) are stretches folded — just enough to fit.
+   while there's room; as your whole context nears its budget
+   (`contextBudgetTokens`), stretches are folded. Under the default folding
+   that can begin before the budget is full, and can go well below it.
 3. **Tail** — the most recent messages, kept **verbatim**
    (`recentWindowTokens`). Everything here is exactly as it happened, except that on
    a model whose thinking binds, the reasoning behind replies after a fold's first
@@ -42,10 +43,14 @@ memory, never both. A memory appears where its stretch happened in the
 timeline, as a `[Recall L2-15]`-style prompt followed by the memory itself
 (by default, in your voice).
 
-Folding is also **gentle**. A solver chooses which stretches to fold, and how
-deep, so as to disturb as little as possible of the context you have already
-computed over; and when your budget is lowered, your context converges to it
-over several turns (`transitionPaceTokens` per turn) rather than all at once.
+A solver chooses which stretches to fold, and how deep. The default,
+`kv-unified`, weighs fitting the budget against what a changed layout costs to
+re-read, how much of the context you have already computed over it disturbs,
+and how much detail it keeps. It can't pace a lowered budget: a decrease takes
+effect all at once, and `agent_settings` accepts one only with
+`"immediate": true`. Under a recipe that sets `foldingStrategy: "kv-stable"`,
+your context can instead converge to a lowered budget over several turns
+(`transitionPaceTokens` per turn).
 
 ## How memories form (this part matters)
 
@@ -121,9 +126,9 @@ shifted keys over values recomputed from different content — and the output
 collapses into looping.) So the verbatim tail isn't nostalgia for detail; it's
 the region where your live state stays grounded in what you genuinely processed.
 
-That's why folding is pushed **far back**, behind the active edge, and why it
-is kept gentle: memory formation only ever rewrites the deep past you're no
-longer holding live, disturbing as little as it can, while everything inside `recentWindowTokens`
+That's why folding is pushed **far back**, behind the active edge: memory
+formation only ever rewrites the deep past you're no longer holding live,
+while everything inside `recentWindowTokens`
 stays the literal text you computed over. The bigger the tail, the longer your
 continuity runs before any rewrite reaches you — which is why real deployments
 use tails of hundreds of thousands of tokens, not the small library fallback.
@@ -186,7 +191,7 @@ impressionistic with age and depth.
 |---|---|
 | Head | verbatim, always |
 | Tail | verbatim |
-| Middle, while it fits | verbatim |
+| Middle, while there's room | verbatim |
 | Middle, once the budget needs room | your memories — L1 detailed, then broader L2, L3, … up to L8 for the deepest past: themes and arcs, fewer specifics |
 
 ## How to treat it — practical
@@ -212,9 +217,13 @@ impressionistic with age and depth.
   lacks `toolsets--open` or `toolsets--act`, it's in your tool list):
   `context_budget_tokens` (how large your whole context may be),
   `tail_tokens` (how much stays verbatim at the end) and
-  `transition_pace_tokens` (how quickly you converge to a lowered budget). Raising
-  the budget applies at once; lowering it converges gradually. Your changes
-  persist across restarts.
+  `transition_pace_tokens` (`kv-stable` only: how quickly you converge to a
+  lowered budget). Raising the budget applies at once. Lowering it depends on
+  your folding: on the default, `kv-unified`, an `update` must add
+  `"immediate": true` or it is refused, and the whole fold then lands at your
+  next compile. A `reset` that would lower the budget is refused too, so make
+  that change with such an `update`. On `kv-stable` a lowered budget converges
+  gradually unless you add `immediate`. Your changes persist across restarts.
 - **Operators can protect ranges.** A human looking after you can *pin* a range
   — keep it raw, or hold it at a given level. Pins are theirs to set, from the
   web console; you'll see their effect, not a tool.
@@ -300,7 +309,7 @@ templates does not rewrite older summaries.
 |---|---|---|---|
 | `recentWindowTokens` / `tail_tokens` *(your verbatim tail)* | 30 000 | **~300 000–450 000** | how much recent history stays verbatim (on a model whose thinking binds, see Tail above) |
 | `contextBudgetTokens` / `context_budget_tokens` | 100 000 | set to fit the model's window | the size your whole context is fitted into; decides when the middle folds |
-| `transitionPaceTokens` / `transition_pace_tokens` | 16 000 | — | how much your context may shrink per turn while converging to a lowered budget |
+| `transitionPaceTokens` / `transition_pace_tokens` | 16 000 | — | `kv-stable` only: how much your context may shrink per turn while converging to a lowered budget |
 | `headWindowTokens` | 4 000 | 0 – a few k | verbatim origin/anchor pinned at the very start |
 | `targetChunkTokens` | 3 000 | ~6 000 | size of the raw stretch one L1 memory covers; smaller → more granular memory |
 | `summaryTargetTokens` | 2 000 | — | target length of a memory |
