@@ -134,6 +134,12 @@ describe('LoggingProviderAdapter and the request echo in rawResponse', () => {
     expect('rawResponseOmittedBytes' in row).toBe(false);
   });
 
+  test('a raw response that is an array is logged as one', async () => {
+    const path = logFile();
+    await call(new LoggingProviderAdapter(answering(answer({ raw: [kept] })), path, { fullPayloads: false }), 'complete');
+    expect(record(path).rawResponse).toEqual([kept]);
+  });
+
   // Through membrane's Responses adapter, whose `raw` is the terminal
   // response object as the endpoint sent it. Public recordings of Codex backend
   // streams end in one that repeats `instructions` and `tools`, with no `input`:

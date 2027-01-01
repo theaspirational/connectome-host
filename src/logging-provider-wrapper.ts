@@ -112,7 +112,7 @@ const REQUEST_ECHO_FIELDS = ['instructions', 'tools', 'input'];
  * caller holds the response itself. An empty field stays.
  */
 function withoutRequestEcho(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object') return { rawResponse: raw ?? null };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { rawResponse: raw ?? null };
   const rawResponse: Record<string, unknown> = { ...raw };
   const omitted: Record<string, number> = {};
   for (const field of REQUEST_ECHO_FIELDS) {
