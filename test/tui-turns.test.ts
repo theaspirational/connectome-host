@@ -829,6 +829,16 @@ describe('a finished spawn and a later fork of its name, through runTui', () => 
     expect(spawned).not.toContain('never ran');
     for (const frame of [forked, spawned]) expect(frame).toContain('| peek: web');
   }, 40000);
+
+  test("a peek opens with the live run's stream, though a branch switch ended its entry, and the earlier run's doesn't", async () => {
+    const steps = await play('peek-after-switch');
+    const forked = steps.get('peek fork')!.frame;
+    expect(forked).toContain('task: the forked task');
+    expect(forked).toContain('the live run streams');
+    const spawned = steps.get('peek spawn')!.frame;
+    expect(spawned).toContain('task: the spawned task');
+    expect(spawned).not.toContain('the live run streams');
+  }, 40000);
 });
 
 describe("the TUI's numbered fork phases, through runTui", () => {

@@ -909,7 +909,7 @@ describe('a resume that ends before its run starts', () => {
     } finally { await h.cleanup(); }
   }, 30_000);
 
-  test('a resume whose context fails to reopen is reported failed and leaves no run listed as running', async () => {
+  test('a resume whose context fails to reopen is reported failed and leaves no run listed as running, and its entry names its launcher', async () => {
     const h = await harness();
     try {
       failedRecord(h, 'spawn-reopen-1', 'reopen-1');
@@ -917,8 +917,9 @@ describe('a resume that ends before its run starts', () => {
       const resumed = await h.call('resume', { name: 'reopen-1' });
       expect(resumed.success).toBe(true);
       await h.until(() => said(h, "[Subagent 'reopen-1' failed]"), 'the failure reaches the parent');
-      const entries = (h.subagent as unknown as { activeSubagents: Map<string, { name: string; status: string }> }).activeSubagents;
+      const entries = (h.subagent as unknown as { activeSubagents: Map<string, { name: string; status: string; parent?: string }> }).activeSubagents;
       expect([...entries.values()].filter((e) => e.name === 'reopen-1' && e.status === 'running')).toEqual([]);
+      expect(entries.get('spawn-reopen-1')).toMatchObject({ status: 'failed', parent: 'parent' });
       expect(h.subagent.getConcurrencyStatus().active).toBe(0);
     } finally { await h.cleanup(); }
   }, 30_000);

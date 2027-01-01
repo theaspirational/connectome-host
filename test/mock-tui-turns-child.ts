@@ -32,7 +32,8 @@ const subagents = {
   activeSubagents: new Map(),
   parentMap: new Map(),
   restoreFromStore() {},
-  peek: async () => [],
+  /** The live run's snapshot, which the module gives by name alone. */
+  peek: async () => (scenario === 'peek-after-switch' ? [{ currentStream: 'the live run streams', pendingToolCalls: [] }] : []),
   onPeekStream(name: string, listener: Listener) { peekListeners.set(name, listener); return () => { peekListeners.delete(name); }; },
   isSubagentAgent: (agentName: string) => agentName === 'spawn-1',
   cancelAll() { aborts.push('cancelAll'); return 1; },
@@ -95,7 +96,7 @@ function fakeFramework(name: string) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
     getAllModules: () => (scenario === 'compression-hold' ? [fleet]
-      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name', 'name-reused-below'].includes(scenario) ? [subagents] : []),
+      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name', 'name-reused-below', 'peek-after-switch'].includes(scenario) ? [subagents] : []),
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -556,6 +557,22 @@ async function play(): Promise<void> {
     await pressed(() => mockInput.pressArrow('down'), 'Down');
     await pressed(() => mockInput.pressEnter(), 'Enter');
     await step('fleet');
+  } else if (scenario === 'peek-after-switch') {
+    // A branch switch ended the entry of a fork that goes on, and a spawn of its name finished before it.
+    const launched = Date.now();
+    for (const [key, type, status, startedAt] of [['spawn-web', 'spawn', 'completed', launched - 1000], ['web', 'fork', 'cancelled', launched]] as const) {
+      subagents.activeSubagents.set(key, { name: 'web', type, task: `the ${type}ed task`, status, startedAt, completedAt: launched, toolCallsCount: 0 });
+    }
+    await until(async () => (await frame()).includes('Session: first'), 'initial render');
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(async () => (await frame()).match(/web  \[/g)?.length === 2, 'the rows');
+    for (const at of ['peek spawn', 'peek fork']) {
+      await pressed(() => mockInput.pressArrow('down'), 'Down');
+      await pressed(() => mockInput.pressKey('p'), 'p');
+      await until(async () => (await frame()).includes('| peek: '), "the status line's next redraw");
+      await step(at);
+      await pressed(() => mockInput.pressKey('p'), 'p');
+    }
   } else if (scenario === 'repeated-failures') {
     const sub = 'spawn-web-1700000000000';
     for (let i = 0; i < 3; i++) {

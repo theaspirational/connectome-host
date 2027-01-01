@@ -274,7 +274,7 @@ export interface ActiveSubagent {
 
 const SPAWN_KEY_PREFIX = 'spawn-';
 
-/** A run's key in activeSubagents. A fork's name can't begin with the prefix (reservedForkName), so a spawn and a fork never share one. */
+/** A run's key in activeSubagents. A fork's name can't begin with the prefix (reservedForkName), so no spawn and fork share one, but for a fork an earlier release launched. */
 export function subagentKey(type: 'spawn' | 'fork', name: string): string {
   return type === 'spawn' ? `${SPAWN_KEY_PREFIX}${name}` : name;
 }
@@ -3287,8 +3287,8 @@ export class SubagentModule implements Module {
     const now = Date.now();
     const entry: ActiveSubagent = { name, type: launch.kind, task: (record.metadata as { task?: string }).task ?? '', status: 'running', startedAt: now, lastActivityAt: now, lastActivityMono: monotonicNow(), toolCallsCount: 0, findingsCount: 0 };
     const entryKey = subagentKey(launch.kind, name);
-    // Its launch's, until settleResumedParent: parentMap's link can be another run's of this name.
-    entry.parent = this.activeSubagents.get(entryKey)?.parent;
+    // Its record's, until settleResumedParent: parentMap's link, and the entry it replaces, can be another run's of this name.
+    entry.parent = record.relationships.spawnedBy ?? record.orphaned?.formerParent.agent;
     try {
       this.activeSubagents.set(entryKey, entry);
       this.slotOf.set(entry, slot);

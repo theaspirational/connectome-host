@@ -1914,8 +1914,8 @@ export async function runTui(app: AppContext): Promise<void> {
 
     if (!peekLogs.has(key)) peekLogs.set(key, []);
 
-    // A name's snapshot is of the run of it that goes on.
-    if (subMod && sa.status === 'running') {
+    // A name's snapshot is of its newest run, which can be live with its entry ended: a branch switch ends the entries.
+    if (subMod && newestEntryKey(sa.name) === key) {
       subMod.peek(sa.name).then(snapshots => {
         if (snapshots.length > 0 && state.viewMode === 'peek' && state.peekTarget === key) {
           const snap = snapshots[0]!;
