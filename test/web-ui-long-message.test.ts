@@ -9,7 +9,7 @@ import { createChat } from '../web/src/chat.js';
 import { BASIC, startObservedHost, type Connection, type ObservedHost } from './web-ui-observed-host.js';
 
 const LONG = `long-echo-probe ${'c'.repeat(70_000)}`;
-const PNG = 'iVBORw0KGgo=';
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 test('an image names the part of a long message that it is stored in', () => {
   const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: PNG } };
