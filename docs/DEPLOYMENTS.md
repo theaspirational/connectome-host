@@ -776,11 +776,23 @@ each way open now, Go back's included. Restart and Go back say what they'll do
 before you confirm them. An observer whose grant holds `health` sees the words
 without the buttons. Unless the grant holds `ops` too, the observer sees no
 errors or reasons either.
-- **The notice:** the host reads npm's registry, or the registry that
-  `npm_config_registry` names in its environment, at start and once a day. It
-  doesn't read a registry set only in an `.npmrc`, and it sends no token. So for
-  a mirror, set `npm_config_registry` in the service's environment. A registry
-  that needs a token answers the read with its error, which `/update` shows.
+- **The notice:** the host reads the registry that npm would install the release
+  from, at start and once a day, and sends it the token, or the user and
+  password, that npm is configured to send there. As npm does, it takes `@animalabs:registry` where
+  that's set, else `registry`, else npm's own registry. For each of them, the
+  service's environment (`npm_config_registry`) comes first, then the `.npmrc` of
+  the user that the service runs as, then npm's global one. So
+  `@animalabs:registry` in an `.npmrc` is used even when `npm_config_registry` is
+  set. Update installs each release in a new directory. So neither it nor the
+  notice reads an `.npmrc` in the install's own directory: put the settings in the
+  user's. A plain install of the package, which updates by hand, does have its
+  directory's `.npmrc` read, ahead of the user's. For an install made with bun,
+  the notice leaves out npm's global `.npmrc`, as bun does, and it doesn't read
+  bun's own settings, such as a `bunfig.toml` or `BUN_CONFIG_REGISTRY`. Of npm's
+  settings for the connection, the notice follows `cafile` and `strict-ssl`, but
+  not `ca`, a proxy or a client certificate. For a proxy, set `HTTPS_PROXY` in the
+  service's environment. When the registry refuses the read, `/update` shows its error,
+  without the credentials.
   When a newer release is out, the host's log, `/update`, the Web UI's banner
   and the `update` section of `/healthz` say so. They say what the releases
   since then cost: which are breaking, which write each resident's prompt cache

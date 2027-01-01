@@ -381,7 +381,7 @@ describe("a host's update, on a real start", () => {
     });
     try {
       const { stderr } = startHost(dir, index, root, {}, {}, false, {
-        CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`,
+        CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`, npm_config_userconfig: '/dev/null',
       });
       await until(() => stderr().includes('[update] Notes:'), 20_000, 'the start logs the notice');
       expect(stderr()).toContain(`[update] connectome-host 99.0.0 is out; this host runs ${running}.\n[update] Breaking: 99.0.0.`);
@@ -557,7 +557,7 @@ describe('a slash command in batch mode', () => {
     try {
       const env: Record<string, string | undefined> = {
         ...process.env, ANTHROPIC_API_KEY: 'sk-test-update-commit', DATA_DIR: join(dir, 'data'),
-        CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`,
+        CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`, npm_config_userconfig: '/dev/null',
       };
       delete env.CONNECTOME_INSTALL_ROOT;
       delete env.NO_UPDATE_NOTIFIER;

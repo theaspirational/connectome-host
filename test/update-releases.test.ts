@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { DEFAULT_REGISTRY, candidateOf, rangeOf, readReleases, registryOf, releasesOf, shownRegistry } from '../src/update/releases.js';
+import { candidateOf, rangeOf, readReleases, releasesOf, shownRegistry } from '../src/update/releases.js';
 
 const manifest = {
   versions: {
@@ -39,11 +39,6 @@ describe('releasesOf', () => {
 });
 
 describe('reading the registry', () => {
-  test("is npm's registry unless npm_config_registry names another", () => {
-    expect(registryOf({})).toBe(DEFAULT_REGISTRY);
-    expect(registryOf({ npm_config_registry: 'https://npm.example/repo' })).toBe('https://npm.example/repo/');
-  });
-
   test("asks for the full manifest, and says why one can't be read", async () => {
     const asked: Array<[string, RequestInit | undefined]> = [];
     const answering = (response: () => Response) => (async (url: string, init?: RequestInit) => {
@@ -77,6 +72,28 @@ describe('reading the registry', () => {
     const notJson = await readReleases(secret, garbled).then(() => '', (error: Error) => error.message);
     expect(notJson).toStartWith('The registry at https://r.example/npm/ sent a manifest');
     expect(notJson).not.toContain('s3cret');
+  });
+
+  test('sends credentials to the registry alone, never on to where it redirects, and never names them', async () => {
+    const got: Array<[string, string | null]> = [];
+    const serve = (name: string, answer: () => Response) => Bun.serve({
+      port: 0, hostname: '127.0.0.1',
+      fetch: (request) => { got.push([name, request.headers.get('authorization')]); return answer(); },
+    });
+    const elsewhere = serve('elsewhere', () => Response.json(manifest));
+    const registry = serve('registry', () => Response.redirect(`http://127.0.0.1:${elsewhere.port}/`, 302));
+    try {
+      expect(await readReleases(`http://127.0.0.1:${registry.port}/`, fetch, undefined, { authorization: 'Bearer t0ken' })).toHaveLength(5);
+      expect(got).toEqual([['registry', 'Bearer t0ken'], ['elsewhere', null]]);
+    } finally {
+      await registry.stop(true);
+      await elsewhere.stop(true);
+    }
+    const quoting = (async (_url: string, init?: RequestInit) => {
+      throw new Error(`bad header ${new Headers(init?.headers).get('authorization')}`);
+    }) as unknown as typeof fetch;
+    await expect(readReleases('https://r.example/', quoting, undefined, { authorization: 'Bearer t0ken' }))
+      .rejects.toThrow("The registry at https://r.example/ couldn't be read: bad header Bearer ***");
   });
 
   test('gives up on a registry that answers nothing within its time', async () => {

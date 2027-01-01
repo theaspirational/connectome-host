@@ -1,0 +1,110 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DEFAULT_REGISTRY, registryOf } from '../src/update/npm-config.js';
+
+let dir: string;
+let home: string;
+let project: string;
+beforeEach(() => {
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'npm-config-')));
+  home = join(dir, 'home');
+  project = join(dir, 'project');
+});
+afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+function write(path: string, text: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+  return path;
+}
+
+const read = (env: Record<string, string> = {}, manager: 'npm' | 'bun' = 'npm') =>
+  registryOf({ HOME: home, ...env }, { project, manager });
+const urlOf = (env: Record<string, string> = {}) => read(env).url;
+
+describe('the registry', () => {
+  test("is npm's own unless one is configured, and the environment comes before the project's, the user's and the global .npmrc", () => {
+    expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null, tls: {} });
+    const global = { npm_config_globalconfig: write(join(dir, 'global'), 'registry=https://global.example\n') };
+    expect(urlOf(global)).toBe('https://global.example/');
+    write(join(home, '.npmrc'), 'registry = https://user.example/repo ; the mirror\n');
+    expect(urlOf(global)).toBe('https://user.example/repo/');
+    write(join(project, '.npmrc'), 'registry="https://project.example/"\n');
+    expect(urlOf(global)).toBe('https://project.example/');
+    expect(urlOf({ ...global, npm_config_registry: 'https://env.example' })).toBe('https://env.example/');
+    expect(urlOf({ ...global, NPM_CONFIG_REGISTRY: 'https://upper.example' })).toBe('https://upper.example/');
+  });
+
+  test("is the scope's before any other, wherever each is set", () => {
+    write(join(home, '.npmrc'), '@animalabs:registry=https://scoped.example/\n@other:registry=https://other.example/\n');
+    write(join(project, '.npmrc'), 'registry=https://project.example/\n');
+    expect(urlOf({ npm_config_registry: 'https://env.example/' })).toBe('https://scoped.example/');
+  });
+
+  test("passes over what npm does: comments, a section's keys, an empty variable, and a registry that isn't a URL", () => {
+    write(join(home, '.npmrc'), '# registry=https://comment.example/\nregistry=https://user.example/\n[section]\nregistry=https://section.example/\n');
+    write(join(project, '.npmrc'), 'registry=nonsense\n');
+    expect(urlOf({ npm_config_registry: '' })).toBe('https://user.example/');
+  });
+
+  test("says that the scope's isn't a URL without naming it", () => {
+    write(join(home, '.npmrc'), '@animalabs:registry=me:s3cret@r.example\n');
+    expect(() => read()).toThrow("What npm's configuration sets as @animalabs:registry isn't a URL.");
+  });
+
+  test("finds the user's .npmrc where userconfig says, and the global one under npm's prefix or its node's", () => {
+    write(join(home, 'elsewhere'), 'registry=https://elsewhere.example/\n');
+    expect(urlOf({ npm_config_userconfig: '~/elsewhere' })).toBe('https://elsewhere.example/');
+    write(join(dir, 'node', 'etc', 'npmrc'), 'registry=https://node.example/\n');
+    const node = write(join(dir, 'node', 'bin', 'node'), '#!/bin/sh\n');
+    chmodSync(node, 0o755);
+    mkdirSync(join(dir, 'bin'));
+    symlinkSync(node, join(dir, 'bin', 'node'));
+    const PATH = join(dir, 'bin');
+    expect(urlOf({ PATH })).toBe('https://node.example/');
+    expect(read({ PATH }, 'bun').url).toBe(DEFAULT_REGISTRY);
+    write(join(dir, 'prefix', 'etc', 'npmrc'), 'registry=https://prefix.example/\n');
+    const npm = join(dir, 'node', 'lib', 'node_modules', 'npm');
+    chmodSync(write(join(npm, 'bin', 'npm-cli.js'), '#!/bin/sh\n'), 0o755);
+    write(join(npm, 'npmrc'), `prefix=${join(dir, 'prefix')}\n`);
+    symlinkSync(join(npm, 'bin', 'npm-cli.js'), join(dir, 'bin', 'npm'));
+    expect(urlOf({ PATH })).toBe('https://prefix.example/');
+  });
+});
+
+test("the connection trusts what cafile and strict-ssl say, and goes on without a cafile that isn't there", () => {
+  write(join(home, 'ca.pem'), 'the mirror\'s CA');
+  write(join(home, '.npmrc'), 'cafile=~/ca.pem\n');
+  expect(read().tls).toEqual({ ca: "the mirror's CA" });
+  expect(read({ npm_config_cafile: join(dir, 'missing.pem'), npm_config_strict_ssl: 'false' }).tls).toEqual({ rejectUnauthorized: false });
+});
+
+describe('the credentials', () => {
+  const authorization = (npmrc: string, env: Record<string, string> = {}) => {
+    write(join(home, '.npmrc'), npmrc);
+    return read(env).authorization;
+  };
+
+  test('are those of the registry read, by its host, port and path, and of no other', () => {
+    const registry = '@animalabs:registry=https://r.example:8443/npm/private/\n';
+    expect(authorization(`${registry}//r.example:8443/npm/private/:_authToken=exact\n//r.example:8443/:_authToken=host\n`)).toBe('Bearer exact');
+    expect(authorization(`${registry}//r.example:8443/:_authToken=host\n`)).toBe('Bearer host');
+    expect(authorization(`${registry}//r.example/:_authToken=port\n//r.example:8443/npm/other/:_authToken=path\n` +
+      '//registry.npmjs.org/:_authToken=npmjs\n_authToken=bare\n')).toBeNull();
+  });
+
+  test("don't follow a registry that the environment names instead", () => {
+    const npmrc = 'registry=https://user.example/\n//user.example/:_authToken=user\n';
+    expect(authorization(npmrc)).toBe('Bearer user');
+    expect(authorization(npmrc, { npm_config_registry: 'https://env.example/' })).toBeNull();
+  });
+
+  test('take a variable of the environment, and can be a user and password', () => {
+    const registry = 'registry=https://r.example/\n';
+    expect(authorization(`${registry}//r.example/:_authToken=\${NPM_TOKEN}\n`, { NPM_TOKEN: 'from-env' })).toBe('Bearer from-env');
+    expect(authorization(`${registry}//r.example/:_auth=bWU6cHc=\n`)).toBe('Basic bWU6cHc=');
+    expect(authorization(`${registry}//r.example/:username=me\n//r.example/:_password=cHc=\n`)).toBe('Basic bWU6cHc=');
+  });
+});

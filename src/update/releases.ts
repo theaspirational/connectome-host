@@ -3,9 +3,7 @@
  * so this asks for the full one.
  */
 import { EXACT_VERSION, PACKAGE } from './install.js';
-
-/** npm's registry, when `npm_config_registry` doesn't name another. */
-export const DEFAULT_REGISTRY = 'https://registry.npmjs.org/';
+import type { Registry } from './npm-config.js';
 
 export const READ_TIMEOUT_MS = 10_000;
 
@@ -16,16 +14,6 @@ export interface Release {
   bunFloor: string | null;
   breaking: boolean | null;
   cacheWrite: boolean | null;
-}
-
-/** The registry the host reads: the one `npm_config_registry` names, else
- *  npm's own. A registry set only in an `.npmrc`, such as a scoped
- *  `@animalabs:registry=`, isn't read, and the read carries no token, so
- *  a mirror is named in the service's environment for the notice to read
- *  it. */
-export function registryOf(env: Record<string, string | undefined> = process.env): string {
-  const registry = env.npm_config_registry || DEFAULT_REGISTRY;
-  return registry.endsWith('/') ? registry : `${registry}/`;
 }
 
 export function releasesOf(manifest: unknown): Release[] {
@@ -67,14 +55,19 @@ export function shownRegistry(registry: string): string {
 
 export async function readReleases(
   registry: string, fetchManifest: typeof fetch = fetch, timeoutMs: number = READ_TIMEOUT_MS,
+  { authorization = null, tls = {} }: Partial<Omit<Registry, 'url'>> = {},
 ): Promise<Release[]> {
   const url = `${registry}${PACKAGE.replace('/', '%2f')}`;
   const shown = shownRegistry(registry);
-  const reason = (error: unknown): string =>
-    (error instanceof Error ? error.message : String(error)).split(registry).join(shown);
+  const reason = (error: unknown): string => {
+    const text = (error instanceof Error ? error.message : String(error)).split(registry).join(shown);
+    return authorization === null ? text : text.split(authorization.replace(/^\w+ /, '')).join('***');
+  };
+  const headers = { accept: 'application/json', ...(authorization === null ? {} : { authorization }) };
   let response: Response;
   try {
-    response = await fetchManifest(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    // fetch drops the authorization on a redirect to another host or port.
+    response = await fetchManifest(url, { headers, tls, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     throw new Error(`The registry at ${shown} couldn't be read: ${reason(error)}`);
   }

@@ -212,7 +212,7 @@ test('in readline mode, a notice of a newer release that comes while the prompt 
       return Response.json({ versions: { [RUNNING]: {}, '99.0.0': { connectomeRelease: { breaking: true, cacheWrite: false } } } });
     },
   });
-  const session = startReadline({ env: { CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}` } });
+  const session = startReadline({ env: { CONNECTOME_UPDATE_CHECK: '1', npm_config_registry: `http://127.0.0.1:${registry.port}`, npm_config_userconfig: '/dev/null' } });
   try {
     await prompted(session);
     session.type('ab');

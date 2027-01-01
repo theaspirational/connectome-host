@@ -139,7 +139,8 @@ function hostUpdate(setup: Partial<UpdateSetup> & {
     here: setup.here !== undefined ? setup.here : setup.root ? { root: setup.root, release: setup.running ?? '0.12.1' } : null,
     running: setup.running ?? '0.12.1',
     host: { framework: setup.frameworks ?? (() => framework), fleet: () => setup.fleet ?? null },
-    env: setup.env ?? {},
+    env: { HOME: '/nonexistent', ...setup.env },
+    hostRoot: setup.hostRoot,
     bun: setup.bun ?? '1.4.4',
     fetchManifest: setup.fetchManifest ?? registry({}).fetchManifest,
     installOps: setup.installOps,
@@ -209,6 +210,48 @@ describe('the notice', () => {
     ]);
     await update.readRegistry();
     expect(log).toHaveLength(7);
+  });
+
+  test("reads the registry an update's npm would, with its token: the user's .npmrc, and the directory's only for an install by hand", async () => {
+    const { root } = install('0.12.1');
+    const home = join(root, 'home');
+    mkdirSync(home);
+    writeFileSync(join(home, '.npmrc'), '@animalabs:registry=https://user.example/npm/\n//user.example/npm/:_authToken=user-token\ncafile=~/ca.pem\n');
+    writeFileSync(join(home, 'ca.pem'), 'a CA');
+    writeFileSync(join(root, '.npmrc'), '@animalabs:registry=https://project.example/\n');
+    const asked: Array<[string, string | null]> = [];
+    const trusted: unknown[] = [];
+    const fetchManifest = (async (url: string, init?: BunFetchRequestInit) => {
+      trusted.push(init?.tls);
+      asked.push([url, new Headers(init?.headers).get('authorization')]);
+      return new Response('', { status: 401 });
+    }) as unknown as typeof fetch;
+    const updating = hostUpdate({ root, fetchManifest, env: { HOME: home } });
+    const check = await updating.update.readRegistry();
+    expect(check).toMatchObject({ ok: false, error: 'The registry at https://user.example/npm/ answered 401 for @animalabs/connectome-host.' });
+    const answer = await updating.update.install();
+    expect([...answer.lines, ...updating.log].join('\n')).not.toContain('user-token');
+    const byHand = hostUpdate({ hostRoot: join(root, RELEASE_HOST), fetchManifest, env: { HOME: home } });
+    await byHand.update.readRegistry();
+    expect(asked).toEqual([
+      ['https://user.example/npm/@animalabs%2fconnectome-host', 'Bearer user-token'],
+      ['https://user.example/npm/@animalabs%2fconnectome-host', 'Bearer user-token'],
+      ['https://project.example/@animalabs%2fconnectome-host', null],
+    ]);
+    expect(trusted).toEqual([{ ca: 'a CA' }, { ca: 'a CA' }, { ca: 'a CA' }]);
+  });
+
+  test("leaves out npm's global .npmrc for an install whose lockfile is bun's", async () => {
+    const { root } = install('0.12.1');
+    writeFileSync(join(root, 'global-npmrc'), 'registry=https://global.example/\n');
+    const env = { npm_config_globalconfig: join(root, 'global-npmrc') };
+    const { fetchManifest, asked } = registry({});
+    await hostUpdate({ root, fetchManifest, env }).update.readRegistry();
+    writeFileSync(join(root, 'releases', '0.12.1', 'bun.lock'), '');
+    await hostUpdate({ root, fetchManifest, env }).update.readRegistry();
+    expect(asked).toEqual([
+      'https://global.example/@animalabs%2fconnectome-host', 'https://registry.npmjs.org/@animalabs%2fconnectome-host',
+    ]);
   });
 
   test('says none is breaking only when every version says so, and names an unmet Bun floor', () => {

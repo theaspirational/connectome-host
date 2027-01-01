@@ -5,15 +5,17 @@ import {
   ContractError, askedBy, installPaths, isSwitchQuiesce, readCurrent, readJournal, releaseDir, SUPERVISED_ENV,
   unsyncedText, writeMark,
 } from './contract.js';
-import type { ReleaseHere } from './host.js';
-import { EXACT_VERSION, hostProblem, installRelease, machineInstallOps, type InstallOps } from './install.js';
+import { HOST_ROOT, type ReleaseHere } from './host.js';
+import { EXACT_VERSION, hostProblem, installRelease, machineInstallOps, managerOf, type InstallOps } from './install.js';
 import { RELEASE_HOST, goBackOffer } from './launcher.js';
 import { installCommandAt } from './install-command-name.js';
+import { registryOf } from './npm-config.js';
 import {
   NOT_THE_SWITCHS, SERVING, lookAtChildren, quiesceForSwitch, resumeAfterSwitchQuiesce, type QuiesceFramework,
   type SwitchFleet,
 } from './quiesce.js';
-import { candidateOf, rangeOf, readReleases, registryOf, type Release } from './releases.js';
+import { candidateOf, rangeOf, readReleases, type Release } from './releases.js';
+import { installHolding } from './setup.js';
 import { readTrialLog } from './trial-log.js';
 import {
   ARMED_RETRY, ASKS_NOBODY, COMMAND_WAYS, GO_BACK_UNREAD, LAST_SWITCH, PHASE, QUIET_MOMENT, TOOL_CANCEL, TOOL_WAYS,
@@ -62,6 +64,8 @@ export interface HostStop {
 export interface UpdateSetup {
   here: ReleaseHere | null;
   running: string;
+  /** Where this host's package is; HOST_ROOT unless set. */
+  hostRoot?: string;
   host: UpdateHost;
   headless?: boolean;
   env?: Record<string, string | undefined>;
@@ -616,7 +620,11 @@ export class HostUpdate {
 
   private async releases(): Promise<Release[]> {
     const setup = this.need();
-    return readReleases(registryOf(setup.env ?? process.env), setup.fetchManifest ?? fetch);
+    const project = setup.here === null ? installHolding(setup.hostRoot ?? HOST_ROOT) : null;
+    const lockedIn = setup.here === null ? project : releaseDir(setup.here.root, setup.here.release);
+    const { url, ...access } = registryOf(setup.env ?? process.env,
+      { project, manager: lockedIn === null ? 'npm' : managerOf(lockedIn) });
+    return readReleases(url, setup.fetchManifest ?? fetch, undefined, access);
   }
 
   private checkFrom(releases: Release[], at: string): ReadCheck {
