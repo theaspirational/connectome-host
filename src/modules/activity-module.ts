@@ -82,8 +82,8 @@ export class ActivityModule implements Module {
   private unsubscribeTrace: (() => void) | null = null;
 
   private lastMetadata = new Map<string, Record<string, unknown>>();
-  /** The message a channel's hint was taken from; none if it came from
-   *  elsewhere, and then no move changes it. */
+  /** The message a channel's hint was taken from; none once a workspace file
+   *  named another topic, and then no move changes the hint. */
   private hintMessageId = new Map<string, string>();
 
   constructor(private readonly config: ActivityModuleConfig = {}) {}
@@ -233,7 +233,9 @@ export class ActivityModule implements Module {
       const pushed = addressedPush(event);
       if (pushed) {
         this.lastMetadata.set(pushed.channelId, { ...pushed.origin });
-        this.hintMessageId.delete(pushed.channelId);
+        const { messageId } = pushed.origin;
+        if (typeof messageId === 'string') this.hintMessageId.set(pushed.channelId, messageId);
+        else this.hintMessageId.delete(pushed.channelId);
       }
     }
     else if (event.type === 'workspace:created' || event.type === 'workspace:modified') {
@@ -264,7 +266,7 @@ export class ActivityModule implements Module {
         if (origin && this.channels.has(origin.channelId)) {
           const prior = this.lastMetadata.get(origin.channelId) ?? {};
           this.lastMetadata.set(origin.channelId, { ...prior, topic: origin.topic });
-          this.hintMessageId.delete(origin.channelId);
+          if (prior.topic !== origin.topic) this.hintMessageId.delete(origin.channelId);
         }
       } catch {
       }

@@ -87,6 +87,22 @@ test('a topic named by a file stays when the last message is moved', async () =>
   expect(nextHint()).toMatchObject({ topic: 'from-a-file' });
 });
 
+test('a file naming the topic typing is in already leaves it following the last message', async () => {
+  const { module, nextHint, incoming } = await setUp();
+  await incoming({ topic: 'from-a-file' }, 'from-a-file');
+  await module.onProcess({ type: 'workspace:created', paths: ['files/job.md'] } as never, {} as never);
+  await incoming({ ...moved, previousTopic: 'from-a-file' });
+  expect(nextHint()).toEqual({ topic: '✔ standup', threadId: '✔ standup' });
+});
+
+test('moving the message an addressed push brought takes typing along', async () => {
+  const { module, nextHint, incoming } = await setUp();
+  const origin = { mcplChannelId: 'zulip:general', messageId: '7', topic: 'standup' };
+  await module.onProcess({ type: 'mcpl:push-event', tags: ['chat:addressed', 'chat:from-human'], origin } as never, {} as never);
+  await incoming(moved);
+  expect(nextHint()).toEqual({ ...origin, topic: '✔ standup', threadId: '✔ standup' });
+});
+
 test('a topic named by an addressed push stays when the message before it is moved', async () => {
   const { module, nextHint, incoming } = await setUp();
   await incoming({ topic: 'standup' }, 'standup');
