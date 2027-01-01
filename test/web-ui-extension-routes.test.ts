@@ -81,3 +81,11 @@ test('after a session switch the routes are those of the extensions loaded for i
   await open('second');
   expect((await post({ ...auth, origin })).text).toBe('second POST audio');
 });
+
+// The last one: from here on this host answers nothing.
+test('once the host stops, a route of an extension does nothing either', async () => {
+  module.refuseFromNowOn();
+  const answer = await post({ ...auth, origin });
+  expect(answer.status).toBe(503);
+  expect(answer.text).not.toContain('audio');
+});

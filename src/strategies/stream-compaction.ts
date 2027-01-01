@@ -139,6 +139,8 @@ export class StreamCompaction extends CompactingStrategy {
     // A copy for a fork of this one is asked for with all the room there is, and compacts by itself.
     const room = Math.max(1, at + Math.min(RESERVE_TOKENS, at), opts?.dryRun ? budget.maxTokens - budget.reserveForResponse : 0);
     const entries = super.select(store, log, { ...budget, maxTokens: room + budget.reserveForResponse }, opts);
-    return opening.length > 0 ? [...opening, ...entries] : entries;
+    // A window starts at the call where it would start at its result, and the opening may have that call already.
+    const held = new Set(opening.flatMap(({ sourceMessageId }) => sourceMessageId ?? []));
+    return opening.length > 0 ? [...opening, ...entries.filter(({ sourceMessageId }) => sourceMessageId === undefined || !held.has(sourceMessageId))] : entries;
   }
 }

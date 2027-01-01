@@ -19,6 +19,7 @@ import { createBranchState, handleCommand } from '../src/commands.js';
 import { emptyExtensionRegistry } from '../src/extensions.js';
 import { buildFrameworkAgentConfig, membraneCachingOverride } from '../src/framework-agent-config.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
+import { StreamCompaction } from '../src/strategies/stream-compaction.js';
 import { LoggingAnthropicAdapter } from '../src/logging-adapter.js';
 import { supportsPrivateAttemptView } from '../src/private-attempt-view.js';
 import { hostMembraneRegistry, registerPrivateAttemptView } from '../src/private-provider-attempt.js';
@@ -219,6 +220,22 @@ describe('Bundle Memory beside summaries', () => {
     // The context stays near the soft limit, though the conversation is long past the hard one.
     expect(h.cm.getAllMessages().reduce((sum, m) => sum + JSON.stringify(m.content).length / 4, 0)).toBeGreaterThan(SOFT * 1.5);
     expect(Math.max(...context)).toBeLessThan(HARD - REPLY);
+  });
+
+  test('a fork whose window starts at a tool result has its call once, also where the opening has that call already', async () => {
+    const h = await harness({ options: { toolUseInputMaxTokens: 50 } as AutobiographicalOptions });
+    for (let i = 0; i < 14; i++) await h.turn(words(380, `Message-${i}`));
+    h.cm.addMessage(AGENT, [{ type: 'tool_use', id: 'call-big', name: 'write', input: { path: 'a', text: words(120, 'File') } }]);
+    h.cm.addMessage('User', [{ type: 'tool_result', toolUseId: 'call-big', content: 'written' }]);
+    await h.turn('Thanks. Next?');
+    const { anchor, opening } = h.coordinator.standingWindow();
+    expect(JSON.stringify(opening)).toContain('call-big');
+    const strategy = new StreamCompaction({ start: 20_000, ceiling: 40_000, beside: 5_000, compressionModel: 'm', summaryParticipant: AGENT, task: 'T', fork: true, from: { anchor, opening } });
+    const fork = await h.fw.deriveAgent({ name: 'fork-1', from: AGENT, mode: 'shared', strategy, framing: [{ participant: 'user', content: [{ type: 'text', text: 'You are a fork. T' }] }] } as never);
+    const { messages } = await fork.contextManager.compile({ maxTokens: 50_000, reserveForResponse: 2_000 });
+    const tools = messages.flatMap(({ content }) => content.flatMap((block) => block.type === 'tool_use' || block.type === 'tool_result' ? [block.type] : []));
+    expect(tools).toEqual(['tool_use', 'tool_result']);
+    await h.fw.runEphemeralToCompletion(fork.agent, fork.contextManager);
   });
 
   test('a fork of the agent starts from the summaries and the messages that the agent has', async () => {
