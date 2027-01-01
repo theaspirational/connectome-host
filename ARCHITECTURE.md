@@ -415,7 +415,11 @@ queued.
   with `stopReason: 'max_tokens'`, and a Codex or Responses call cut at
   `max_output_tokens` as the second; and on
   a cancelled call only with
-  `LLM_CALLS_FULL_PAYLOADS=1`, which keeps the request on every call.
+  `LLM_CALLS_FULL_PAYLOADS=1`, which keeps the request on every call. A
+  Responses object repeats the request's `instructions` and `tools`, and a
+  provider may repeat `input`: a success that keeps no request by these rules
+  logs `rawResponse` without them, with each one's size in
+  `rawResponseOmittedBytes`.
   Bedrock's keeps it on failures only, or on every call with that flag, which
   also keeps a success's raw response; the row of a call that fails before
   membrane's `onRequest` has none.

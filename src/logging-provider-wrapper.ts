@@ -4,7 +4,7 @@
 //
 // Contents: a request summary and a summarized-but-complete response record
 // (stop reason, usage, per-block shape, full text) on every call, plus the
-// raw provider response. The raw request is kept:
+// raw provider response, less the request echo (below). The raw request is kept:
 //   - on a failure, by the rule all three writers share
 //     (logging-failed-requests.ts): the first of each kind of error in a
 //     lineage's run of failures, within a budget per log, and never on a
@@ -23,11 +23,16 @@
 // only on an Anthropic host, so these rows reach it only if the data
 // directory is later served by one.
 //
+// A Responses object also repeats the request's `instructions` (the system
+// prompt) and `tools`, and a provider may repeat `input`. A success that keeps
+// no raw request writes `rawResponse` without them, with each one's size in
+// `rawResponseOmittedBytes`.
+//
 // Each line: { type: 'call'|'error', provider, kind: 'complete'|'stream',
 //   timestamp, durationMs, requestSummary?, response?, anomaly?, rawRequest?,
-//   requestSha256?, rawRequestOmitted?, rawResponse?, error?, errorType?,
-//   httpStatus?, providerErrorCode?, retryable?, errorChars?, truncated?,
-//   summaryUnavailable? }
+//   requestSha256?, rawRequestOmitted?, rawResponse?, rawResponseOmittedBytes?,
+//   error?, errorType?, httpStatus?, providerErrorCode?, retryable?,
+//   errorChars?, truncated?, summaryUnavailable? }
 // A record whose request or response couldn't be summarized keeps only the
 // head fields and, for a failure, the error (summaryUnavailable: true).
 //
@@ -41,6 +46,7 @@ import type {
   ProviderRequestOptions,
   StreamCallbacks,
 } from '@animalabs/membrane';
+import { Buffer } from 'node:buffer';
 import { appendFileSync } from 'node:fs';
 import { summarizeCacheControls } from './call-ledger.js';
 import { envFlag, responseAnomaly } from './logging-adapter.js';
@@ -96,6 +102,26 @@ function summarizeResponse(response: ProviderResponse, convention: ProviderAdapt
       ...(b?.type === 'tool_use' ? { name: b.name } : {}),
     })),
   };
+}
+
+const REQUEST_ECHO_FIELDS = ['instructions', 'tools', 'input'];
+
+/**
+ * The raw response's record fields without what it repeats from the request,
+ * with the UTF-8 bytes of JSON each dropped field took. Trims a copy: the
+ * caller holds the response itself. An empty field stays.
+ */
+function withoutRequestEcho(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return { rawResponse: raw ?? null };
+  const rawResponse: Record<string, unknown> = { ...raw };
+  const omitted: Record<string, number> = {};
+  for (const field of REQUEST_ECHO_FIELDS) {
+    const text = JSON.stringify(rawResponse[field]);
+    if (text === undefined || text === 'null' || text === '""' || text === '[]') continue;
+    omitted[field] = Buffer.byteLength(text, 'utf8');
+    delete rawResponse[field];
+  }
+  return Object.keys(omitted).length > 0 ? { rawResponse, rawResponseOmittedBytes: omitted } : { rawResponse };
 }
 
 /** A response the provider ended as a refusal, by membrane's stop reason or the raw one. */
@@ -218,6 +244,8 @@ export class LoggingProviderAdapter implements ProviderAdapter {
       const anomaly = failed ? undefined : (responseAnomaly(outcome.response) ?? anomalousToolCall(outcome.response));
       const requestSummary = summarizeRequest(request);
       let kept: Record<string, unknown>;
+      // A row that keeps the request for inspection keeps the response whole.
+      const inspected = !failed && (this.fullPayloads || anomaly !== undefined || isRefusal(outcome.response));
       if (failed) {
         // describeErrorObject names an untyped error's class apart from its text.
         const failure = failureKind(describeErrorObject(outcome.error, false));
@@ -225,14 +253,17 @@ export class LoggingProviderAdapter implements ProviderAdapter {
         kept = copy.fields;
         remember = copy.remember;
       } else {
-        kept = this.fullPayloads || anomaly !== undefined || isRefusal(outcome.response) ? { rawRequest: request } : {};
+        kept = inspected ? { rawRequest: request } : {};
       }
       record = {
         ...head,
         requestSummary,
         ...kept,
         ...('response' in outcome
-          ? { response: summarizeResponse(outcome.response, this.usageCacheConvention), rawResponse: outcome.response.raw ?? null }
+          ? {
+              response: summarizeResponse(outcome.response, this.usageCacheConvention),
+              ...(inspected ? { rawResponse: outcome.response.raw ?? null } : withoutRequestEcho(outcome.response.raw)),
+            }
           : {}),
         ...(anomaly ? { anomaly } : {}),
         ...(errorFields ?? {}),
