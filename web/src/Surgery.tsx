@@ -1,21 +1,24 @@
-import { createSignal, For, Show } from 'solid-js';
+import { createSignal, createUniqueId, For, Show } from 'solid-js';
 import type { HostModeSnapshot, OperatorLogEntryWire, SurgeryResultMessage } from '@conhost/web/protocol';
+import { Dialog } from './Dialog';
 
 const [lightbox, setLightbox] = createSignal<{ src: string; label: string } | null>(null);
 
 export function Lightbox() {
   return (
     <Show when={lightbox()}>
-      {(img) => (
-        <div
-          class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 backdrop-blur-sm cursor-zoom-out"
-          onClick={() => setLightbox(null)}
-        >
-          <img src={img().src} alt={img().label} class="max-w-[95vw] max-h-[90vh] object-contain rounded shadow-2xl" />
-          <div class="mt-2 text-[11px] font-mono text-neutral-400">{img().label} · click to close</div>
-        </div>
-      )}
+      {(img) => <ImageDialog src={img().src} label={img().label} onClose={() => setLightbox(null)} />}
     </Show>
+  );
+}
+
+export function ImageDialog(props: { src: string; label: string; onClose(): void }) {
+  const image = createUniqueId();
+  return (
+    <Dialog labelledBy={image} onCancel={() => props.onClose()} class="flex-col bg-black/85 cursor-zoom-out">
+      <img id={image} src={props.src} alt={props.label} class="max-w-[95vw] max-h-[90vh] object-contain rounded shadow-2xl" onClick={() => props.onClose()} />
+      <button type="button" autofocus class="mt-2 text-[11px] font-mono text-neutral-400 cursor-zoom-out" onClick={() => props.onClose()}>{props.label} · click or Esc to close</button>
+    </Dialog>
   );
 }
 
@@ -150,10 +153,11 @@ export function SurgeryDialog(props: {
   const isRollback = () => props.request.op === 'rollback';
   const title = () => isRollback() ? 'Roll back the live branch' : `Suppress ${props.request.messageIds.length} message${props.request.messageIds.length === 1 ? '' : 's'}`;
   const busy = () => props.result?.ok === false && props.result.code === 'agent-busy';
+  const heading = createUniqueId();
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => { if (!props.pending) props.onClose(); }}>
-      <div class="bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl max-w-lg w-full mx-4 p-5" onClick={(e) => e.stopPropagation()}>
-        <div class={`text-sm font-semibold mb-2 ${isRollback() ? 'text-amber-300' : 'text-rose-300'}`}>{title()}</div>
+    <Dialog labelledBy={heading} busy={props.pending} step={props.result} onCancel={() => props.onClose()}>
+      <div class="bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl max-w-lg w-full mx-4 p-5">
+        <h2 id={heading} class={`text-sm font-semibold mb-2 ${isRollback() ? 'text-amber-300' : 'text-rose-300'}`}>{title()}</h2>
 
         <Show when={!props.result}>
           <p class="text-neutral-300 text-sm mb-2 leading-snug">
@@ -177,7 +181,7 @@ export function SurgeryDialog(props: {
             </div>
           </Show>
           <div class="flex gap-2 justify-end">
-            <button type="button" class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" disabled={props.pending} onClick={props.onClose}>Cancel</button>
+            <button type="button" class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" autofocus disabled={props.pending} onClick={props.onClose}>Cancel</button>
             <button type="button"
               class={`px-3 py-1.5 rounded text-sm font-semibold disabled:opacity-60 ${isRollback() ? 'bg-amber-900/50 hover:bg-amber-900/80 text-amber-100' : 'bg-rose-900/50 hover:bg-rose-900/80 text-rose-100'}`}
               disabled={props.pending}
@@ -226,13 +230,13 @@ export function SurgeryDialog(props: {
                     {props.pending ? 'quiescing…' : 'Quiesce, then retry'}
                   </button>
                 </Show>
-                <button type="button" class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" onClick={props.onClose}>Close</button>
+                <button type="button" class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" autofocus onClick={props.onClose}>Close</button>
               </div>
             </>
           )}
         </Show>
       </div>
-    </div>
+    </Dialog>
   );
 }
 

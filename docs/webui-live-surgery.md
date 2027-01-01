@@ -41,6 +41,9 @@ resident's rows, and the cut is by sequence.
 The framework refuses while the agent is not idle (`agent-busy`); nothing is
 queued. The dialog then offers **Quiesce, then retry**.
 
+Escape cancels this dialog and the one for a suppression, as it does each of
+the page's dialogs. While the change runs it does nothing.
+
 ## Suppress messages
 
 The row's **⊘ suppress** enters selection mode; tick more rows; the floating
@@ -70,7 +73,7 @@ reason you type. Transitions that originate elsewhere (Discord
 
 Transcript frames reduce media to `{kind:'media', mediaType, ref}`; the
 browser renders `<img src="/media/<ref>">` lazily and opens a lightbox on
-click. `ref` is `<messageId>/<blockIndex>` or `<messageId>/<blockIndex>.<inner>`
+click, which a click or Escape closes. `ref` is `<messageId>/<blockIndex>` or `<messageId>/<blockIndex>.<inner>`
 for an image nested in a tool result (read_image, cameras, screenshots).
 The endpoint resolves that one message's blobs and streams bytes
 (`image/*` only, `nosniff`, sandboxed CSP; observer sessions need the

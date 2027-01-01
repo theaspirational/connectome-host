@@ -1,4 +1,5 @@
-import { createSignal, For, Show } from 'solid-js';
+import { createSignal, createUniqueId, For, Show } from 'solid-js';
+import { Dialog } from './Dialog';
 
 export interface Mount {
   name: string;
@@ -201,15 +202,16 @@ export function FileViewerModal(props: {
   loading: boolean;
   onClose(): void;
 }) {
+  const heading = createUniqueId();
   return (
     <Show when={props.loading || props.file}>
-      <div class="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => props.onClose()}>
-        <div class="bg-neutral-950 border border-neutral-700 rounded-lg shadow-2xl w-[80vw] h-[80vh] m-4 flex flex-col" onClick={(e) => e.stopPropagation()}>
+      <Dialog labelledBy={heading} onCancel={() => props.onClose()}>
+        <div class="bg-neutral-950 border border-neutral-700 rounded-lg shadow-2xl w-[80vw] h-[80vh] m-4 flex flex-col">
           <div class="border-b border-neutral-800 px-3 py-2 flex items-center gap-2">
             <span class="text-[10px] uppercase tracking-wider text-neutral-500 font-semibold">file</span>
-            <span class="font-mono text-sm text-neutral-200 truncate">
+            <h2 id={heading} class="font-mono text-sm text-neutral-200 truncate">
               {props.file?.path ?? 'loading…'}
-            </span>
+            </h2>
             <Show when={props.file}>
               <span class="text-[10px] text-neutral-600">
                 lines {props.file!.fromLine}–{props.file!.toLine} of {props.file!.totalLines}
@@ -220,6 +222,7 @@ export function FileViewerModal(props: {
             </Show>
             <button
               type="button"
+              autofocus
               class="ml-auto px-2 py-0.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded text-xs"
               onClick={() => props.onClose()}
             >
@@ -235,7 +238,7 @@ export function FileViewerModal(props: {
             </Show>
           </div>
         </div>
-      </div>
+      </Dialog>
     </Show>
   );
 }

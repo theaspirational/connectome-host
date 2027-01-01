@@ -1,4 +1,5 @@
-import { For, Show } from 'solid-js';
+import { createUniqueId, For, Show } from 'solid-js';
+import { Dialog } from './Dialog';
 import {
   PAGE_WAYS, goBackLines, openWays, restartLines, shownBanner, statusLines, type UpdateStatus, type UpdateWay,
 } from '@conhost/web/update-text';
@@ -38,6 +39,7 @@ export function UpdateBanner(props: {
             <button
               type="button"
               class="ml-auto shrink-0 px-1 opacity-60 hover:opacity-100"
+              aria-label="Dismiss the update notice"
               title="Dismiss (back when the update has something else to say)"
               onClick={() => props.onDismiss(b().line)}
             >
@@ -77,15 +79,16 @@ export function UpdateDialog(props: {
   const ways = (): UpdateWay[] => (props.kind === 'restart'
     ? (openWays(props.status).includes('restart') ? ['restart'] : [])
     : (openWays(props.status).includes('back') ? ['keep', 'restore'] : []));
+  const heading = createUniqueId();
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => props.onClose()}>
-      <div class="bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl max-w-lg w-full mx-4 p-5 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-        <div class="text-sm font-semibold mb-2 text-sky-300">{props.kind === 'restart' ? 'Restart' : 'Go back'}</div>
+    <Dialog labelledBy={heading} onCancel={() => props.onClose()}>
+      <div class="bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl max-w-lg w-full mx-4 p-5 max-h-[90vh] overflow-y-auto">
+        <h2 id={heading} class="text-sm font-semibold mb-2 text-sky-300">{props.kind === 'restart' ? 'Restart' : 'Go back'}</h2>
         <div class="text-neutral-300 text-sm mb-3 leading-snug space-y-1 break-words">
           <For each={lines()}>{(line) => <p>{line}</p>}</For>
         </div>
         <div class="flex gap-2 justify-end">
-          <button type="button" class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" onClick={() => props.onClose()}>Cancel</button>
+          <button type="button" autofocus class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm" onClick={() => props.onClose()}>Cancel</button>
           <For each={ways()}>{(way) => (
             <button
               type="button"
@@ -99,6 +102,6 @@ export function UpdateDialog(props: {
           )}</For>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

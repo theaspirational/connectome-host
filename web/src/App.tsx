@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createRoot, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
+import { batch, createEffect, createMemo, createRoot, createSignal, createUniqueId, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { produce } from 'solid-js/store';
 import { createWireClient, type WireClient } from './wire';
 import { operatorFrame, parseRoute, sendFromComposer, unsentNote } from './composer-send';
@@ -26,6 +26,7 @@ import {
 } from './Health';
 import { BranchPanel } from './Branches';
 import { UpdateBanner, UpdateDialog } from './Update';
+import { Dialog } from './Dialog';
 import { dialogStill, keptDismissal, pageRequest, type UpdateStatus, type UpdateWay } from '@conhost/web/update-text';
 import { createQuotaPoll, quotaReadout, quotaTitle, quotaTone, quotaUnreadable } from './quota';
 import { PROVIDER_WAIT, PROVIDER_WAIT_RELEASED, RELEASE_PENDING, RELEASE_UNANSWERED, LatestReleases, applyHealthRead, markAlert, providerWaitRelease, releaseAnswer, releaseConfirmation, releasesUnreadableRecordsHold, withReleaseGated, writeAlert } from './health-alerts';
@@ -1040,6 +1041,8 @@ export function App() {
           });
         },
         setOpenFile: (file) => {
+          // The viewer was closed before its file came.
+          if (!fileLoading()) return;
           setOpenFile(file);
           setFileLoading(false);
         },
@@ -1903,16 +1906,17 @@ function ScopeBar(props: {
   );
 }
 
-function QuitConfirmModal(props: {
+export function QuitConfirmModal(props: {
   childNames: string[];
   onAction: (action: 'kill-children' | 'detach' | 'cancel') => void;
 }) {
+  const heading = createUniqueId();
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+    <Dialog labelledBy={heading} backdropCancels={false} onCancel={() => props.onAction('cancel')}>
       <div class="bg-neutral-900 border border-neutral-700 rounded-lg shadow-2xl max-w-md w-full mx-4 p-5">
-        <div class="text-amber-300 text-sm font-semibold mb-2">
+        <h2 id={heading} class="text-amber-300 text-sm font-semibold mb-2">
           Quit requested
-        </div>
+        </h2>
         <p class="text-neutral-300 text-sm mb-3">
           {props.childNames.length === 1
             ? `1 fleet child is still running:`
@@ -1942,6 +1946,7 @@ function QuitConfirmModal(props: {
           </button>
           <button
             type="button"
+            autofocus
             class="px-3 py-1.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm text-left"
             onClick={() => props.onAction('cancel')}
             title="Cancel the quit request."
@@ -1951,7 +1956,7 @@ function QuitConfirmModal(props: {
           </button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
