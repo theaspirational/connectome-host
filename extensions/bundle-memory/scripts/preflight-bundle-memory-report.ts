@@ -119,7 +119,7 @@ export const CODE_TEXT = {
   'purpose-write-policy': 'the bundle\'s meta/purpose.md must declare write_policy: proposals',
   'purpose-direct-prefixes': 'the bundle\'s meta/purpose.md must configure direct.prefixes with core/ and notes/, without direct.types',
   'plan-types-without-memory': 'the bundle\'s meta/extraction-plan.md declares types without Memory',
-  'facts-not-turned-on': 'facts or rules are turned on, and the memory cannot take what they need: meta/extraction-plan.md or a page under notes/facts/ has changes that are not committed, or no branch is checked out',
+  'facts-not-turned-on': 'facts or rules are turned on, and the memory cannot take what they need: its meta/extraction-plan.md has changes that are not committed, or types that cannot be read here, or no branch is checked out',
   'plan-types-without-timeline': 'nativeReview.v1TimelineFiles is on, and the bundle\'s meta/extraction-plan.md does not declare the type timeline',
   'git-identity-missing': [
     'no usable Git committer identity in the effective OKFy child environment.',

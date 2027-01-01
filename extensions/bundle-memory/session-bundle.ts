@@ -82,7 +82,11 @@ export function sessionBundleRefusal(path: string, current: BundleStore, types: 
   const dna = store.loadVerifiedDna();
   if (dna.ok) {
     // As at a start: the options were turned on while another conversation was in use.
-    try { turnOn(store, types); } catch (error) {
+    try {
+      if (types.length) turnOn(store, types);
+      const declared = types.length ? store.declaredConceptTypes(true) : [];
+      for (const type of types) if (!declared?.includes(type)) throw new Error(`the last commit does not declare the type ${type}`);
+    } catch (error) {
       return `the memory in ${path} does not have what the setting ${types.join(' and the setting ')} needs, and it could not be added: ${(error as Error).message}`;
     }
     return null;

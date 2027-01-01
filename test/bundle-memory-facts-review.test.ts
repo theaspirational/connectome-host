@@ -205,7 +205,7 @@ describe('facts in a Review', () => {
     expect(sessionBundleRefusal(s.bundle, store, ['facts'])).toBeNull();
     expect(store.declaredConceptTypes(true)).toContain('facts');
     other.put('meta/extraction-plan', `${other.text('meta/extraction-plan')}Mine.\n`);
-    expect(sessionBundleRefusal(other.bundle, store, ['facts'])).toContain('are not committed: meta/extraction-plan.md');
+    expect(sessionBundleRefusal(other.bundle, store, ['facts'])).toContain('are not committed');
   });
   test('a page that Git does not have, and one of the type outside the folder, are let be as changed ones are', async () => {
     const text = (name: string) => page(`| subject | property | value | from | to | basis |\n| --- | --- | --- | --- | --- | --- |\n| ${name} | plan | Pro | 2026-09-01 | | said Ada |`, `type: facts\ntitle: ${name}\ndescription: D.`);

@@ -6,7 +6,8 @@
  *
  *   bun scripts/facts-by-subject.ts BUNDLE [--rules] [--write]
  *
- * The Host does the same itself when it first starts with the option on, and commits it (facts-turn-on.ts); this is for whoever wants to look first.
+ * The Host declares the types and adds the pages on their use itself when it first starts with the option on (facts-turn-on.ts); this is for whoever wants to look
+ * first, and for tables of an earlier trial build, which the Host lets be.
  *
  * Without --write it only says what it would do. It changes files and commits nothing: look at `git diff` and commit. A page on which a
  * person changed more than rows stays where it is and only gets the type, as the page of names does; rows that cannot be read go to
@@ -96,8 +97,8 @@ export function withType(plan: string, type: string): string | null {
   const types = parseDeclaredConceptTypes(plan);
   if (!types) return null;
   if (types.includes(type)) return plan;
-  const next = /^types:[ \t]*\[.*\][ \t]*$/m.test(plan) ? plan.replace(/^(types:[ \t]*\[.*?)[ \t]*\][ \t]*$/m, `$1, ${type}]`)
-    : plan.replace(/^types:[ \t]*\n([ \t]*-[ \t]+)/m, (all, dash: string) => `${all.slice(0, all.length - dash.length)}${dash}${type}\n${dash}`);
+  const next = /^types:[ \t]*\[/m.test(plan) ? plan.replace(/^(types:[ \t]*\[.*?)[ \t]*,?[ \t]*\]([ \t]*(?:#.*)?\r?)$/m, (_all, list: string, end: string) => `${list}, ${type}]${end}`)
+    : plan.replace(/^types:[ \t]*(?:#.*)?(\r?\n)([ \t]*-[ \t]+)/m, (all, end: string, dash: string) => `${all.slice(0, all.length - dash.length)}${dash}${type}${end}${dash}`);
   const now = parseDeclaredConceptTypes(next);
   return now?.length === types.length + 1 && now.includes(type) ? next : null;
 }
