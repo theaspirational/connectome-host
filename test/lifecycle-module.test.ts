@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext, ToolCall } from '@animalabs/agent-framework';
@@ -212,6 +212,48 @@ describe('LifecycleModule', () => {
     const after = setup({ dataDir: sigterm.dataDir, state: new SelfRestartState('boot-d') });
     await after.module.start(after.ctx);
     expect(after.added[0].text).toContain('for another reason first (SIGTERM)');
+  });
+
+  test('the line names the version the host came back on, and the one it was on if that differs', async () => {
+    const line = async (was: string | undefined, now: string | undefined, exit: string | null) => {
+      const before = setup({ state: new SelfRestartState('boot-a') });
+      before.state.arm(before.dataDir, { requestedAt: T0.toISOString(), reason: 'new code', ...(was ? { hostVersion: was } : {}) });
+      if (exit) before.state.recordExit(exit, 0, T0);
+      const after = setup({ dataDir: before.dataDir });
+      const module = new LifecycleModule({ dataDir: before.dataDir, timeZone: 'UTC', state: new SelfRestartState('boot-b'), now: () => T0, hostVersion: now, headless: true });
+      await module.start(after.ctx);
+      return after.added[0].text;
+    };
+    // A clean stop, a stop for another reason first, and an exit nothing recorded.
+    for (const exit of ['self-restart', 'SIGTERM', null]) {
+      expect(await line('1.0.0', '1.1.0', exit)).toEndWith('[UTC], on 1.1.0 (was 1.0.0).');
+      expect(await line('1.1.0', '1.1.0', exit)).toEndWith('[UTC], on 1.1.0.');
+    }
+    // A request that recorded no version, and a host that can't read its own.
+    expect(await line(undefined, '1.1.0', 'self-restart')).toEndWith('[UTC], on 1.1.0.');
+    expect(await line('1.0.0', undefined, 'self-restart')).toEndWith('[UTC].');
+  });
+
+  test('the recorded version is the one the host started with, though package.json has moved since', async () => {
+    // A copy of the source, so that its package.json can be moved.
+    const root = mkdtempSync(join(tmpdir(), 'lifecycle-version-'));
+    try {
+      cpSync(join(import.meta.dir, '..', 'src'), join(root, 'src'), { recursive: true });
+      symlinkSync(join(import.meta.dir, '..', 'node_modules'), join(root, 'node_modules'));
+      const release = (version: string) => writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version }));
+      release('1.0.0');
+      const copy = await import(join(root, 'src', 'modules', 'lifecycle-module.ts')) as typeof import('../src/modules/lifecycle-module.js');
+      const state = new SelfRestartState('boot-a');
+      state.attachHeadless();
+      new copy.LifecycleModule({ dataDir: root, state, headless: true });
+      release('1.1.0');
+      // As a session switch does: another module, built after the change.
+      const module = new copy.LifecycleModule({ dataDir: root, state, headless: true });
+      await module.handleToolCall(call({ reason: 'new code' }));
+      expect(marker(root).hostVersion).toBe('1.0.0');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("start leaves this process's own pending request alone (session switch)", async () => {

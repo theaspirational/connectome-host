@@ -2398,8 +2398,8 @@ const modulesShape = {
    * self-restart stops its children as any shutdown does, and the restarted
    * parent starts again only its `autoStart` children. Only
    * headless mode arms it; elsewhere the tool refuses. After the restart one
-   * context line says which agent asked, when, why, and when the host came
-   * back.
+   * context line says which agent asked, when, why, when the host came back,
+   * and on which version.
    *
    * `cooldownMinutes` (default 10) is the least time from one completed
    * self-restart to the next request; 0 turns the cooldown off. The request

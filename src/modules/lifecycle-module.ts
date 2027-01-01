@@ -41,13 +41,18 @@ export interface LifecycleModuleConfig {
   installCommand?: string;
 }
 
+// Kept from the first read, as the host starts: a session switch builds a new
+// module, and by then package.json may name code that isn't running.
+let startedVersion: string | undefined;
+
 function readHostVersion(): string | undefined {
+  if (startedVersion !== undefined) return startedVersion;
   try {
     const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: unknown };
-    return typeof pkg.version === 'string' ? pkg.version : undefined;
+    if (typeof pkg.version === 'string') startedVersion = pkg.version;
   } catch {
-    return undefined;
   }
+  return startedVersion;
 }
 
 const TOOL_DESCRIPTION =
@@ -384,7 +389,10 @@ export class LifecycleModule implements Module {
   private backNote(record: SelfRestartRecord): string {
     const who = record.requestedBy ?? 'An agent';
     const asked = `${who} asked for a host restart at ${this.when(record.requestedAt)} (reason: ${record.reason})`;
-    const back = `back at ${this.when(record.backAt)}`;
+    const now = this.hostVersion;
+    const was = record.hostVersion;
+    const version = now ? `, on ${now}${was && was !== now ? ` (was ${was})` : ''}` : '';
+    const back = `back at ${this.when(record.backAt)}${version}`;
     if (!record.cleanExit) {
       return `[self-restart] ${asked}. The host's exit wasn't recorded (it may have crashed or been killed first); ${back}.`;
     }
