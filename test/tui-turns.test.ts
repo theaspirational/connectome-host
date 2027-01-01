@@ -793,6 +793,36 @@ describe("the TUI's fleet rows, through runTui", () => {
   }
 });
 
+describe('a finished spawn and a later fork of its name, through runTui', () => {
+  test('each has its own row, under its own parent, with its own status, context figure and tool count', async () => {
+    const fleet = (await play('same-name')).get('fleet')!;
+    const rows = fleet.frame.split('\n').filter((line) => /[▼►─] \S+  \[/.test(line));
+    const shown = rows.map((line) => line.replace(/\d+s\]/, 'Ns]').replace(/  ⏎.*/, '').replace(/^.*?([▼►─] )/, '$1').trim());
+    expect(shown.slice(1)).toEqual(['▼ lead  [sending Ns]', '─ web  [executing Ns] 20.0kctx', '─ web  [done Ns] 50.0kctx']);
+    const column = rows.map((line) => line.search(/[▼►─] \S+  \[/));
+    expect(column[2]).toBeGreaterThan(column[1]!);
+    expect(column[3]).toBe(column[1]!);
+  }, 40000);
+
+  test("each one's peek shows its own task, status and stream", async () => {
+    const steps = await play('same-name');
+    const forked = steps.get('peek fork')!.frame;
+    expect(forked).toContain('Peek: web ');
+    expect(forked).toContain('task: the forked task');
+    expect(forked).toMatch(/running  \d+s  1 tool calls/);
+    expect(forked).toContain('forked-tool');
+    expect(forked).not.toContain('spawned-tool');
+    const spawned = steps.get('peek spawn')!.frame;
+    expect(spawned).toContain('Peek: web ');
+    expect(spawned).toContain('task: the spawned task');
+    expect(spawned).toMatch(/completed  \d+s  0 tool calls/);
+    expect(spawned).toContain('spawned-tool');
+    expect(spawned).toContain('── done: the spawn is done ──');
+    expect(spawned).not.toContain('forked-tool');
+    for (const frame of [forked, spawned]) expect(frame).toContain('| peek: web');
+  }, 40000);
+});
+
 describe("the TUI's numbered fork phases, through runTui", () => {
   for (const [scenario, phase] of [
     ['numbered-fork-failed', 'attempt-failed'],

@@ -17,7 +17,7 @@ import { sessionMarker } from './session-marker.js';
 import type { AgentFramework, SessionUsage } from '@animalabs/agent-framework';
 import { continuesBody, type AutobiographicalStrategy, type StoredMessage } from '@animalabs/context-manager';
 import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
-import type { SubagentModule, ActiveSubagent } from './modules/subagent-module.js';
+import { subagentKey, type SubagentModule, type ActiveSubagent } from './modules/subagent-module.js';
 import { FleetTreeAggregator } from './state/fleet-tree-aggregator.js';
 import type { AgentNode } from './state/agent-tree-reducer.js';
 import { emptyUsage, foldUsageSample, type UsageCounts, type UsageSample } from './state/stream-usage.js';
@@ -276,6 +276,11 @@ export function shortAgentName(full: string): string {
   return full.replace(/-d\d+(-retry\d+)?-\d+$/, '');
 }
 
+/** The key SubagentModule keeps an agent's run under, by the agent's name; any other name is its own key. */
+export function agentEntryKey(full: string): string {
+  return full.startsWith('spawn-') ? full.replace(/-\d+$/, '') : shortAgentName(full);
+}
+
 interface AppContext {
   framework: AgentFramework;
   membrane: Membrane;
@@ -308,7 +313,9 @@ interface TuiState {
   viewMode: 'chat' | 'fleet' | 'peek' | 'peek-proc';
   tokens: TokenUsage;
   ctxTokens: number;
+  /** The entry key of the subagent the peek view shows, and its name. */
   peekTarget: string | null;
+  peekName: string | null;
   peekProcTarget: string | null;
   peekProcAgent: string | null;
   pendingQuitConfirm: boolean;
@@ -382,6 +389,7 @@ export async function runTui(app: AppContext): Promise<void> {
     tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ctxTokens: 0,
     peekTarget: null,
+    peekName: null,
     peekProcTarget: null,
     peekProcAgent: null,
     pendingQuitConfirm: false,
@@ -545,8 +553,6 @@ export async function runTui(app: AppContext): Promise<void> {
   const agentTranscripts = new Map<string, string>();
   const TRANSCRIPT_CAP = 30_000;
   const transcriptTotalLen = new Map<string, number>();
-
-  const agentParent = new Map<string, string>();
 
   const agentContextTokens = new Map<string, number>();
   const streamUsage = new Map<string, UsageCounts>();
@@ -1237,11 +1243,6 @@ export async function runTui(app: AppContext): Promise<void> {
     if (subMod) {
       subMod.restoreFromStore();
       state.subagents = [...subMod.activeSubagents.values()];
-
-      agentParent.clear();
-      for (const [child, parent] of subMod.parentMap) {
-        agentParent.set(child, parent);
-      }
     }
 
     const ws = opts.mount === false ? undefined : app.framework.getModule('workspace');
@@ -1261,6 +1262,21 @@ export async function runTui(app: AppContext): Promise<void> {
   let visibleNodeIds: string[] = [];
   const visibleNodes = new Map<string, FleetNode>();
 
+  /** The rows, phases, context figures and peek logs are kept by this key: a spawn and a later fork can have one name. */
+  function entryKeyOf(sa: ActiveSubagent): string {
+    for (const [key, entry] of subMod?.activeSubagents ?? []) if (entry === sa) return key;
+    return subagentKey(sa.type, sa.name);
+  }
+
+  /** The key of the newest run of a name, whose stream events the name carries: one run of a name goes on at a time. */
+  function newestEntryKey(name: string): string {
+    let newest: [string, ActiveSubagent] | undefined;
+    for (const [key, sa] of subMod?.activeSubagents ?? []) {
+      if (sa.name === name && (!newest || sa.status === 'running' || (newest[1].status !== 'running' && sa.startedAt >= newest[1].startedAt))) newest = [key, sa];
+    }
+    return newest?.[0] ?? name;
+  }
+
   function buildFleetTree(): FleetNode {
     const root: FleetNode = {
       name: rootAgentName,
@@ -1269,30 +1285,24 @@ export async function runTui(app: AppContext): Promise<void> {
       children: [],
     };
 
-    const byName = new Map<string, FleetNode>();
+    const byKey = new Map<string, FleetNode>();
     for (const sa of state.subagents) {
-      const fullName = [...(subMod?.activeSubagents ?? [])].find(([, entry]) => entry === sa)?.[0] ?? sa.name;
-      const node: FleetNode = {
-        name: sa.name,
-        fullName,
-        kind: 'subagent',
-        agent: sa,
-        children: [],
-      };
-      byName.set(sa.name, node);
+      const key = entryKeyOf(sa);
+      byKey.set(key, { name: key, fullName: key, kind: 'subagent', agent: sa, children: [] });
     }
 
-    for (const sa of state.subagents) {
-      const parentFullName = agentParent.get(sa.name);
+    for (const node of byKey.values()) {
+      const parentFullName = node.agent!.parent;
       if (parentFullName && parentFullName !== rootAgentName) {
-        const short = byName.has(parentFullName) ? parentFullName : shortAgentName(parentFullName);
-        const parentShort = byName.has(short) ? short : short.replace(/-retry\d+$/, '');
-        if (byName.has(parentShort)) {
-          byName.get(parentShort)!.children.push(byName.get(sa.name)!);
+        const entryKey = byKey.has(parentFullName) ? parentFullName : agentEntryKey(parentFullName);
+        const parentKey = byKey.has(entryKey) ? entryKey : entryKey.replace(/-retry\d+$/, '');
+        const parent = byKey.get(parentKey);
+        if (parent) {
+          parent.children.push(node);
           continue;
         }
       }
-      root.children.push(byName.get(sa.name)!);
+      root.children.push(node);
     }
 
     const sortChildren = (children: FleetNode[]) => {
@@ -1381,7 +1391,7 @@ export async function runTui(app: AppContext): Promise<void> {
     const phases: Array<SubagentPhase | undefined> = [];
     for (const sa of state.subagents) {
       if (sa.status === 'running') {
-        phases.push(subagentPhase.get(sa.name) ?? 'sending');
+        phases.push(subagentPhase.get(entryKeyOf(sa)) ?? 'sending');
       }
     }
     if (treeAggregator && fleetMod) {
@@ -1411,7 +1421,7 @@ export async function runTui(app: AppContext): Promise<void> {
     } else if (node.kind === 'subagent') {
       const sa = node.agent!;
       if (sa.status === 'running') {
-        const phase = subagentPhase.get(sa.name) ?? 'sending';
+        const phase = subagentPhase.get(node.name) ?? 'sending';
         nodeColor = PHASE_COLOR[phase];
       } else {
         nodeColor = sa.status === 'failed' ? RED : DIM_GRAY;
@@ -1456,7 +1466,7 @@ export async function runTui(app: AppContext): Promise<void> {
           : sa.status === 'cancelled' ? `cancelled ${fmtElapsed(elapsed)}`
           : `failed ${fmtElapsed(elapsed)}`;
       } else {
-        const phase = subagentPhase.get(sa.name) ?? 'sending';
+        const phase = subagentPhase.get(node.name) ?? 'sending';
         statusTag = `${phase} ${fmtElapsed(elapsed)}`;
       }
     } else if (node.kind === 'fleet-child') {
@@ -1527,6 +1537,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
     const displayName = node.kind === 'fleet-child-agent' ? node.fullName
       : node.kind === 'fleet-child' ? `▣ ${node.fleetChildName}`
+      : node.kind === 'subagent' ? node.agent!.name
       : node.name;
 
     lines.push({
@@ -1572,7 +1583,7 @@ export async function runTui(app: AppContext): Promise<void> {
     const fullName = node.kind === 'fleet-child' || node.kind === 'fleet-child-agent'
       ? null
       : node.kind === 'researcher' ? rootAgentName
-      : [...agentTranscripts.keys()].find(k => k === node.name || shortAgentName(k) === node.name);
+      : [...agentTranscripts.keys()].find(k => k === node.name || agentEntryKey(k) === node.name);
     if (fullName) {
       const summary = summaryCache.get(fullName);
       if (summary) {
@@ -1884,33 +1895,36 @@ export async function runTui(app: AppContext): Promise<void> {
       peekUnsubscribe = null;
     }
     state.peekTarget = null;
+    state.peekName = null;
   }
 
-  function enterPeek(name: string) {
-    const sa = state.subagents.find(s => s.name === name);
+  function enterPeek(key: string) {
+    const sa = state.subagents.find(s => entryKeyOf(s) === key);
     if (!sa) return;
 
     state.viewMode = 'peek';
-    state.peekTarget = name;
+    state.peekTarget = key;
+    state.peekName = sa.name;
 
-    if (!peekLogs.has(name)) peekLogs.set(name, []);
+    if (!peekLogs.has(key)) peekLogs.set(key, []);
 
-    if (subMod) {
-      subMod.peek(name).then(snapshots => {
-        if (snapshots.length > 0 && state.viewMode === 'peek' && state.peekTarget === name) {
+    // A name's snapshot is of the run of it that goes on.
+    if (subMod && sa.status === 'running') {
+      subMod.peek(sa.name).then(snapshots => {
+        if (snapshots.length > 0 && state.viewMode === 'peek' && state.peekTarget === key) {
           const snap = snapshots[0]!;
-          const log = peekLogs.get(name);
+          const log = peekLogs.get(key);
           if (log && log.length === 0) {
             if (snap.currentStream) {
               const streamLines = snap.currentStream.split('\n').slice(-10);
               for (const l of streamLines) {
-                if (l.trim()) appendPeekLog(name, l, WHITE);
+                if (l.trim()) appendPeekLog(key, l, WHITE);
               }
             }
             if (snap.pendingToolCalls.length > 0) {
               for (const tc of snap.pendingToolCalls) {
-                appendPeekLog(name, `⟳ ${tc.name}`, YELLOW);
-                peekCurrentTool.set(name, tc.name);
+                appendPeekLog(key, `⟳ ${tc.name}`, YELLOW);
+                peekCurrentTool.set(key, tc.name);
               }
             }
           }
@@ -1923,14 +1937,14 @@ export async function runTui(app: AppContext): Promise<void> {
   }
 
   function updatePeekView() {
-    const name = state.peekTarget;
-    if (!name) return;
+    const key = state.peekTarget;
+    if (!key) return;
 
     const lines: FleetLine[] = [];
-    lines.push({ text: `─── Peek: ${name} ──────────────── Esc:back ───`, color: GRAY });
+    lines.push({ text: `─── Peek: ${state.peekName} ──────────────── Esc:back ───`, color: GRAY });
     lines.push({ text: '', color: GRAY });
 
-    const sa = state.subagents.find(s => s.name === name);
+    const sa = state.subagents.find(s => entryKeyOf(s) === key);
     if (sa) {
       const endTime = sa.completedAt ?? Date.now();
       const elapsed = Math.floor((endTime - sa.startedAt) / 1000);
@@ -1942,10 +1956,10 @@ export async function runTui(app: AppContext): Promise<void> {
       lines.push({ text: `  task: ${task}`, color: GRAY });
     }
 
-    const log = peekLogs.get(name);
-    if (peekCurrentTool.get(name)) {
+    const log = peekLogs.get(key);
+    if (peekCurrentTool.get(key)) {
       lines.push({ text: '', color: GRAY });
-      lines.push({ text: `  ⟳ ${peekCurrentTool.get(name)}`, color: YELLOW });
+      lines.push({ text: `  ⟳ ${peekCurrentTool.get(key)}`, color: YELLOW });
     }
 
     lines.push({ text: '', color: GRAY });
@@ -1980,8 +1994,7 @@ export async function runTui(app: AppContext): Promise<void> {
     streamUsage.set(agent, step.total);
     if (step.prompt === undefined) return;
     agentContextTokens.set(agent, step.prompt);
-    const short = shortAgentName(agent);
-    if (short !== agent) agentContextTokens.set(short, step.prompt);
+    agentContextTokens.set(agentEntryKey(agent), step.prompt);
     if (state.viewMode === 'fleet') updateFleetView();
     if (agent === rootAgentName) {
       state.ctxTokens = step.prompt;
@@ -2103,8 +2116,8 @@ export async function runTui(app: AppContext): Promise<void> {
         }
         if (agent && agent !== rootAgentName) {
           subagentFailureShown.delete(agent);
-          const short = shortAgentName(agent);
-          if (subagentPhase.get(short) === 'attempt-failed') subagentPhase.set(short, 'sending');
+          const key = agentEntryKey(agent);
+          if (subagentPhase.get(key) === 'attempt-failed') subagentPhase.set(key, 'sending');
         }
         if (agent === rootAgentName) {
           if (backgrounded) {
@@ -2162,8 +2175,7 @@ export async function runTui(app: AppContext): Promise<void> {
             if (prev) {
               const delta = Math.ceil(content.length / 4);
               agentContextTokens.set(agent, prev + delta);
-              const short = shortAgentName(agent);
-              if (short !== agent) agentContextTokens.set(short, prev + delta);
+              agentContextTokens.set(agentEntryKey(agent), prev + delta);
             }
           }
         }
@@ -2208,8 +2220,7 @@ export async function runTui(app: AppContext): Promise<void> {
       case 'inference:failed': {
         if (agent !== rootAgentName) {
           if (agent) {
-            const short = shortAgentName(agent);
-            subagentPhase.set(short, 'attempt-failed');
+            subagentPhase.set(agentEntryKey(agent), 'attempt-failed');
             subagentFailureShown.add(agent);
           }
           if (agent && failure && failure.show !== 'ended') showFailure(agent, `[${agent}] `, failure, DIM_GRAY);
@@ -2220,7 +2231,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
       case 'inference:exhausted': {
         if (agent !== rootAgentName) {
-          if (agent) subagentPhase.set(shortAgentName(agent), 'failed');
+          if (agent) subagentPhase.set(agentEntryKey(agent), 'failed');
           if (agent && subagentFailureShown.delete(agent)) break;
           addEvent(`[${agent}] Error: ${traceError(event)}`, DIM_GRAY);
         }
@@ -2238,14 +2249,6 @@ export async function runTui(app: AppContext): Promise<void> {
           }).join('\n');
           appendTranscript(agent, '\n' + toolSnippet + '\n');
 
-          for (const call of calls) {
-            if (call.name === 'subagent--spawn' || call.name === 'subagent--fork') {
-              const childName = (call.input as Record<string, unknown>)?.name as string | undefined;
-              if (childName) {
-                agentParent.set(childName, agent);
-              }
-            }
-          }
         }
 
         if (agent === rootAgentName) {
@@ -2266,7 +2269,7 @@ export async function runTui(app: AppContext): Promise<void> {
         } else {
           const short = shortAgentName(agent ?? '');
           addLine(`  [${short}] ${names}`, DIM_GRAY);
-          const sa = state.subagents.find(s => s.name === agent || s.name === short);
+          const sa = subMod?.activeSubagents.get(agentEntryKey(agent ?? ''));
           if (sa) {
             sa.toolCallsCount += calls.length;
             sa.statusMessage = names.split('--').pop();
@@ -2448,13 +2451,12 @@ export async function runTui(app: AppContext): Promise<void> {
 
   const peekTokenLine = new Map<string, string>();
 
-  function subscribeSubagentStream(name: string) {
-    if (subscribedSubagents.has(name) || !subMod) return;
-    subscribedSubagents.add(name);
+  function subscribeSubagentStream(requested: string) {
+    if (subscribedSubagents.has(requested) || !subMod) return;
+    subscribedSubagents.add(requested);
 
-    if (!peekLogs.has(name)) peekLogs.set(name, []);
-
-    const unsub = subMod.onPeekStream(name, (event) => {
+    const unsub = subMod.onPeekStream(requested, (event) => {
+      const name = newestEntryKey(requested);
       switch (event.type) {
         case 'inference:started':
           subagentPhase.set(name, 'sending');
@@ -2543,7 +2545,7 @@ export async function runTui(app: AppContext): Promise<void> {
 
           const limit = verboseChat ? 200 : 100;
           const chatTruncated = summary.length > limit ? summary.slice(0, limit - 3) + '...' : summary;
-          addEvent(`  ◀ [${name}] ${chatTruncated}`, verboseChat ? CYAN : DIM_GRAY);
+          addEvent(`  ◀ [${requested}] ${chatTruncated}`, verboseChat ? CYAN : DIM_GRAY);
           break;
         }
       }
@@ -2571,7 +2573,6 @@ export async function runTui(app: AppContext): Promise<void> {
     transcriptTotalLen.clear();
     agentContextTokens.clear();
     streamUsage.clear();
-    agentParent.clear();
     summaryCache.clear();
     summarySnapshotLen.clear();
     summaryPending.clear();
@@ -2630,7 +2631,8 @@ export async function runTui(app: AppContext): Promise<void> {
     if (state.viewMode === 'fleet') {
       generateSummary(rootAgentName);
       for (const sa of state.subagents) {
-        const full = [...agentTranscripts.keys()].find(k => k === sa.name || shortAgentName(k) === sa.name);
+        const key = entryKeyOf(sa);
+        const full = [...agentTranscripts.keys()].find(k => k === key || agentEntryKey(k) === key);
         if (full) generateSummary(full);
       }
     }
@@ -2792,10 +2794,10 @@ export async function runTui(app: AppContext): Promise<void> {
               })
               .catch((err: unknown) => showFleetNotice(`stop ${childName} failed: ${String(err)}`));
           } else if (node.kind === 'subagent') {
-            const sa = state.subagents.find(s => s.name === nodeId);
+            const sa = node.agent;
             if (sa?.status === 'running' && subMod) {
-              if (subMod.cancelSubagent(nodeId!)) {
-                addLine(`  ■ [${nodeId}] stopped by user`, YELLOW);
+              if (subMod.cancelSubagent(sa.name)) {
+                addLine(`  ■ [${sa.name}] stopped by user`, YELLOW);
               }
             }
           }
@@ -3196,7 +3198,7 @@ function formatStatusLeft(
     bar += ` | ${running} sub`;
   }
   if (state.viewMode === 'fleet' || state.viewMode === 'peek') {
-    bar += state.viewMode === 'peek' ? ` | peek: ${state.peekTarget}` : ' | fleet view';
+    bar += state.viewMode === 'peek' ? ` | peek: ${state.peekName}` : ' | fleet view';
   } else if (state.viewMode === 'peek-proc') {
     bar += state.peekProcAgent
       ? ` | peek: ${state.peekProcTarget}›${state.peekProcAgent}`

@@ -24,13 +24,16 @@ let ready!: () => void;
 const initialized = new Promise<void>(resolve => { ready = resolve; });
 const aborts: string[] = [];
 
+/** The TUI's stream subscription for each subagent name. */
+const peekListeners = new Map<string, Listener>();
+
 const subagents = {
   name: 'subagent',
   activeSubagents: new Map(),
   parentMap: new Map(),
   restoreFromStore() {},
   peek: async () => [],
-  onPeekStream: () => () => {},
+  onPeekStream(name: string, listener: Listener) { peekListeners.set(name, listener); return () => { peekListeners.delete(name); }; },
   isSubagentAgent: (agentName: string) => agentName === 'spawn-1',
   cancelAll() { aborts.push('cancelAll'); return 1; },
 };
@@ -92,7 +95,7 @@ function fakeFramework(name: string) {
       for (const listener of [...listeners]) listener({ type, agentName: 'agent', ...extra });
     },
     getAllModules: () => (scenario === 'compression-hold' ? [fleet]
-      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents'].includes(scenario) ? [subagents] : []),
+      : ['subagents', 'subagent-exhausted', 'numbered-fork-failed', 'numbered-fork-exhausted', 'numbered-fork-failed-then-exhausted', 'numbered-fork-failed-then-started', 'fork-figures', 'fork-figures-reversed', 'fleet-parents', 'same-name'].includes(scenario) ? [subagents] : []),
     getAllAgents: () => (scenario === 'subagents' ? [{ name: 'agent' }, { name: 'spawn-1' }]
       : scenario.startsWith('async-branch') ? [{ name: 'agent', state: { status: 'idle' }, getContextManager: contextManager }]
       : [{ name: 'agent' }]),
@@ -476,10 +479,9 @@ async function play(): Promise<void> {
       subagents.activeSubagents.set(name, {
         name, status: 'running', startedAt: Date.now(),
         task: 'Check which row each child hangs under', toolCallsCount: 0,
+        parent: { 'saved-child': 'web-retry2', 'live-child': 'web-retry1-d1-1700000000001' }[name],
       });
     }
-    subagents.parentMap.set('saved-child', 'web-retry2');
-    subagents.parentMap.set('live-child', 'web-retry1-d1-1700000000001');
     await until(async () => (await frame()).includes('Session: first'), 'initial render');
     first.send('branches:changed', { event: 'switched', branch: 'restored', previous: 'main', source: 'test' });
     await pressed(() => mockInput.pressTab(), 'Tab');
@@ -490,6 +492,53 @@ async function play(): Promise<void> {
     await pressed(() => mockInput.pressArrow('down'), 'Down');
     await pressed(() => mockInput.pressEnter(), 'Enter');
     await step('fleet');
+  } else if (scenario === 'same-name') {
+    const spawned = 'spawn-web-1700000000000';
+    const lead = 'lead-d1-1700000000001';
+    const forked = 'web-d2-1700000000002';
+    const launched = Date.now();
+    const add = (key: string, name: string, type: string, task: string, parent: string, startedAt: number) => subagents.activeSubagents.set(key, {
+      name, type, task, parent, startedAt, status: 'running', toolCallsCount: 0,
+    });
+    const call = (tool: string, name: string) => ({ calls: [{ name: `subagent--${tool}`, input: { name } }] });
+    await until(async () => (await frame()).includes('Session: first'), 'initial render');
+
+    first.send('inference:tool_calls_yielded', call('spawn', 'web'));
+    add('spawn-web', 'web', 'spawn', 'the spawned task', 'agent', launched - 9000);
+    await until(() => peekListeners.has('web'), 'the stream subscription');
+    first.send('inference:started', { agentName: spawned });
+    first.send('inference:usage', { agentName: spawned, tokenUsage: { input: 50000, output: 10 } });
+    peekListeners.get('web')!({ type: 'tool:started', tool: 'spawned-tool' });
+    Object.assign(subagents.activeSubagents.get('spawn-web')!, { status: 'completed', completedAt: launched - 2000 });
+    peekListeners.get('web')!({ type: 'done', summary: 'the spawn is done' });
+
+    first.send('inference:tool_calls_yielded', call('fork', 'lead'));
+    add('lead', 'lead', 'fork', 'the lead task', 'agent', launched - 1000);
+    // Refused, as its name would be the spawn's key: it launches nothing.
+    first.send('inference:tool_calls_yielded', { agentName: lead, ...call('fork', 'spawn-web') });
+    first.send('inference:tool_calls_yielded', { agentName: lead, ...call('fork', 'web') });
+    add('web', 'web', 'fork', 'the forked task', lead, launched);
+    first.send('inference:started', { agentName: forked });
+    first.send('inference:usage', { agentName: forked, tokenUsage: { input: 20000, output: 10 } });
+    peekListeners.get('web')!({ type: 'tool:started', tool: 'forked-tool' });
+    first.send('inference:tool_calls_yielded', { agentName: forked, calls: [{ name: 'files--read' }] });
+
+    /** Unfold `lead`, the first row under the root. */
+    const unfoldLead = async () => {
+      await pressed(() => mockInput.pressArrow('down'), 'Down');
+      await pressed(() => mockInput.pressEnter(), 'Enter');
+    };
+    await pressed(() => mockInput.pressTab(), 'Tab');
+    await until(async () => /lead  \[sending /.test(await frame()), 'the rows');
+    await unfoldLead();
+    await step('fleet');
+    for (const at of ['peek fork', 'peek spawn']) {
+      await pressed(() => mockInput.pressArrow('down'), 'Down');
+      await pressed(() => mockInput.pressKey('p'), 'p');
+      await until(async () => (await frame()).includes('| peek: '), "the status line's next redraw");
+      await step(at);
+      await pressed(() => mockInput.pressKey('p'), 'p');
+    }
   } else if (scenario === 'repeated-failures') {
     const sub = 'spawn-web-1700000000000';
     for (let i = 0; i < 3; i++) {

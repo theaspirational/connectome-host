@@ -268,6 +268,15 @@ export interface ActiveSubagent {
   statusMessage?: string;
   toolCallsCount: number;
   findingsCount: number;
+  /** The agent that launched this run. parentMap holds one link per name, which a later run of the name takes. */
+  parent?: string;
+}
+
+const SPAWN_KEY_PREFIX = 'spawn-';
+
+/** A run's key in activeSubagents. A fork's name can't begin with the prefix, so a spawn and a fork never share one. */
+export function subagentKey(type: 'spawn' | 'fork', name: string): string {
+  return type === 'spawn' ? `${SPAWN_KEY_PREFIX}${name}` : name;
 }
 
 interface LiveSubagentState {
@@ -1279,7 +1288,7 @@ export class SubagentModule implements Module {
         toolCallsCount: sa.toolCallsCount,
         findingsCount: sa.findingsCount,
         statusMessage: sa.statusMessage,
-        parent: this.parentMap.get(sa.name),
+        parent: sa.parent,
       };
     }
     // setState replaces the module's state, so the rest of it, such as
@@ -1309,11 +1318,14 @@ export class SubagentModule implements Module {
         toolCallsCount: pa.toolCallsCount,
         findingsCount: pa.findingsCount,
         statusMessage: pa.status === 'running' ? 'interrupted (branch/session switch)' : pa.statusMessage,
+        parent: pa.parent,
       };
       this.activeSubagents.set(key, sa);
-      if (pa.parent) {
-        this.parentMap.set(pa.name, pa.parent);
-      }
+    }
+    // A name's link is its newest run's, which needn't be its last entry.
+    for (const sa of [...this.activeSubagents.values()].sort((a, b) => a.startedAt - b.startedAt)) {
+      if (sa.parent) this.parentMap.set(sa.name, sa.parent);
+      else this.parentMap.delete(sa.name);
     }
   }
 
@@ -1862,12 +1874,16 @@ export class SubagentModule implements Module {
   private followParent(name: string, parent: string): void {
     this.parentMap.set(name, parent);
     this.launcherShownOf.set(name, this.shownName(parent));
+    const entry = this.runningEntry(name);
+    if (entry) entry.parent = parent;
     this.persistState();
   }
 
   private unlinkParent(name: string): void {
     this.parentMap.delete(name);
     this.launcherShownOf.delete(name);
+    const entry = this.runningEntry(name);
+    if (entry) entry.parent = undefined;
   }
 
   private forgetAttempts(name: string): void {
@@ -2578,6 +2594,8 @@ export class SubagentModule implements Module {
     }
     const ticket = { queued: false };
 
+    const reserved = this.reservedForkName(input.name);
+    if (reserved) return { success: false, isError: true, error: `Nothing was started: ${reserved} Choose another name.` };
     const inUse = this.nameInUse(input.name);
     if (inUse) return inUse;
 
@@ -2603,6 +2621,12 @@ export class SubagentModule implements Module {
 
   private shownName(agentName: string): string {
     return this.runOfAttempt.get(agentName) ?? agentName;
+  }
+
+  /** Why a fork can't have this name, if it can't: it would be the key of a spawn's entry (subagentKey). */
+  private reservedForkName(name: string): string | null {
+    if (!name.startsWith(SPAWN_KEY_PREFIX)) return null;
+    return `a fork can't be named '${name}', since names beginning with '${SPAWN_KEY_PREFIX}' are kept for spawned subagents.`;
   }
 
   private nameInUse(name: string): ToolResult | null {
@@ -3160,6 +3184,9 @@ export class SubagentModule implements Module {
     if (inUse) return inUse;
     const stored = (record.metadata as { launch?: ResumableLaunch } | undefined)?.launch;
     if (!stored) return { success: false, isError: true, error: `Nothing was resumed: '${input.name}' left no launch to rebuild its configuration from.` };
+    // A fork an earlier release launched can have such a name.
+    const reserved = stored.kind === 'fork' ? this.reservedForkName(name) : null;
+    if (reserved) return { success: false, isError: true, error: `Nothing was resumed: ${reserved} Fork it again and choose another name.` };
     const launch = { ...stored, deniedTools: [...(stored.deniedTools ?? []), ...this.deniedBeyondRecipe(caller ? fw.getAgent(caller) : null)] };
     const beyond = this.beyondCallerRule(caller, launch.allowedTools);
     if (beyond) {
@@ -3251,8 +3278,11 @@ export class SubagentModule implements Module {
     const { waitedMs, slot } = acquired;
     const now = Date.now();
     const entry: ActiveSubagent = { name, type: launch.kind, task: (record.metadata as { task?: string }).task ?? '', status: 'running', startedAt: now, lastActivityAt: now, lastActivityMono: monotonicNow(), toolCallsCount: 0, findingsCount: 0 };
+    const entryKey = subagentKey(launch.kind, name);
+    // Its launch's, until settleResumedParent: parentMap's link can be another run's of this name.
+    entry.parent = this.activeSubagents.get(entryKey)?.parent;
     try {
-      this.activeSubagents.set(name, entry);
+      this.activeSubagents.set(entryKey, entry);
       this.slotOf.set(entry, slot);
       this.persistState();
       let resuming: ReturnType<AgentFramework['resumeAgent']> | undefined;
@@ -3375,8 +3405,9 @@ export class SubagentModule implements Module {
       name: input.name, type: 'spawn', task: input.task,
       status: 'running', startedAt: now, lastActivityAt: now, lastActivityMono: monotonicNow(),
       toolCallsCount: 0, findingsCount: 0,
+      parent: this.parentMap.get(input.name),
     };
-    const entryKey = `spawn-${input.name}`;
+    const entryKey = subagentKey('spawn', input.name);
 
     try {
       this.activeSubagents.set(entryKey, entry);
@@ -3559,9 +3590,10 @@ export class SubagentModule implements Module {
       name: input.name, type: 'fork', task: input.task,
       status: 'running', startedAt: now, lastActivityAt: now, lastActivityMono: monotonicNow(),
       toolCallsCount: 0, findingsCount: 0,
+      parent: this.parentMap.get(input.name),
     };
     try {
-      this.activeSubagents.set(input.name, entry);
+      this.activeSubagents.set(subagentKey('fork', input.name), entry);
       this.slotOf.set(entry, slot);
       this.persistState();
 

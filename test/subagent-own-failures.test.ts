@@ -1205,6 +1205,58 @@ describe('a name means one subagent until its result has come back', () => {
     } finally { held.open(); await h.cleanup(); }
   }, 20_000);
 
+  test('a fork can\'t have a name beginning with spawn-, which would take a running spawn\'s entry', async () => {
+    const held = gate();
+    const h = await harness({ maxRetries: 0 }, async () => { await held.wait; return ran('done'); });
+    try {
+      await h.subagent.handleToolCall(spawn('web'));
+      await until(() => h.running('web'));
+      const entry = internal(h.subagent).activeSubagents.get('spawn-web');
+      for (const sync of [false, true]) {
+        expect(await h.subagent.handleToolCall(fork('spawn-web', { sync, timeoutMs: 100 }))).toEqual({
+          success: false,
+          isError: true,
+          error: "Nothing was started: a fork can't be named 'spawn-web', since names beginning with 'spawn-' are kept for spawned subagents. Choose another name.",
+        });
+      }
+      expect(h.runs()).toBe(1);
+      expect([...internal(h.subagent).activeSubagents]).toEqual([['spawn-web', entry!]]);
+
+      // A spawn of that name has a key of its own.
+      expect((await h.subagent.handleToolCall(spawn('spawn-web'))).success).toBe(true);
+      expect((await h.subagent.handleToolCall(fork('spawner'))).success).toBe(true);
+      await until(() => h.running('spawn-web') && h.running('spawner'));
+      expect([...internal(h.subagent).activeSubagents.keys()]).toEqual(['spawn-web', 'spawn-spawn-web', 'spawner']);
+    } finally { held.open(); await h.cleanup(); }
+  }, 20_000);
+
+  test('a finished spawn keeps its parent in the saved state when another subagent forks under its name, and the name\'s link is the fork\'s', async () => {
+    const held = gate();
+    let runs = 0;
+    const h = await harness({ maxRetries: 0 }, async () => {
+      if (++runs > 2) await held.wait;
+      return ran('done');
+    });
+    try {
+      // An earlier fork, whose key the last one takes, and with it its place before the spawn's.
+      await h.subagent.handleToolCall(fork('web', { sync: true }));
+      await h.subagent.handleToolCall(spawn('web', { sync: true }));
+      await h.subagent.handleToolCall(spawn('lead'));
+      await until(() => h.running('lead'));
+      const lead = internal(h.subagent).liveSubagents.get('lead')!.frameworkAgentName;
+      expect((await h.subagent.handleToolCall({ ...fork('web'), callerAgentName: lead })).success).toBe(true);
+      await until(() => h.running('web'));
+      h.subagent.restoreFromStore();
+      const restored = h.subagent.activeSubagents;
+      expect([...restored].map(([key, sa]) => [key, sa.name, sa.parent])).toEqual([
+        ['web', 'web', lead],
+        ['spawn-web', 'web', 'parent'],
+        ['spawn-lead', 'lead', 'parent'],
+      ]);
+      expect(h.subagent.parentMap.get('web')).toBe(lead);
+    } finally { held.open(); await h.cleanup(); }
+  }, 20_000);
+
   test('a fork from inside a subagent can\'t take another running subagent\'s name', async () => {
     const held = gate();
     const h = await harness({ maxRetries: 0 }, async () => { await held.wait; return ran('done'); });

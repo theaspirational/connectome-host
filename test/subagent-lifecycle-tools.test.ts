@@ -922,6 +922,46 @@ describe('a resume that ends before its run starts', () => {
       expect(h.subagent.getConcurrencyStatus().active).toBe(0);
     } finally { await h.cleanup(); }
   }, 30_000);
+
+  test("a resumed spawn keeps a spawn's entry key, so it takes its own earlier entry's place and no other spawn's", async () => {
+    let calls = 0;
+    const h = await harness({
+      responseGenerator: (r) => {
+        if (r.model === 'mock-flaky' && ++calls === 1) throw new Error('the provider is unavailable');
+        return 'done';
+      },
+    });
+    try {
+      const entries = h.subagent.activeSubagents;
+      expect((await h.call('spawn', { name: 'spawn-web', systemPrompt: 'p', task: 'fail once', model: 'mock-flaky', sync: true })).success).toBe(false);
+      expect((await h.call('spawn', { name: 'web', systemPrompt: 'p', task: 'hold on', model: 'held' })).success).toBe(true);
+      await h.until(() => entries.get('spawn-web')?.status === 'running', 'the other spawn runs');
+      const web = entries.get('spawn-web')!;
+      expect((await h.call('resume', { name: 'spawn-web' })).success).toBe(true);
+      await h.until(() => [...entries.values()].some((e) => e.name === 'spawn-web' && e.status === 'completed'), 'the resumed run ends');
+      expect([...entries].map(([key, e]) => [key, e.name, e.status])).toEqual([
+        ['spawn-spawn-web', 'spawn-web', 'completed'],
+        ['spawn-web', 'web', 'running'],
+      ]);
+      expect(entries.get('spawn-web')).toBe(web);
+    } finally { await h.cleanup(); }
+  }, 30_000);
+
+  test('a fork an earlier release launched under a name beginning with spawn- is not resumed, and is to be forked again under another', async () => {
+    const h = await harness();
+    try {
+      const internals = h.framework as unknown as Internals;
+      internals.registry.register(workerSpec('spawn-web-d1-1', { spawnedBy: 'parent', metadata: { subagent: 'spawn-web', task: 'again', launch: { kind: 'fork', model: 'mock', systemPrompt: 'p', maxTokens: 64, allowedTools: 'all', strategy: {} } } }));
+      internals.registry.end('spawn-web-d1-1', 'failed', 'test');
+      expect(await h.call('resume', { name: 'spawn-web' })).toEqual({
+        success: false,
+        isError: true,
+        error: "Nothing was resumed: a fork can't be named 'spawn-web', since names beginning with 'spawn-' are kept for spawned subagents. Fork it again and choose another name.",
+      });
+      expect(h.framework.getAgentRecord('spawn-web-d1-1')!.incarnation).toBe(1);
+      expect(h.subagent.activeSubagents.size).toBe(0);
+    } finally { await h.cleanup(); }
+  }, 30_000);
 });
 
 describe("a resumed run's launch, and a registry stop of a live run", () => {
