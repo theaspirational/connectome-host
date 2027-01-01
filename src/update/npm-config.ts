@@ -29,7 +29,7 @@ export interface InstallPlace {
   manager: 'npm' | 'bun';
 }
 
-/** A key or a value of an `.npmrc`, as npm's `ini` reads one. */
+/** A key or a value of an `.npmrc`, without its comment, as npm's `ini` reads one. */
 function unquoted(raw: string): string {
   const text = raw.trim();
   const quote = text[0];
@@ -52,14 +52,6 @@ function expanded(text: string, env: Env): string {
 
 const slashed = (url: string): string => url.endsWith('/') ? url : `${url}/`;
 
-const hasHost = (url: string): boolean => URL.canParse(url) && new URL(url).host !== '';
-
-/** npm drops a `registry` that isn't a URL, so the next file's counts. */
-function kept(config: Config): Config {
-  if (config.registry !== undefined && !hasHost(config.registry)) delete config.registry;
-  return config;
-}
-
 /** npm goes on without a file it can't read, and so does this. */
 function readNpmrc(path: string, env: Env): Config {
   let text: string;
@@ -70,12 +62,11 @@ function readNpmrc(path: string, env: Env): Config {
   }
   const config: Config = {};
   for (const line of text.split(/[\r\n]+/)) {
-    if (/^\s*([;#]|$)/.test(line)) continue;
     if (/^\[[^\]]*\]\s*$/.test(line)) break; // A section's keys aren't npm's settings.
     const at = line.indexOf('=');
     if (at > 0) config[expanded(unquoted(line.slice(0, at)), env)] = expanded(unquoted(line.slice(at + 1)), env).trim();
   }
-  return kept(config);
+  return config;
 }
 
 function envConfig(env: Env): Config {
@@ -85,7 +76,7 @@ function envConfig(env: Env): Config {
     const key = name.slice('npm_config_'.length);
     config[key.startsWith('//') ? key : key.replace(/(?!^)_/g, '-').toLowerCase()] = expanded(value.trim(), env);
   }
-  return kept(config);
+  return config;
 }
 
 function onPath(command: string, env: Env): string | null {
@@ -155,7 +146,7 @@ export function registryOf(env: Env, place: InstallPlace): Registry {
   const config = npmConfig(env, place);
   const scope = PACKAGE.split('/')[0]!;
   const url = slashed(config[`${scope}:registry`] || config.registry || DEFAULT_REGISTRY);
-  if (!hasHost(url)) throw new Error(`What npm's configuration sets as ${scope}:registry isn't a URL.`);
+  if (!URL.canParse(url) || new URL(url).host === '') throw new Error(`The registry that npm's configuration sets for ${scope} isn't a URL.`);
   if (connectsItsOwnWay(new URL(url).host, config)) {
     return { url: slashed(env.npm_config_registry || DEFAULT_REGISTRY), authorization: null };
   }

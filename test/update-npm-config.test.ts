@@ -43,17 +43,19 @@ describe('the registry', () => {
     expect(urlOf({ npm_config_registry: 'https://env.example/' })).toBe('https://scoped.example/');
   });
 
-  test("passes over what npm does: comments, a section's keys, an empty variable, and a registry that isn't a URL", () => {
+  test("passes over what npm does: comments, a section's keys and an empty variable", () => {
     write(join(home, '.npmrc'), '# registry=https://comment.example/\nregistry=https://user.example/\n[section]\nregistry=https://section.example/\n');
-    write(join(project, '.npmrc'), 'registry=nonsense\n');
     expect(urlOf({ npm_config_registry: '' })).toBe('https://user.example/');
     write(join(home, '.npmrc'), '@animalabs:registry=https://scoped.example/\n');
     expect(urlOf({ 'npm_config_@animalabs:registry': '' })).toBe('https://scoped.example/');
   });
 
-  test("says that the scope's isn't a URL without naming it", () => {
-    write(join(home, '.npmrc'), '@animalabs:registry=me:s3cret@r.example\n');
-    expect(() => read()).toThrow("What npm's configuration sets as @animalabs:registry isn't a URL.");
+  test("that isn't a URL is refused, as npm refuses it, without being named", () => {
+    write(join(home, '.npmrc'), 'registry=https://user.example/\n');
+    for (const key of ['registry', '@animalabs:registry']) {
+      write(join(project, '.npmrc'), `${key}=me:s3cret@r.example\n`);
+      expect(() => read()).toThrow("The registry that npm's configuration sets for @animalabs isn't a URL.");
+    }
   });
 
   test("finds the user's .npmrc where userconfig says, and the global one under npm's prefix or its node's", () => {
@@ -90,6 +92,11 @@ describe("where npm is set to connect in a way the host doesn't", () => {
     expect(read({ npm_config_registry: 'https://env.example' })).toEqual({ url: 'https://env.example/', authorization: null });
   });
 
+  test.each(['npm_config_strict_ssl', 'NPM_CONFIG_STRICT_SSL', 'npm_config_https_proxy'])('%s in the environment counts too', (name) => {
+    write(join(home, '.npmrc'), mirror);
+    expect(read({ [name]: name.endsWith('proxy') ? 'http://proxy.example/' : 'false' })).toEqual({ url: DEFAULT_REGISTRY, authorization: null });
+  });
+
   test('a setting that changes nothing for this registry counts for nothing', () => {
     write(join(home, '.npmrc'), `${mirror}strict-ssl=true\nproxy=null\nhttps-proxy=false\nca=\n//other.example/:certfile=/cert.pem\n`);
     expect(read()).toEqual({ url: 'https://r.example/npm/', authorization: 'Bearer user' });
@@ -114,6 +121,14 @@ describe('the credentials', () => {
     const npmrc = 'registry=https://user.example/\n//user.example/:_authToken=user\n';
     expect(authorization(npmrc)).toBe('Bearer user');
     expect(authorization(npmrc, { npm_config_registry: 'https://env.example/' })).toBeNull();
+  });
+
+  test("are read with npm's quotes, escapes and variables, and from the environment", () => {
+    const registry = 'registry=https://r.example/\n';
+    expect(authorization(`${registry}//\${HOST}/:_authToken=a\\;b\\#c ; a note\n`, { HOST: 'r.example' })).toBe('Bearer a;b#c');
+    expect(authorization(`${registry}"//r.example/:_authToken"="a\\"b"\n`)).toBe('Bearer a"b');
+    expect(authorization(`${registry}//r.example/:_authToken=\\\${TOKEN}\n`, { TOKEN: 'from-env' })).toBe('Bearer ${TOKEN}');
+    expect(authorization(registry, { 'npm_config_//r.example/:_authToken': 'named-in-env' })).toBe('Bearer named-in-env');
   });
 
   test('take a variable of the environment, and can be a user and password', () => {

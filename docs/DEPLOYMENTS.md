@@ -797,8 +797,11 @@ errors or reasons either.
   Where npm's configuration has any of them, the notice reads the registry that
   `npm_config_registry` names in the service's environment, else npm's own, and
   sends no token. So for such a mirror, set that variable there, with
-  `NODE_EXTRA_CA_CERTS` for its CA and `HTTPS_PROXY` for a proxy. When the
-  registry refuses the read, `/update` shows its error, without the credentials.
+  `NODE_EXTRA_CA_CERTS` for its CA and `HTTPS_PROXY` for a proxy. Don't set it for
+  a mirror that needs a client certificate, which the host can't read. A registry
+  that redirects to another port or to https gets no credentials there, though npm
+  sends them: name the address it redirects to. When the registry refuses the
+  read, `/update` shows its error, without the credentials.
   When a newer release is out, the host's log, `/update`, the Web UI's banner
   and the `update` section of `/healthz` say so. They say what the releases
   since then cost: which are breaking, which write each resident's prompt cache

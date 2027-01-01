@@ -101,7 +101,7 @@ async function installInto(tmp: string, running: string, version: string, ops: I
   const lock = LOCKFILES.find(({ name }) => existsSync(join(running, name)));
   copyFileSync(join(running, 'package.json'), join(tmp, 'package.json'));
   if (lock) copyFileSync(join(running, lock.name), join(tmp, lock.name));
-  const manager = managerOf(running);
+  const manager = lock?.manager ?? 'npm';
   const args = manager === 'npm'
     ? ['install', '--save-exact', '--no-audit', '--no-fund', `${PACKAGE}@${version}`]
     : ['add', '--exact', `${PACKAGE}@${version}`];
