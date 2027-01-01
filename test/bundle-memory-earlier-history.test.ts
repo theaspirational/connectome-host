@@ -133,7 +133,6 @@ test('a Host process whose recipe is changed to Bundle Memory opens the old sess
     recipe.agent.contextBudgetTokens = 160_000;
     at.write('recipe.json', recipe);
     program(join(at.root, 'memory'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
-    fs.chmodSync(join(at.root, 'memory'), 0o700);
     fs.mkdirSync(join(at.root, 'bundle/.git'), { recursive: true });
     fs.cpSync(join(extension, 'pilots/dna'), join(at.root, 'bundle/dna'), { recursive: true });
     fs.mkdirSync(join(at.root, 'bundle/core'));

@@ -38,7 +38,6 @@ beforeEach(() => {
   Object.assign(at.env, { OPENAI_API_KEY: 'synthetic', OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, NO_PROXY: '127.0.0.1' });
   const bundle = join(at.root, 'bundle');
   program(join(at.root, 'memory-server'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
-  fs.chmodSync(join(at.root, 'memory-server'), 0o700);
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   fs.mkdirSync(join(bundle, 'core'));
   at.write('bundle/core/pier.md', '---\ntype: Memory\ntitle: Pier\ndescription: Fictional.\n---\n\nThe pier is fictional.\n');

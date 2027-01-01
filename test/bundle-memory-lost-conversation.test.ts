@@ -38,7 +38,6 @@ beforeEach(() => {
   at = new Place();
   bundle = join(at.root, 'bundle');
   program(join(at.root, 'memory'), process.execPath, '--no-install', '--no-env-file', join(import.meta.dir, 'fixtures/fake-memory-server.mjs'));
-  fs.chmodSync(join(at.root, 'memory'), 0o700);
   fs.cpSync(join(extension, 'pilots/dna'), join(bundle, 'dna'), { recursive: true });
   for (const dir of ['core', 'meta']) fs.mkdirSync(join(bundle, dir));
   at.write('bundle/core/pier.md', '---\ntype: Memory\ntitle: Pier\ndescription: Fictional.\n---\n\nThe pier is fictional.\n');
