@@ -26,6 +26,8 @@ const serverDown = (server: string, channelId: string): Refusal => ({
   reason: 'server-down',
 });
 
+const ENDLESS_CALLS = 200;
+
 function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?: string[]; refusal?: (server: string, channelId: string) => Refusal } = {}) {
   const posts: Post[] = [];
   const markers: string[] = [];
@@ -39,6 +41,9 @@ function harness(cfg: Partial<NoticesModuleConfig> = {}, opts: { brokenServers?:
     channels: {
       publishForAgent: async (channelId: string, text: string, agentName: string) => {
         calls.n++;
+        // A retry with no end and no delay would keep the timers, a test's
+        // timeout among them, from ever running, so it's left waiting here.
+        if (calls.n >= ENDLESS_CALLS) await new Promise(() => {});
         const id = String(channelId);
         const server = id.slice(0, id.indexOf(':'));
         const absentAtCall = broken.has(server);
@@ -920,11 +925,11 @@ describe('absent chat server', () => {
   });
 
   test('two posts failing after a reconnect do not chain into an endless retry loop', async () => {
-    // On a fake clock, a retry left on any timer comes due as the clock is
-    // moved on, and the rest of the notice work is promises alone.
+    // On a fake clock, a retry left on a timer comes due as the clock is moved
+    // on. setImmediate stays real, and its turn runs the promises before it.
     jest.useFakeTimers();
     try {
-      const promisesRun = async () => { for (let i = 0; i < 500; i++) await null; };
+      const turn = () => new Promise((r) => setImmediate(r));
       const h = await started({ statusChannels: ['zulip:a', 'zulip:b'] }, { brokenServers: ['zulip'] });
       const releaseA = h.hold('zulip:a');
       const releaseB = h.hold('zulip:b');
@@ -933,14 +938,15 @@ describe('absent chat server', () => {
       expect(h.calls.n).toBe(2);
       releaseA();
       releaseB();
-      await promisesRun();
+      await turn();
       const after = h.calls.n;
       expect(after).toBeGreaterThan(2);
       for (let i = 0; i < 10; i++) {
         jest.advanceTimersByTime(60_000);
-        await promisesRun();
+        await turn();
       }
       expect(h.calls.n).toBe(after);
+      expect(after).toBeLessThan(ENDLESS_CALLS);
       expect(h.timers).toEqual([]);
       expect(h.module.episodeState()[0]!.pending.sort()).toEqual(['zulip:a', 'zulip:b']);
       expect(h.posts).toEqual([]);
