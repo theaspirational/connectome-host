@@ -33,7 +33,8 @@ const QUIET = '| reminders | quiet hours | 22:00-08:00 | 2026-12-01 | | said Ola
 /** One look, and the state after all that is due was told. */
 const step = (facts: Facts, state: ReminderState | null, time: string) => {
   const look = lookAt(facts, state, at(time));
-  return { lines: look.due.length ? dueLines(look.due, at(time), ZONE) : '', state: told(look.state, look, at(time)), next: new Date(look.next).toISOString(), broken: look.broken };
+  const lines = dueLines(look.due, at(time), ZONE);
+  return { lines: [lines.now, lines.late && `LATE\n${lines.late}`].filter(Boolean).join('\n'), state: told(look.state, look, at(time)), next: new Date(look.next).toISOString(), broken: look.broken };
 };
 
 describe('when a reminder is told', () => {
@@ -49,8 +50,8 @@ describe('when a reminder is told', () => {
   test('what fell due while the Host was down is told once it is back, with its time; what is older than a day is not', () => {
     const facts = day();
     const { state } = step(facts, null, '2027-01-01T07:00');
-    expect(step(facts, state, '2027-01-02T07:30').lines).toBe('- 2027-01-01 08:00 (late): take, vitamin\n- 2027-01-01 20:00 (late): take, vitamin');
-    expect(step(facts, state, '2027-01-05T09:00').lines).toBe('- 2027-01-04 20:00 (late): take, vitamin\n- 08:00 (late): take, vitamin');
+    expect(step(facts, state, '2027-01-02T07:30').lines).toBe('LATE\n- 2027-01-01 08:00: take, vitamin\n- 2027-01-01 20:00: take, vitamin');
+    expect(step(facts, state, '2027-01-05T09:00').lines).toBe('LATE\n- 2027-01-04 20:00: take, vitamin\n- 08:00: take, vitamin');
   });
   test('one just before midnight is not lost at midnight, nor told twice where the clock is put back', () => {
     const facts = day('remind("bed") on time(today, 23:59) :- takes(_).');
@@ -61,15 +62,36 @@ describe('when a reminder is told', () => {
   });
   test('quiet hours hold a reminder until they end, and an alarm comes through', () => {
     const facts = day('remind("tea") on time(today, 23:00) :- takes(_).\nalarm("train") on time(today, 05:00) :- takes(_).', [QUIET]);
-    expect(quietHours(facts, at('2027-01-01T12:00'))).toEqual({ from: 1320, to: 480 });
+    expect(quietHours(facts, at('2027-01-01T12:00'))).toEqual({ hours: { from: 1320, to: 480 } });
     const evening = step(facts, step(facts, null, '2027-01-01T22:00').state, '2027-01-01T23:00:10');
     expect(evening.lines).toBe('');
     const night = step(facts, evening.state, '2027-01-02T05:00:10');
     expect([night.lines, night.next]).toEqual(['- 05:00: train', new Date(at('2027-01-02T08:00')).toISOString()]);
-    expect(step(facts, night.state, '2027-01-02T08:00:10').lines).toBe('- 2027-01-01 23:00 (late): tea');
+    expect(step(facts, night.state, '2027-01-02T08:00:10').lines).toBe('LATE\n- 2027-01-01 23:00: tea');
   });
-  test('quiet hours that cannot be read are none', () => {
-    expect(quietHours(day(DAILY, ['| reminders | quiet hours | at night | 2026-12-01 | | said Ola |']), at('2027-01-01T12:00'))).toBeNull();
+  test('quiet hours are read in any words, and what is none is said once', () => {
+    const quiet = (value: string) => day(DAILY, [`| reminders | quiet hours | ${value} | 2026-12-01 | | said Ola |`]);
+    for (const [words, from, to] of [['22:00-24:00', 1320, 0], ['22-8', 1320, 480], ['22:00 to 08:00', 1320, 480], ['10pm-8am', 1320, 480], ['з 22.30 до 08:00', 1350, 480]] as const) expect(quietHours(quiet(words), at('2027-01-01T12:00'))).toEqual({ hours: { from, to } });
+    expect(quietHours(quiet('none'), at('2027-01-01T12:00'))).toEqual({ hours: null });
+    const first = step(quiet('at night'), null, '2027-01-01T12:00');
+    expect(first.broken).toEqual([expect.objectContaining({ text: expect.stringContaining('"at night"') })]);
+    expect(step(quiet('at night'), first.state, '2027-01-01T12:01').broken).toEqual([]);
+  });
+  test('a time counted from an hour of today is told on the day it falls on, before or after midnight', () => {
+    for (const [time, due] of [['time(today, 22:00) + 4h', '2027-01-02T02:00'], ['time(today, 00:30) - 1h', '2027-01-01T23:30']]) {
+      const facts = day(`remind("second") on ${time} :- takes(_).`);
+      let state: ReminderState | null = null;
+      const told: string[] = [];
+      for (let t = at('2027-01-01T12:00'); t < at('2027-01-03T12:00'); t += 5 * 60_000) { const one = step(facts, state, new Date(t + 2 * 3_600_000).toISOString().slice(0, 16)); state = one.state; if (one.lines) told.push(one.lines); }
+      expect(told).toEqual([`- ${due!.slice(11)}: second`, `- ${due!.slice(11)}: second`]);
+    }
+  });
+  test('one whose words are changed while it waits is told in the new words, once', () => {
+    const rule = 'remind("tea") on time(today, 23:00) :- takes(_).';
+    const evening = step(day(rule, [QUIET]), step(day(rule, [QUIET]), null, '2027-01-01T22:00').state, '2027-01-01T23:00:10');
+    const morning = step(day(rule.replace('tea', 'green tea'), [QUIET]), evening.state, '2027-01-02T08:00:10');
+    expect(morning.lines).toBe('LATE\n- 2027-01-01 23:00: green tea');
+    expect(step(day(rule.replace('tea', 'green tea'), [QUIET]), morning.state, '2027-01-02T08:01').lines).toBe('');
   });
   test('one that waited and no longer follows is dropped', () => {
     const evening = step(day('remind("tea") on time(today, 23:00) :- takes(_).', [QUIET]), step(day(DAILY, [QUIET]), null, '2027-01-01T22:00').state, '2027-01-01T23:00:10');
@@ -95,8 +117,8 @@ describe('the clock over a bundle', () => {
   /** As the module has it, with a clock that the test sets. */
   const clock = (root: string, time: string) => {
     const main = new MainReads(root, { timeZone: ZONE, rules: true });
-    const host = { time: at(time), asks: 0 };
-    return { host, own: new RuleReminders({ root: () => root, facts: known => main.factsNow(known), ask: () => { host.asks++; }, now: () => host.time }) };
+    const host = { time: at(time), asks: 0, message: 'read' as 'read' | 'unread' | 'none' | 'unknown' };
+    return { host, own: new RuleReminders({ root: () => root, facts: known => main.factsNow(known), ask: () => { host.asks++; }, message: () => host.message, idle: () => true, now: () => host.time }) };
   };
   test('it is the commit that counts, told once, also after a restart', () => {
     const { root, write, commit } = bundle(files);
@@ -109,11 +131,11 @@ describe('the clock over a bundle', () => {
     first.host.time = at('2027-01-01T19:30:20');
     expect(first.own.take()).toBeNull();
     first.host.time = at('2027-01-02T08:00:01');
-    expect(first.own.take()).toEqual({ due: '- 08:00: take, vitamin', broken: '', zone: ZONE });
+    expect(first.own.take()).toEqual({ id: expect.any(String), due: '- 08:00: take, vitamin', late: '', broken: '', zone: ZONE });
     const again = clock(root, '2027-01-02T08:00:30');
     expect(again.own.take()).toBeNull();
     again.host.time = at('2027-01-02T21:00');
-    expect(again.own.take()).toMatchObject({ due: '- 19:30 (late): take, vitamin' });
+    expect(again.own.take()).toMatchObject({ due: '', late: '- 19:30: take, vitamin' });
     expect(execFileSync('git', ['-C', root, 'status', '--porcelain']).toString()).toBe('');
   });
   test('it asks for a turn when something is due, and not before; a state that cannot be read starts anew', async () => {
@@ -130,6 +152,44 @@ describe('the clock over a bundle', () => {
     writeFileSync(join(root, '.git', 'bundle-memory-reminders.json'), '{"version":1,"seen":"x"');
     expect(clock(root, '2027-01-01T20:10').own.take()).toBeNull();
     expect(JSON.parse(readFileSync(join(root, '.git', 'bundle-memory-reminders.json'), 'utf8'))).toMatchObject({ version: 1, waiting: [] });
+  });
+  test('one that no request carried is asked for again, and told anew where its message never arrived', async () => {
+    const { root } = bundle(files);
+    const { host, own } = clock(root, '2027-01-01T19:59:59');
+    expect(own.take()).toBeNull();
+    host.time = at('2027-01-01T20:00:01');
+    expect(own.take()).toMatchObject({ due: '- 20:00: take, vitamin' });
+    host.message = 'unread';
+    own.start();
+    await Bun.sleep(150);
+    expect([host.asks, own.unread()]).toEqual([0, true]);
+    own.stop();
+    host.time = at('2027-01-01T20:01:10');
+    own.start();
+    await Bun.sleep(150);
+    expect([host.asks, own.take()]).toEqual([1, null]);
+    own.stop();
+    // Another process, whose conversation does not hold it: it was seen before, so it was rolled back and not lost.
+    const again = clock(root, '2027-01-01T20:10');
+    again.host.message = 'none';
+    again.own.start();
+    await Bun.sleep(150);
+    again.own.stop();
+    expect(again.own.take()).toBeNull();
+  });
+  test('a message that never got into the conversation is told again', async () => {
+    const { root } = bundle(files);
+    const { host, own } = clock(root, '2027-01-01T19:59:59');
+    own.take();
+    host.time = at('2027-01-01T20:00:01');
+    expect(own.take()).not.toBeNull();
+    host.message = 'none';
+    host.time = at('2027-01-01T20:03');
+    own.start();
+    await Bun.sleep(1300);
+    own.stop();
+    expect(host.asks).toBe(1);
+    expect(own.take()).toMatchObject({ late: '- 20:00: take, vitamin' });
   });
   test('memory--rules answers from the commit, is there with the option alone, and a search leaves pages of rules out', async () => {
     const { root, write } = bundle(files);

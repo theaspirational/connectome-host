@@ -154,13 +154,44 @@ export interface Conclusions {
   until: number;
   /** The same for `reminders` and `silent` alone, which seldom ask for `now`. */
   remindersUntil: number;
-  /** What `remind` and `alarm` say, each with its instant, the earliest first. */
-  reminders: Array<{ tuple: Tuple; at: number; alarm: boolean }>;
+  /** What `remind` and `alarm` say, each with its instant, the earliest first. `spills`: its time is counted from an hour of today, so it may fall on the day before or after. */
+  reminders: Array<{ tuple: Tuple; at: number; alarm: boolean; spills?: true }>;
   /** Reminders that cannot be worked out, so that none of them is ever told. */
   silent: Array<{ rule: Pick<Rule, 'page' | 'text'>; why: string }>;
   names: RuleNames;
   /** Answers conditions written as in a rule, with the variables that have a name. */
   ask(text: string): { names: string[]; found: Tuple[]; leftOut: LeftOut };
+}
+
+/**
+ * What the time of a reminder is counted from: `today`, which is another day tomorrow (`spills` where an hour of it has something added), or
+ * nothing of the kind. What moves on as fast as the time itself is refused: it would never come, or come every minute.
+ */
+function timeOf({ atom, body }: Rule): { today: boolean; spills: boolean } {
+  const given = new Map(body.flatMap(l => l.l === 'cmp' && l.op === '=' ? [...(l.a.t === 'var' ? [[l.a.name, l.b] as const] : []), ...(l.b.t === 'var' ? [[l.b.name, l.a] as const] : [])] : []));
+  let spills = false;
+  const late = (): never => fail('a day counted from today moves on with every day and never comes: count it from the day of an event or a fact, or take time(today, 08:00) with a condition for the day, such as weekday(today) = "Monday"');
+  const visit = (term: Term | undefined, been: ReadonlySet<string>): 'now' | 'today' | 'hour' | null => {
+    if (!term || term.t === 'const') return null;
+    if (term.t === 'var') return term.name === NOW ? 'now' : term.name === TODAY ? 'today' : been.has(term.name) ? null : visit(given.get(term.name), new Set([...been, term.name]));
+    if (term.t === 'call') {
+      const day = visit(term.args[0], been);
+      if (term.fn === 'clock') return day === 'now' ? 'now' : null;
+      if (term.fn === 'workday' && day) return late();
+      if (term.fn === 'time') return visit(term.args[1], been) === 'now' ? 'now' : day && 'hour';
+      return day && 'today';
+    }
+    const [a, b] = [visit(term.a, been), visit(term.b, been)];
+    if (a === 'now' || b === 'now') return 'now';
+    if (a === 'today' && b === null) return late();
+    if (a !== 'hour') return null;
+    if (term.b.t === 'const' && term.b.value.kind === 'number' && term.b.value.unit !== MINUTES) return late();
+    spills = true;
+    return 'hour';
+  };
+  const from = visit(atom.on, new Set());
+  if (from === 'now') fail('now moves on with every minute, so this would be told again and again: give the time itself, such as time(today, 08:00), or the time of an event');
+  return { today: from !== null, spills };
 }
 
 /** At what time a reminder on a plain day is told. */
@@ -341,6 +372,7 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     try {
       const { name } = rule.atom;
       if (isReminder(name) && rule.head !== 'rule') fail(`${name} is told at its time: write ${name}(...) on T :- ...`);
+      if (isReminder(name)) timeOf(rule);
       if (name === 'value' || (rule.head !== 'never' && named.has(name))) fail(`${name} is what the tables say already: give the conclusion another name`);
       if (rule.head === 'rule' && states.has(name)) fail(`${name} is a state that "starts" and "ends" give, so no other rule may give it`);
       if (rule.head === 'ends' && !states.has(name)) fail(`nothing starts ${name}${like(name, states)}${like(name, states) ? ' Else write' : ': write'} "starts ${name}(...) on D :- ..." as well`);
@@ -755,13 +787,15 @@ export function concludes(facts: Facts, pages: ReadonlyArray<{ id: string; text:
     ran(() => {
       const said = new Set<string>();
       const own: Conclusions['reminders'] = [];
+      const { spills } = timeOf(rule);
       run(rule, tuple => {
         const key = tuple.values.map(value => value.key).join('|');
         const on = tuple.values.at(-1)!;
         if (said.has(key) || said.size > MAX_FOUND) return;
         said.add(key);
         if (on.kind !== 'day') fail(`${rule.atom.name} needs a time after "on", and ${on.text} is none: on time(today, 08:00)`);
-        else own.push({ tuple, at: on.at ?? atClock(on.day, REMIND_AT, zone), alarm: rule.atom.name === 'alarm' });
+        else if (spills && Math.abs(on.day - today.day) > 1) odd(`${on.text} is more than a day away from the today that it is counted from`);
+        else own.push({ tuple, at: on.at ?? atClock(on.day, REMIND_AT, zone), alarm: rule.atom.name === 'alarm', ...(spills ? { spills: true as const } : {}) });
       });
       reminders.push(...own);
     }, rule.atom.name, rule.text);

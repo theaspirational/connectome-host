@@ -6,7 +6,9 @@
  *  - `remind` waits for the end of quiet hours, which are a fact of the memory (`reminders | quiet hours | 22:00-08:00`); `alarm` does not.
  *  - What fell due while the Host was down or the computer slept is told once it is back, with the time it was due: that of the last day, no older.
  *  - What waited is looked at once more before it is told: what the rules say no longer is dropped.
- *  - Each is told once. What was told is kept beside the bundle's Git data and not in the conversation, so that a conversation that is
+ *  - Each is told once, and it counts as told once a request to the model carried its message: until then the turn is asked for again, as after
+ *    a crash, a pause of the Host or a call that failed.
+ *  - What was told is kept beside the bundle's Git data and not in the conversation, so that a conversation that is
  *    rolled back or begun anew repeats none, and a commit holds none of it.
  *  - A time that had passed before memory knew of it is not told.
  *  - A reminder that cannot be worked out, as after a slip in an edit, is told to the agent once: else nobody would miss it.
@@ -17,7 +19,7 @@ import { join } from 'node:path';
 import { dayOf, holdsAt, nameKey, type Facts } from './facts.js';
 import { conclusionsOf, hasRules, reminderText } from './rules-read.js';
 import { concludes, type Conclusions } from './rules.js';
-import { atClock, clockAt, clockText, DAY, dayNumber, MINUTE, readClock } from './rules-values.js';
+import { atClock, clockAt, clockText, DAY, dayNumber, MINUTE } from './rules-values.js';
 
 /** The module's own event: it is time to store what is due. */
 export const REMINDER_EVENT = 'bundle-memory:reminder';
@@ -28,8 +30,15 @@ const STATE_FILE = 'bundle-memory-reminders.json';
 export const MISSED_FOR = DAY;
 /** The longest between two looks at what the branch holds. */
 const LOOK_MS = MINUTE;
-/** An ask for a turn that came to nothing is made again after this. */
+/** An ask for a turn that came to nothing is made again after this, and then after twice as long each time, up to the second. */
 const ASK_AGAIN_MS = MINUTE;
+const ASK_SELDOM_MS = 10 * MINUTE;
+/** A stored message that was never seen in the conversation for so long is not there. */
+const LOST_MS = 2 * MINUTE;
+/** How long rules that take too long are waited for before that is said. */
+const SLOW_FOR = 60 * MINUTE;
+/** A computer whose clock shows less has not been told the time yet. */
+const NO_CLOCK = Date.parse('2025-01-01');
 /** A reminder later than this is told with the time it was due. */
 const LATE = 2 * MINUTE;
 const MAX_LISTED = 20;
@@ -37,22 +46,48 @@ export const QUIET_SUBJECT = 'reminders';
 export const QUIET_PROPERTY = 'quiet hours';
 
 interface Due { key: string; at: number; text: string; alarm?: true }
+/** A message that was stored, and has not been read by all that is known. `seen`: it was found in the conversation. */
+interface Sent { id: string; at: number; due: Due[]; seen?: true }
 /** `seen`: up to when all that was due has been taken up. `waiting`: due and not told yet. `told`, `broken`: by key, with the time. */
-export interface ReminderState { version: 1; seen: number; waiting: Due[]; told: Record<string, number>; broken: Record<string, number> }
+export interface ReminderState { version: 1; seen: number; waiting: Due[]; told: Record<string, number>; broken: Record<string, number>; sent?: Sent[] }
 
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex').slice(0, 16);
-const dueOf = (c: Conclusions): Due[] => c.reminders.map(({ tuple, at, alarm }) =>
-  ({ key: digest(`${tuple.name}|${tuple.values.slice(0, -1).map(({ key }) => key).join('|')}|${at}`), at, text: reminderText(tuple), ...(alarm ? { alarm: true as const } : {}) }));
+type Known = Due & { spills?: true };
+const dueOf = (c: Conclusions): Known[] => c.reminders.map(({ tuple, at, alarm, spills }) =>
+  ({ key: digest(`${tuple.name}|${tuple.values.slice(0, -1).map(({ key }) => key).join('|')}|${at}`), at, text: reminderText(tuple), ...(alarm ? { alarm: true as const } : {}), ...(spills ? { spills } : {}) }));
+/** The reminders of another day than today, worked out as of its end: they are the same as long as the facts are. */
+const otherDays = new WeakMap<Facts, Map<number, Map<string, Known>>>();
+function remindersOf(facts: Facts, day: number): Map<string, Known> {
+  const days = otherDays.get(facts) ?? new Map<number, Map<string, Known>>();
+  otherDays.set(facts, days);
+  let own = days.get(day);
+  if (!own) {
+    const made = concludes(facts, facts.rules, atClock(day + 1, 0, facts.zone) - MINUTE);
+    own = new Map(dueOf(made).map(one => [one.key, one]));
+    if (!made.hurried) days.set(day, own);
+  }
+  return own;
+}
 
-/** The quiet hours that hold now, in minutes since midnight, or null where there are none or they cannot be read. */
-export function quietHours(facts: Facts, now: number): { from: number; to: number } | null {
+interface Hours { from: number; to: number }
+/** Two times of day in whatever words: 22:00-08:00, 22-8, "from 10pm to 8 am". Null where that is not what stands there. */
+function readHours(text: string): Hours | null {
+  const times = [...text.matchAll(/(\d{1,2})(?:[:.](\d{2}))?(?:\s*([ap])\.?m\b)?/gi)].map(([, hour, minute, half]) => {
+    const h = half ? (Number(hour) % 12) + (half.toLowerCase() === 'p' ? 12 : 0) : Number(hour);
+    return h > 24 || (half && Number(hour) > 12) || Number(minute ?? 0) > 59 ? NaN : (h % 24) * 60 + Number(minute ?? 0);
+  });
+  const [from, to] = times;
+  return times.length !== 2 || Number.isNaN(from) || Number.isNaN(to) || from === to ? null : { from: from!, to: to! };
+}
+/** The quiet hours that hold now, in minutes since midnight; null where there are none. `unread`: what stands there and is no such thing. */
+export function quietHours(facts: Facts, now: number): { hours: Hours | null; unread?: string } {
   const line = facts.lines.find(one => one.subjectNames.some(name => nameKey(name) === QUIET_SUBJECT) && one.propertyNames.some(name => nameKey(name) === QUIET_PROPERTY));
   const held = line && holdsAt(line.rows, now);
-  if (held?.kind !== 'value') return null;
-  const [from, to, ...more] = held.values[0]!.split(/\s*(?:-|–|—)\s*/).map(readClock);
-  return from === undefined || to === undefined || from === null || to === null || more.length || from === to ? null : { from, to };
+  if (held?.kind !== 'value') return { hours: null };
+  const hours = readHours(held.values[0]!);
+  return hours || /^(?:none|no|ні|немає|нет)$/i.test(held.values[0]!.trim()) ? { hours } : { hours: null, unread: held.values[0]! };
 }
-const inQuiet = (quiet: { from: number; to: number } | null, minutes: number): boolean =>
+const inQuiet = (quiet: Hours | null, minutes: number): boolean =>
   quiet !== null && (quiet.from < quiet.to ? minutes >= quiet.from && minutes < quiet.to : minutes >= quiet.from || minutes < quiet.to);
 
 export interface Look {
@@ -66,31 +101,37 @@ export interface Look {
 /** What is due at `now`, and the state that says so. `before`: null at the first look ever, when nothing is missed yet. */
 export function lookAt(facts: Facts, before: ReminderState | null, now: number): Look {
   const state: ReminderState = before ? { ...before, waiting: [...before.waiting], told: { ...before.told }, broken: { ...before.broken } } : { version: 1, seen: now, waiting: [], told: {}, broken: {} };
+  const made = hasRules(facts) ? conclusionsOf(facts, now, 'reminders') : null;
+  // Rules that were stopped for the time they took say nothing of what is due: a quieter moment is waited for, and all since the last look is taken up then.
+  if (made?.hurried && now - state.seen < SLOW_FOR) return { state, due: [], broken: [], next: now + LOOK_MS };
   // A clock that was put back shows some hours again: what was told in them is known by its key.
   const since = Math.max(Math.min(state.seen, now), now - MISSED_FOR);
-  const made = hasRules(facts) ? conclusionsOf(facts, now, 'reminders') : null;
-  // A rule speaks of `today`, so what an earlier day had is worked out as of its end.
-  const days = new Map<number, Map<string, Due>>();
-  const ofDay = (day: number): Map<string, Due> => {
-    let own = days.get(day);
-    if (!own) days.set(day, own = new Map((made ? dueOf(day === dayNumber(now, facts.zone) ? made : concludes(facts, facts.rules, atClock(day + 1, 0, facts.zone) - MINUTE)) : []).map(one => [one.key, one])));
-    return own;
-  };
   const today = dayNumber(now, facts.zone);
-  for (let day = dayNumber(since, facts.zone); day <= today; day++) {
-    for (const one of ofDay(day).values()) {
-      if (one.at > since && one.at <= now && !(one.key in state.told) && !state.waiting.some(({ key }) => key === one.key)) state.waiting.push(one);
-    }
+  const ofToday = new Map((made ? dueOf(made) : []).map(one => [one.key, one]));
+  const spills = [...ofToday.values()].some(one => one.spills);
+  // A rule speaks of `today`, so what an earlier day had is worked out as of its end.
+  const ofDay = (day: number): Map<string, Known> => !made ? new Map() : day === today ? ofToday : remindersOf(facts, day);
+  /** All that may fall on a day: its own, and what rules count from an hour of the day before and after it. */
+  const on = (day: number): Known[] => [...ofDay(day).values(), ...(spills ? [day - 1, day + 1].flatMap(beside => [...ofDay(beside).values()].filter(one => one.spills)) : [])];
+  const follows = new Map<string, Known>();
+  for (let day = dayNumber(since, facts.zone); day <= today; day++) for (const one of on(day)) {
+    follows.set(one.key, one);
+    if (one.at > since && one.at <= now && !(one.key in state.told) && !state.waiting.some(({ key }) => key === one.key)) state.waiting.push(one);
   }
   state.seen = now;
   for (const [key, at] of Object.entries(state.told)) if (at < now - 2 * MISSED_FOR) delete state.told[key];
-  state.waiting = state.waiting.filter(({ key, at }) => at > now - MISSED_FOR && (ofDay(today).has(key) || ofDay(dayNumber(at, facts.zone)).has(key))).sort((a, b) => a.at - b.at);
-  const quiet = quietHours(facts, now);
+  for (const { at } of state.waiting) if (at > now - MISSED_FOR && at <= since) for (const one of on(dayNumber(at, facts.zone))) follows.set(one.key, one);
+  const dropped = new Set(state.waiting.filter(({ key }) => !follows.has(key)).map(({ at }) => at));
+  // In other words now, and at the same time: it is the same reminder.
+  for (const one of follows.values()) if (dropped.has(one.at) && !(one.key in state.told) && !state.waiting.some(({ key }) => key === one.key)) state.waiting.push(one);
+  state.waiting = state.waiting.filter(({ key, at }) => at > now - MISSED_FOR && follows.has(key)).map(({ key, at, text, alarm }) => ({ key, at, text, ...(alarm ? { alarm } : {}) })).sort((a, b) => a.at - b.at);
+  const { hours: quiet, unread } = quietHours(facts, now);
   const hushed = inQuiet(quiet, clockAt(now, facts.zone));
   const silent = new Map((made?.silent ?? []).map(({ rule, why }) => [digest(`${rule.page}|${rule.text}`), { text: `${rule.text} (${rule.page}): ${why}`.slice(0, 600) }]));
+  if (unread !== undefined && made?.reminders.length) silent.set(digest(`quiet|${unread}`), { text: `The fact "${QUIET_SUBJECT}", "${QUIET_PROPERTY}" says ${JSON.stringify(unread.slice(0, 100))}, which is no pair of times such as 22:00-08:00: so there are no quiet hours` });
   // One that was put right and breaks again is told again.
   for (const key of Object.keys(state.broken)) if (!silent.has(key)) delete state.broken[key];
-  const coming = made?.reminders.map(({ at }) => at).filter(at => at > now) ?? [];
+  const coming = [...on(today)].map(({ at }) => at).filter(at => at > now);
   const day = (minutes: number): number => { const at = atClock(today, minutes, facts.zone); return at > now ? at : atClock(today + 1, minutes, facts.zone); };
   return {
     state, due: state.waiting.filter(({ alarm }) => alarm || !hushed),
@@ -105,13 +146,10 @@ export const told = (state: ReminderState, { due, broken }: Pick<Look, 'due' | '
   told: { ...state.told, ...Object.fromEntries(due.map(({ key, at }) => [key, at])) }, broken: { ...state.broken, ...Object.fromEntries(broken.map(({ key }) => [key, now])) },
 });
 
-/** The lines of the message: what is due, with its time. */
-export function dueLines(due: readonly Due[], now: number, zone: string): string {
-  const shown = due.slice(0, MAX_LISTED).map(({ at, text }) => {
-    const time = `${dayOf(at, zone) === dayOf(now, zone) ? '' : `${dayOf(at, zone)} `}${clockText(clockAt(at, zone))}`;
-    return `- ${time}${now - at > LATE ? ' (late)' : ''}: ${text}`;
-  });
-  return [...shown, ...(due.length > shown.length ? [`- and ${due.length - shown.length} more: memory--rules lists them`] : [])].join('\n');
+/** The lines of the message: what is due, with its time, and apart from it what was due before and is only to be told of. */
+export function dueLines(due: readonly Due[], now: number, zone: string): { now: string; late: string } {
+  const lines = (of: readonly Due[]): string => [...new Set(of.map(({ at, text }) => `- ${dayOf(at, zone) === dayOf(now, zone) ? '' : `${dayOf(at, zone)} `}${clockText(clockAt(at, zone))}: ${text}`))].join('\n');
+  return { now: lines(due.filter(({ at }) => now - at <= LATE)), late: lines(due.filter(({ at }) => now - at > LATE)) };
 }
 
 /** What the module gives: the facts of the branch as they are now (`known`: the version looked at last), and an ask for onProcess to be called. */
@@ -119,7 +157,12 @@ export interface ReminderHost {
   /** The bundle in use, which a session may change. */
   root(): string;
   facts(known: string | undefined): { commit: string; facts?: Facts } | null;
-  ask(): void;
+  /** `again`: for a message that is stored already, and no request carried it yet. */
+  ask(again: boolean): void;
+  /** What became of the message of that ID: `none` where the conversation does not hold it, `unknown` where nothing says. */
+  message(id: string): 'read' | 'unread' | 'none' | 'unknown';
+  /** No turn runs, waits or is held, and the Host is not paused. */
+  idle(): boolean;
   now(): number;
 }
 
@@ -131,6 +174,9 @@ export class RuleReminders {
   private held: { commit: string; facts: Facts } | undefined;
   private state: ReminderState | null = null;
   private asked = -Infinity;
+  /** How often in a row a turn was asked for and the message was not read. */
+  private asks = 0;
+  private unreadable = false;
   constructor(private readonly host: ReminderHost) {}
 
   start(): void {
@@ -156,7 +202,16 @@ export class RuleReminders {
       const now = this.host.now();
       if (look) {
         wait = Math.min(LOOK_MS, Math.max(look.next - now, 1000));
-        if ((look.due.length || look.broken.length) && now - this.asked >= ASK_AGAIN_MS) { this.asked = now; this.host.ask(); }
+        const unread = this.settle(now);
+        if (this.state!.waiting.length > look.state.waiting.length) wait = 1000;
+        const again = unread ? Math.max(this.asked, unread.at) + Math.min(ASK_AGAIN_MS * 2 ** Math.max(this.asks - 1, 0), ASK_SELDOM_MS) : Infinity;
+        wait = Math.min(wait, Math.max(again - now, 1000));
+        if (look.due.length || look.broken.length) { if (now - this.asked >= ASK_AGAIN_MS) { this.asked = now; this.host.ask(false); } }
+        else if (now >= again && this.host.idle()) {
+          this.asked = now;
+          if (++this.asks === 3) console.warn('[bundle-memory] a reminder is stored and no turn came for it: where the agent\'s wake rules skip what they do not name, a rule for source "heartbeat" lets reminders through');
+          this.host.ask(true);
+        }
       }
     } catch (err) {
       console.error(`[bundle-memory] the reminders were not looked at: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
@@ -164,12 +219,39 @@ export class RuleReminders {
     this.plan(wait);
   }
 
+  /** Forgets the messages that were read, gives back what one that never arrived was to tell, and returns one that is still unread. */
+  private settle(now: number): Sent | undefined {
+    const state = this.state!;
+    if (!state.sent?.length) { this.asks = 0; return undefined; }
+    const [left, back]: [Sent[], Due[]] = [[], []];
+    for (const one of state.sent) {
+      const is = this.host.message(one.id);
+      if (is === 'read' || (is === 'none' && one.seen)) continue;
+      if (now - one.at > MISSED_FOR) { console.warn('[bundle-memory] a reminder was stored, and in a day no turn read it'); continue; }
+      if (is === 'none' && now - one.at > LOST_MS && this.host.idle()) back.push(...one.due);
+      else left.push(is === 'unread' && !one.seen ? { ...one, seen: true } : one);
+    }
+    if (left.length !== state.sent.length || left.some((one, i) => one !== state.sent![i])) {
+      const keys = new Set(back.map(({ key }) => key));
+      this.save({ ...state, sent: left, waiting: [...state.waiting, ...back], told: Object.fromEntries(Object.entries(state.told).filter(([key]) => !keys.has(key))) });
+    }
+    return left.find(one => one.seen);
+  }
+  /** Whether a stored message still has no turn, for onProcess of an ask that was made again. */
+  unread(): boolean { return this.host.idle() && (this.state?.sent ?? []).some(({ id }) => this.host.message(id) === 'unread'); }
+
   private look(): Look | null {
+    if (this.host.now() < NO_CLOCK) return null;
     const root = this.host.root();
     if (root !== this.root) { this.root = root; this.held = undefined; this.state = this.load(root); }
     const read = this.host.facts(this.held?.commit);
     // The notes cannot be read now: the next look takes up what fell due meanwhile.
-    if (!read) return null;
+    if (!read) {
+      if (!this.unreadable) console.warn('[bundle-memory] the notes cannot be read now, so no reminder is worked out until they can: is a branch checked out?');
+      this.unreadable = true;
+      return null;
+    }
+    this.unreadable = false;
     if (read.facts) this.held = { commit: read.commit, facts: read.facts };
     if (!this.held) return null;
     const look = lookAt(this.held.facts, this.state, this.host.now());
@@ -177,16 +259,22 @@ export class RuleReminders {
     return look;
   }
 
-  /** What is due, for onProcess: from then on it counts as told. Null where nothing is (any more). */
-  take(): { due: string; broken: string; zone: string } | null {
+  /** What is due, for onProcess: from then on it counts as told, unless the message with this ID never gets to the model. Null where nothing is (any more). */
+  take(): { id: string; due: string; late: string; broken: string; zone: string } | null {
     this.asked = -Infinity;
-    const look = this.look();
-    if (!look || !(look.due.length || look.broken.length)) return null;
+    const all = this.look();
+    if (!all || !(all.due.length || all.broken.length)) return null;
+    // The rest comes with the next one.
+    const look = { ...all, due: all.due.slice(0, MAX_LISTED), broken: all.broken.slice(0, MAX_LISTED) };
     const now = this.host.now();
+    const id = digest(`${now}|${look.due.map(({ key }) => key).join('|')}|${look.broken.map(({ key }) => key).join('|')}`);
     // Kept first: one that could not be kept would be told again and again.
-    this.save(told(look.state, look, now));
+    const state = told(look.state, look, now);
+    this.save({ ...state, sent: [...(state.sent ?? []), { id, at: now, due: look.due }] });
+    this.asked = now;
     const { zone } = this.held!.facts;
-    return { due: look.due.length ? dueLines(look.due, now, zone) : '', broken: look.broken.slice(0, MAX_LISTED).map(({ text }) => `- ${text}`).join('\n'), zone };
+    const lines = dueLines(look.due, now, zone);
+    return { id, due: lines.now, late: lines.late, broken: look.broken.map(({ text }) => `- ${text}`).join('\n'), zone };
   }
 
   private load(root: string): ReminderState | null {
@@ -195,7 +283,8 @@ export class RuleReminders {
     try {
       const raw = JSON.parse(readFileSync(path, 'utf8')) as ReminderState;
       const times = (own: unknown): own is Record<string, number> => typeof own === 'object' && own !== null && Object.values(own).every(at => typeof at === 'number');
-      if (raw.version === 1 && typeof raw.seen === 'number' && Array.isArray(raw.waiting) && raw.waiting.every(one => typeof one?.key === 'string' && typeof one.at === 'number' && typeof one.text === 'string') && times(raw.told) && times(raw.broken)) return raw;
+      if (raw.version === 1 && typeof raw.seen === 'number' && Array.isArray(raw.waiting) && raw.waiting.every(one => typeof one?.key === 'string' && typeof one.at === 'number' && typeof one.text === 'string') && times(raw.told) && times(raw.broken) &&
+        (raw.sent === undefined || (Array.isArray(raw.sent) && raw.sent.every(one => typeof one?.id === 'string' && typeof one.at === 'number' && Array.isArray(one.due))))) return raw;
     } catch { /* said below */ }
     console.warn(`[bundle-memory] ${path} cannot be read: what fell due before now is not told`);
     return null;
