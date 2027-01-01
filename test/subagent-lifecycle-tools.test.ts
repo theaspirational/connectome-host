@@ -948,6 +948,28 @@ describe('a resume that ends before its run starts', () => {
     } finally { await h.cleanup(); }
   }, 30_000);
 
+  test("an older spawn resumed by its agent's name takes the entry of a newer one of its name, whose record stays listed", async () => {
+    let calls = 0;
+    const h = await harness({
+      responseGenerator: (r) => {
+        if (r.model === 'mock-flaky' && ++calls === 1) throw new Error('the provider is unavailable');
+        return 'done';
+      },
+    });
+    try {
+      expect((await h.call('spawn', { name: 'web', systemPrompt: 'p', task: 'older', model: 'mock-flaky', sync: true })).success).toBe(false);
+      const older = h.recordOf('web')!.name;
+      expect((await h.call('spawn', { name: 'web', systemPrompt: 'p', task: 'newer', sync: true })).success).toBe(true);
+      const newer = h.records().find((r) => r.name !== older)!.name;
+      expect((await h.call('resume', { name: older })).success).toBe(true);
+      const entries = h.subagent.activeSubagents;
+      await h.until(() => [...entries.values()].some((e) => e.task === 'older' && e.status === 'completed'), 'the resumed run ends');
+      expect([...entries].map(([key, e]) => [key, e.task])).toEqual([['spawn-web', 'older']]);
+      const listed = ((await h.call('list', {})).data as { subagents: Array<{ agent: string; task: string }> }).subagents;
+      expect(listed.find((s) => s.agent === newer)).toMatchObject({ name: 'web', task: 'newer', status: 'ended: completed' });
+    } finally { await h.cleanup(); }
+  }, 30_000);
+
   test('a fork an earlier release launched under a name beginning with spawn- is not resumed, and is to be forked again under another', async () => {
     const h = await harness();
     try {
