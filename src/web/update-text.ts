@@ -70,6 +70,9 @@ export interface UpdateStatus {
   goBack: { to: string; since: string } | null;
   restart: RestartState | null;
   armed: ArmedSwitch | null;
+  /** The restart that an agent armed with lifecycle--restart. A release before
+   *  this one doesn't send it. */
+  armedRestart?: ArmedRestart | null;
   armedDropped: (Pick<ArmedSwitch, 'to' | 'since'> & { at: string; reason: string }) | null;
   /** The reason the operator quiesced this host under, which it keeps
    *  through a restart. */
@@ -93,6 +96,14 @@ export interface ArmedSwitch {
 export interface ExtensionHold {
   extension: string;
   since: string;
+}
+
+export interface ArmedRestart {
+  since: string;
+  by: string | null;
+  /** The agent's own words: empty for an observer without ops. */
+  reason: string;
+  heldBy?: ExtensionHold[];
 }
 
 export interface UpdateWays {
@@ -358,6 +369,23 @@ function busyHostLines(hosts: HostQuiet[], scriptsEnd = 'which a stop ends'): st
   return lines;
 }
 
+/** An armed lifecycle--restart, for a person: the agent's tools have their own words for it. */
+function armedRestartLines(armed: ArmedRestart | null): string[] {
+  if (armed === null) return [];
+  // One line, so the agent's words can't pass for lines of the status.
+  const reason = armed.reason.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  const past = 'To get past it: the agent\'s own lifecycle--restart with cancel: true, or an ordinary stop or restart of ' +
+    'the host, which doesn\'t wait';
+  return [
+    `A restart is armed since ${armed.since}${armed.by !== null ? `, asked for by ${armed.by}` : ''}: it happens once ` +
+      'nothing is in flight here, such as a turn, subagent run, background script or work that an extension reports.',
+    ...(reason !== '' ? [`Its reason: ${reason}`] : []),
+    armed.heldBy !== undefined && armed.heldBy.length > 0
+      ? holdLine(armed.heldBy, `${past} for that work and cuts it off.`)
+      : `${past} for a quiet moment.`,
+  ];
+}
+
 export function statusLines(status: UpdateStatus, ways: ReaderWays = COMMAND_WAYS): string[] {
   const lines = [`connectome-host ${status.running}.`];
   const check = status.check;
@@ -374,7 +402,7 @@ export function statusLines(status: UpdateStatus, ways: ReaderWays = COMMAND_WAY
   }
   if (!status.install) {
     if (check === null || !check.ok || check.candidate === null) lines.push(notAnInstall(ways));
-    return [...lines, ...problemLines(status.problems)];
+    return [...lines, ...armedRestartLines(status.armedRestart ?? null), ...problemLines(status.problems)];
   }
   if (status.installing !== null) lines.push(`Installing ${status.installing}.`);
   else if (status.lastInstall?.ok === false) {
@@ -434,6 +462,7 @@ export function statusLines(status: UpdateStatus, ways: ReaderWays = COMMAND_WAY
       : `The agent's own ${TOOL_CANCEL} disarms it, and ${instead.length > 1 ? `${instead.slice(0, -1).join(', ')} or ` +
         instead.at(-1) : instead[0]} here goes ahead in its place.`);
   }
+  lines.push(...armedRestartLines(status.armedRestart ?? null));
   const dropped = status.armedDropped ?? null;
   if (dropped !== null) {
     lines.push(told(`${armedName(dropped)} armed at ${dropped.since} didn't go ahead at ${dropped.at}`, dropped.reason));

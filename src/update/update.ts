@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bunBelowFloor } from '../bun-floor.js';
+import { selfRestart as processSelfRestart, type SelfRestartState } from '../self-restart.js';
 import {
   ContractError, askedBy, installPaths, isSwitchQuiesce, readCurrent, readJournal, releaseDir, SUPERVISED_ENV,
   unsyncedText, writeMark,
@@ -17,7 +18,7 @@ import { candidateOf, rangeOf, readReleases, registryOf, type Release } from './
 import { readTrialLog } from './trial-log.js';
 import {
   ARMED_RETRY, ASKS_NOBODY, COMMAND_WAYS, GO_BACK_UNREAD, LAST_SWITCH, PHASE, QUIET_MOMENT, TOOL_CANCEL, TOOL_WAYS,
-  UNASKED_CHILD_TURN, armedName,
+  UNASKED_CHILD_TURN, armedName, type ArmedRestart,
   bunUpgrade, busyLines, cliWays, deprecatedLine, heldLines, registryPassOn,
   notAnInstall, noticeLines, notesUrl, restartName, toolWays, updateHoldLine, type ArmedSwitch, type Check, type ExtensionHold,
   type HostQuiet, type ReadCheck, type ReaderWays, type RestartState,
@@ -64,6 +65,8 @@ export interface UpdateSetup {
   running: string;
   host: UpdateHost;
   headless?: boolean;
+  /** Where an armed lifecycle--restart is read from: this process's own unless set. */
+  selfRestart?: Pick<SelfRestartState, 'armedRequest' | 'heldBy'>;
   env?: Record<string, string | undefined>;
   bun?: string;
   fetchManifest?: typeof fetch;
@@ -557,6 +560,17 @@ export class HostUpdate {
     return ended.stuck > 0 ? refused(first, ...ended.lines, resumeAgain(ways)) : done(first, ...ended.lines);
   }
 
+  private armedRestart(): ArmedRestart | null {
+    const state = this.need().selfRestart ?? processSelfRestart;
+    const request = state.armedRequest();
+    if (request === null) return null;
+    const heldBy = state.heldBy();
+    return {
+      since: request.requestedAt, by: request.requestedBy ?? null, reason: request.reason,
+      ...(heldBy.length > 0 ? { heldBy } : {}),
+    };
+  }
+
   status(): UpdateStatus {
     const setup = this.need();
     const problems: string[] = [];
@@ -585,6 +599,7 @@ export class HostUpdate {
       goBack,
       restart: this.restart === null ? null : { ...this.restart, hosts: [...this.restart.hosts] },
       armed: armed !== null && heldBy.length > 0 ? { ...armed, heldBy } : armed,
+      armedRestart: this.armedRestart(),
       armedDropped: this.armedDropped,
       operatorQuiesced: quiesced?.quiesced && !isSwitchQuiesce(quiesced.reason) ? quiesced.reason ?? 'no reason given' : null,
       switchQuiesceLeft: here !== null && quiesced?.quiesced === true && isSwitchQuiesce(quiesced.reason) && this.restart === null,

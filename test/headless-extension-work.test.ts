@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { noticeHomeDirectory } from '../src/modules/notice-home.ts';
+import type { UpdateStatus } from '../src/web/update-text.ts';
 import { NOTICE_HOME } from './idle-stop-notice-home.ts';
 import { connectWhenAccepting } from './ipc-connect.ts';
 
@@ -62,8 +63,12 @@ function start(
       await Bun.sleep(50);
     }
   };
+  const updateStatus = async (): Promise<UpdateStatus> => {
+    const answer = await lineFrom('ipc.sock', { type: 'panel-request', op: 'health', corrId: 'p1' }, (line) => line.type === 'panel-response');
+    return (answer.data as { update: UpdateStatus }).update;
+  };
   return {
-    dir, host, has, until, ask,
+    dir, host, has, until, ask, updateStatus,
     write: (name: string) => writeFileSync(join(dir, name), ''),
     remove: (name: string) => rmSync(join(dir, name)),
     read: (name: string) => readFileSync(join(dir, name), 'utf8'),
@@ -118,6 +123,8 @@ test('an armed restart on the real host waits for a recipe extension\'s work, sa
     await run.until('held-by');
     const [hold, ...others] = JSON.parse(run.read('held-by')) as Array<{ extension: string; since: string }>;
     expect([hold!.extension, others]).toEqual(['memory', []]);
+    expect((await run.updateStatus()).armedRestart)
+      .toEqual({ since: expect.any(String), by: null, reason: 'fixture restart', heldBy: [hold!] });
     expect(run.read('headless.log')).toContain(`${waits} (since ${hold!.since}), with no time limit: lifecycle--restart with cancel: true ` +
       'disarms it; an ordinary stop of the host doesn\'t wait for it, and cuts it off');
     run.write('release-review-1-1');

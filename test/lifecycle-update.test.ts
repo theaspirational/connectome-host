@@ -158,7 +158,9 @@ function residentHost(options: {
   const { fw, calls, waits, serving, servers } = framework(holders, scripts, statusFails);
   const session = { fw };
   const update = new HostUpdate();
+  const state = options.state ?? new SelfRestartState();
   update.configure({
+    selfRestart: state,
     here: options.root === null ? null : { root: options.root, release: '0.14.1' },
     running: '0.14.1',
     host: { framework: () => session.fw, fleet: () => options.fleet ?? null },
@@ -185,7 +187,7 @@ function residentHost(options: {
   const module = new LifecycleModule({
     dataDir, update, now: () => new Date('2026-10-26T20:00:00.000Z'), hostVersion: '0.14.1',
     headless: (options.mode ?? 'service') === 'service',
-    state: options.state ?? new SelfRestartState(), ...(options.grants ?? { selfUpdate: true }),
+    state, ...(options.grants ?? { selfUpdate: true }),
     ...(options.installCommand !== undefined ? { installCommand: options.installCommand }
       : options.root !== null ? { installCommand: 'connectome' } : {}),
   });
@@ -1093,6 +1095,51 @@ test('while an extension holds a restart of either kind, the other kind\'s refus
       `by the person who runs it${CUTS_IT}`);
   }
 });
+
+for (const kind of ['an install', 'a host that is not an install'] as const) {
+  test(`on ${kind}, /update, the Web UI and bare connectome show an armed lifecycle--restart and what holds it`, async () => {
+    const state = new SelfRestartState();
+    state.attachHeadless();
+    let holds: ExtensionHold[] = [];
+    state.attachHolds(() => holds);
+    const host = residentHost({
+      root: kind === 'an install' ? installRunning0141(['0.15.0']).root : null, state,
+      grants: { selfRestart: true, selfUpdate: true },
+    });
+    expect(host.update.status().armedRestart).toBeNull();
+    await host.call({ reason: 'pick up an edited recipe' }, 'restart');
+
+    const armed = 'A restart is armed since 2026-10-26T20:00:00.000Z, asked for by resident: it happens once nothing is in ' +
+      'flight here, such as a turn, subagent run, background script or work that an extension reports.';
+    const past = 'To get past it: the agent\'s own lifecycle--restart with cancel: true, or an ordinary stop or restart of ' +
+      'the host, which doesn\'t wait';
+    for (const ways of [COMMAND_WAYS, PAGE_WAYS, cliWays('connectome')]) {
+      const lines = statusLines(host.update.status(), ways);
+      expect(lines).toContain(armed);
+      expect(lines).toContain('Its reason: pick up an edited recipe');
+      expect(lines).toContain(`${past} for a quiet moment.`);
+    }
+    holds = [MEMORY];
+    expect(statusLines(host.update.status(), COMMAND_WAYS)).toContain(`${WAITS_NOW}${past} for that work and cuts it off.`);
+
+    const sent = JSON.parse(JSON.stringify(keepNamedStrings({ update: host.update.status() }, HEALTH_STRINGS))) as { update: UpdateStatus };
+    expect(sent.update.armedRestart).toEqual({ since: '2026-10-26T20:00:00.000Z', by: 'resident', reason: '', heldBy: [MEMORY] });
+    const observed = statusLines(sent.update, PAGE_WAYS);
+    expect(observed).toContain(armed);
+    expect(observed.join('\n')).toContain(WAITS_NOW);
+    expect(observed.join('\n')).not.toContain('edited recipe');
+    expect(observed.join('\n')).not.toContain('Its reason');
+
+    const checked = text(await host.call({ action: 'check' }));
+    expect(checked).not.toContain('A restart is armed since');
+    expect(checked.split('restart (lifecycle--restart) is pending')).toHaveLength(2);
+    expect(checked.split('It waits now')).toHaveLength(2);
+
+    await host.call({ cancel: true }, 'restart');
+    expect(host.update.status().armedRestart).toBeNull();
+    expect(statusLines(host.update.status(), COMMAND_WAYS).join('\n')).not.toContain('A restart is armed');
+  });
+}
 
 test('with no Go back offered, /update names only its Restart as going ahead in an armed restart\'s place', async () => {
   const { root } = installRunning0141(['0.15.0']);

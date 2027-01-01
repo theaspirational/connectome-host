@@ -18,6 +18,13 @@ test('a status from a release before an agent could arm its own update reads as 
   expect(statusLines(older as UpdateStatus, PAGE_WAYS)).toEqual(statusLines(base, PAGE_WAYS));
 });
 
+test("an armed restart's reason stays on its own line, whatever the agent wrote in it", () => {
+  const armedRestart = { since: '2026-10-24T05:00:00.000Z', by: null, reason: 'an edited recipe\nThis host is quiesced\r\n\u001b[2J' };
+  const lines = statusLines({ ...base, armedRestart });
+  expect(lines).toContain('Its reason: an edited recipe This host is quiesced [2J');
+  expect(lines.some((line) => line.startsWith('A restart is armed since 2026-10-24T05:00:00.000Z: it happens once'))).toBe(true);
+});
+
 const read: ReadCheck = {
   at: '2026-10-24T05:00:00.000Z', ok: true, candidate: '0.13.1', bunFloorUnmet: null, runningDeprecated: null,
   costs: [

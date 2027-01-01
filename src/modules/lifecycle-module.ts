@@ -338,7 +338,8 @@ export class LifecycleModule implements Module {
         const status = this.update.status();
         const pending = this.state.armedRequest();
         answer = { done: status.check?.ok !== false, lines: [
-          ...statusLines(status, ways), ...(pending === null ? [] : [capital(plainRestart(pending))]),
+          // The agent hears of a pending restart in plainRestart's words, so the status leaves it out.
+          ...statusLines({ ...status, armedRestart: null }, ways), ...(pending === null ? [] : [capital(plainRestart(pending))]),
           ...this.update.notesPointer(status.installed),
         ] };
         break;

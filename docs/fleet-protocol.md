@@ -398,6 +398,12 @@ again is a new one to the child too. A request from a host too old to say so is
 known only by its release: "since when" can then date from the cancelled update,
 and the child may not log these lines again.
 
+An armed self-restart also shows where an armed update does, in `/update`, bare
+`connectome` and the Web UI's Health, for as long as it is armed: since when,
+who asked for it and why, which recipe extension holds it, and how to get past
+it. An observer without the `ops` scope isn't given the reason. `/healthz`
+carries it as `update.armedRestart`.
+
 ```ts
 export function register(api: ExtensionApi) {
   let atWork = 0;

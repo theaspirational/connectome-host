@@ -485,6 +485,25 @@ test('with its host running, bare says so and gives the update state as the host
   expect(asked).not.toContain('command');
 });
 
+test('bare says what restart the agent armed, and what holds it', async () => {
+  const { root, data } = install();
+  const { path } = writeInstallCommand(root, '');
+  const armedRestart = {
+    since: '2026-10-26T07:00:00.000Z', by: 'resident', reason: 'pick up an edited recipe',
+    heldBy: [{ extension: 'memory', since: '2026-10-26T07:01:00.000Z' }],
+  };
+  await fakeHost(data, (message, reply) => {
+    if (message.type === 'panel-request' && message.op === 'health') {
+      reply({ type: 'panel-response', corrId: message.corrId, op: 'health', ok: true, data: { update: { ...STATUS, armedRestart } } });
+    }
+  });
+  const ran = await run(path, [], root);
+  expect(ran.status).toBe(0);
+  expect(ran.out).toContain('\n  A restart is armed since 2026-10-26T07:00:00.000Z, asked for by resident: ');
+  expect(ran.out).toContain('\n  Its reason: pick up an edited recipe\n');
+  expect(ran.out).toContain('\n  It waits now for work reported by extension "memory" (since 2026-10-26T07:01:00.000Z)');
+});
+
 test('send delivers its text and prints what the agent says until it goes quiet', async () => {
   const { root, data } = install();
   const { path } = writeInstallCommand(root, '');
