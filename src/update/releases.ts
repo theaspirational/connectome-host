@@ -3,7 +3,6 @@
  * so this asks for the full one.
  */
 import { EXACT_VERSION, PACKAGE } from './install.js';
-import type { Registry } from './npm-config.js';
 
 export const READ_TIMEOUT_MS = 10_000;
 
@@ -55,7 +54,7 @@ export function shownRegistry(registry: string): string {
 
 export async function readReleases(
   registry: string, fetchManifest: typeof fetch = fetch, timeoutMs: number = READ_TIMEOUT_MS,
-  { authorization = null, tls = {} }: Partial<Omit<Registry, 'url'>> = {},
+  authorization: string | null = null,
 ): Promise<Release[]> {
   const url = `${registry}${PACKAGE.replace('/', '%2f')}`;
   const shown = shownRegistry(registry);
@@ -67,7 +66,7 @@ export async function readReleases(
   let response: Response;
   try {
     // fetch drops the authorization on a redirect to another host or port.
-    response = await fetchManifest(url, { headers, tls, signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetchManifest(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     throw new Error(`The registry at ${shown} couldn't be read: ${reason(error)}`);
   }

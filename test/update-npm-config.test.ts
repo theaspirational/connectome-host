@@ -26,7 +26,7 @@ const urlOf = (env: Record<string, string> = {}) => read(env).url;
 
 describe('the registry', () => {
   test("is npm's own unless one is configured, and the environment comes before the project's, the user's and the global .npmrc", () => {
-    expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null, tls: {} });
+    expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null });
     const global = { npm_config_globalconfig: write(join(dir, 'global'), 'registry=https://global.example\n') };
     expect(urlOf(global)).toBe('https://global.example/');
     write(join(home, '.npmrc'), 'registry = https://user.example/repo ; the mirror\n');
@@ -47,6 +47,8 @@ describe('the registry', () => {
     write(join(home, '.npmrc'), '# registry=https://comment.example/\nregistry=https://user.example/\n[section]\nregistry=https://section.example/\n');
     write(join(project, '.npmrc'), 'registry=nonsense\n');
     expect(urlOf({ npm_config_registry: '' })).toBe('https://user.example/');
+    write(join(home, '.npmrc'), '@animalabs:registry=https://scoped.example/\n');
+    expect(urlOf({ 'npm_config_@animalabs:registry': '' })).toBe('https://scoped.example/');
   });
 
   test("says that the scope's isn't a URL without naming it", () => {
@@ -66,6 +68,7 @@ describe('the registry', () => {
     expect(urlOf({ PATH })).toBe('https://node.example/');
     expect(read({ PATH }, 'bun').url).toBe(DEFAULT_REGISTRY);
     write(join(dir, 'prefix', 'etc', 'npmrc'), 'registry=https://prefix.example/\n');
+    expect(urlOf({ PATH, PREFIX: join(dir, 'prefix') })).toBe('https://prefix.example/');
     const npm = join(dir, 'node', 'lib', 'node_modules', 'npm');
     chmodSync(write(join(npm, 'bin', 'npm-cli.js'), '#!/bin/sh\n'), 0o755);
     write(join(npm, 'npmrc'), `prefix=${join(dir, 'prefix')}\n`);
@@ -74,11 +77,23 @@ describe('the registry', () => {
   });
 });
 
-test("the connection trusts what cafile and strict-ssl say, and goes on without a cafile that isn't there", () => {
-  write(join(home, 'ca.pem'), 'the mirror\'s CA');
-  write(join(home, '.npmrc'), 'cafile=~/ca.pem\n');
-  expect(read().tls).toEqual({ ca: "the mirror's CA" });
-  expect(read({ npm_config_cafile: join(dir, 'missing.pem'), npm_config_strict_ssl: 'false' }).tls).toEqual({ rejectUnauthorized: false });
+describe("where npm is set to connect in a way the host doesn't", () => {
+  const mirror = 'registry=https://r.example/npm/\n//r.example/:_authToken=user\n';
+
+  test.each([
+    'ca=PEM', 'ca[]=PEM', 'cafile=/ca.pem', 'strict-ssl=false', 'cert=PEM', 'key=PEM', 'proxy=http://proxy.example/',
+    'https-proxy=http://proxy.example/', 'noproxy=r.example', 'noproxy[]=r.example', 'local-address=127.0.0.1',
+    '//r.example/npm/:certfile=/cert.pem',
+  ])('%s: what the environment names is read, else npm\'s own, without the token', (setting) => {
+    write(join(home, '.npmrc'), `${mirror}${setting}\n`);
+    expect(read()).toEqual({ url: DEFAULT_REGISTRY, authorization: null });
+    expect(read({ npm_config_registry: 'https://env.example' })).toEqual({ url: 'https://env.example/', authorization: null });
+  });
+
+  test('a setting that changes nothing for this registry counts for nothing', () => {
+    write(join(home, '.npmrc'), `${mirror}strict-ssl=true\nproxy=null\nhttps-proxy=false\nca=\n//other.example/:certfile=/cert.pem\n`);
+    expect(read()).toEqual({ url: 'https://r.example/npm/', authorization: 'Bearer user' });
+  });
 });
 
 describe('the credentials', () => {

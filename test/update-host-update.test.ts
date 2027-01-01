@@ -216,17 +216,15 @@ describe('the notice', () => {
     const { root } = install('0.12.1');
     const home = join(root, 'home');
     mkdirSync(home);
-    writeFileSync(join(home, '.npmrc'), '@animalabs:registry=https://user.example/npm/\n//user.example/npm/:_authToken=user-token\ncafile=~/ca.pem\n');
-    writeFileSync(join(home, 'ca.pem'), 'a CA');
+    writeFileSync(join(home, '.npmrc'), '@animalabs:registry=https://user.example/npm/\n//user.example/npm/:_authToken=user-token\n');
     writeFileSync(join(root, '.npmrc'), '@animalabs:registry=https://project.example/\n');
     const asked: Array<[string, string | null]> = [];
-    const trusted: unknown[] = [];
-    const fetchManifest = (async (url: string, init?: BunFetchRequestInit) => {
-      trusted.push(init?.tls);
+    const fetchManifest = (async (url: string, init?: RequestInit) => {
       asked.push([url, new Headers(init?.headers).get('authorization')]);
       return new Response('', { status: 401 });
     }) as unknown as typeof fetch;
-    const updating = hostUpdate({ root, fetchManifest, env: { HOME: home } });
+    writeFileSync(join(root, 'releases', '0.12.1', '.npmrc'), '@animalabs:registry=https://release.example/\n');
+    const updating = hostUpdate({ root, hostRoot: join(root, 'releases', '0.12.1', RELEASE_HOST), fetchManifest, env: { HOME: home } });
     const check = await updating.update.readRegistry();
     expect(check).toMatchObject({ ok: false, error: 'The registry at https://user.example/npm/ answered 401 for @animalabs/connectome-host.' });
     const answer = await updating.update.install();
@@ -238,7 +236,6 @@ describe('the notice', () => {
       ['https://user.example/npm/@animalabs%2fconnectome-host', 'Bearer user-token'],
       ['https://project.example/@animalabs%2fconnectome-host', null],
     ]);
-    expect(trusted).toEqual([{ ca: 'a CA' }, { ca: 'a CA' }, { ca: 'a CA' }]);
   });
 
   test("leaves out npm's global .npmrc for an install whose lockfile is bun's", async () => {

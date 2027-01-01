@@ -83,7 +83,7 @@ describe('reading the registry', () => {
     const elsewhere = serve('elsewhere', () => Response.json(manifest));
     const registry = serve('registry', () => Response.redirect(`http://127.0.0.1:${elsewhere.port}/`, 302));
     try {
-      expect(await readReleases(`http://127.0.0.1:${registry.port}/`, fetch, undefined, { authorization: 'Bearer t0ken' })).toHaveLength(5);
+      expect(await readReleases(`http://127.0.0.1:${registry.port}/`, fetch, undefined, 'Bearer t0ken')).toHaveLength(5);
       expect(got).toEqual([['registry', 'Bearer t0ken'], ['elsewhere', null]]);
     } finally {
       await registry.stop(true);
@@ -92,7 +92,7 @@ describe('reading the registry', () => {
     const quoting = (async (_url: string, init?: RequestInit) => {
       throw new Error(`bad header ${new Headers(init?.headers).get('authorization')}`);
     }) as unknown as typeof fetch;
-    await expect(readReleases('https://r.example/', quoting, undefined, { authorization: 'Bearer t0ken' }))
+    await expect(readReleases('https://r.example/', quoting, undefined, 'Bearer t0ken'))
       .rejects.toThrow("The registry at https://r.example/ couldn't be read: bad header Bearer ***");
   });
 

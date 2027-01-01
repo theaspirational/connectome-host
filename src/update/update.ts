@@ -622,9 +622,9 @@ export class HostUpdate {
     const setup = this.need();
     const project = setup.here === null ? installHolding(setup.hostRoot ?? HOST_ROOT) : null;
     const lockedIn = setup.here === null ? project : releaseDir(setup.here.root, setup.here.release);
-    const { url, ...access } = registryOf(setup.env ?? process.env,
+    const { url, authorization } = registryOf(setup.env ?? process.env,
       { project, manager: lockedIn === null ? 'npm' : managerOf(lockedIn) });
-    return readReleases(url, setup.fetchManifest ?? fetch, undefined, access);
+    return readReleases(url, setup.fetchManifest ?? fetch, undefined, authorization);
   }
 
   private checkFrom(releases: Release[], at: string): ReadCheck {

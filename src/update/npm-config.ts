@@ -1,8 +1,8 @@
 /**
- * The registry the package manager takes the package from, the credentials
- * it sends there and the certificates it trusts, read as npm 10 reads them
- * (@npmcli/config, npm-registry-fetch). `npm config get` can't be asked
- * instead: it refuses to say a token.
+ * The registry the package manager takes the package from and the
+ * credentials it sends there, read as npm 10 reads them (@npmcli/config,
+ * npm-registry-fetch). `npm config get` can't be asked instead: it refuses
+ * to say a token.
  */
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -20,8 +20,6 @@ export interface Registry {
   url: string;
   /** The `authorization` header configured for this registry. Never shown. */
   authorization: string | null;
-  /** What `cafile` and `strict-ssl=false` set for the connection. */
-  tls: { ca?: string; rejectUnauthorized?: false };
 }
 
 export interface InstallPlace {
@@ -51,6 +49,8 @@ function expanded(text: string, env: Env): string {
     slashes.length % 2 === 1 ? all.slice((slashes.length + 1) / 2)
       : slashes.slice(slashes.length / 2) + (env[name] ?? `\${${name}}`));
 }
+
+const slashed = (url: string): string => url.endsWith('/') ? url : `${url}/`;
 
 const hasHost = (url: string): boolean => URL.canParse(url) && new URL(url).host !== '';
 
@@ -134,27 +134,30 @@ function authorizationFor(url: string, config: Config): string | null {
   return null;
 }
 
-function tlsOf(config: Config, env: Env): Registry['tls'] {
-  const tls: Registry['tls'] = config['strict-ssl'] === 'false' ? { rejectUnauthorized: false } : {};
-  if (config.cafile) {
-    try {
-      tls.ca = readFileSync(pathOf(config.cafile, env), 'utf-8');
-    } catch (error) {
-      // npm goes on without a cafile that isn't there, and stops at one it can't read.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
-  return tls;
+/** npm's settings for how it connects, which the host's fetch doesn't follow. */
+const CONNECTION = /^(ca(\[\])?|cafile|cert|key|(https-)?proxy|noproxy(\[\])?|local-address)$/;
+
+function connectsItsOwnWay(host: string, config: Config): boolean {
+  return Object.entries(config).some(([key, value]) => {
+    if (key === 'strict-ssl') return value === 'false';
+    const sets = CONNECTION.test(key) || (key.startsWith(`//${host}`) && key.endsWith(':certfile'));
+    return sets && !['', 'null', 'false'].includes(value);
+  });
 }
 
 /** The scope's registry comes before `registry`, wherever each is set, and
  *  the environment before the project's, the user's and the global
- *  `.npmrc`. */
+ *  `.npmrc`. Where npm is set to connect with a CA, a client certificate
+ *  or a proxy, the host might not reach that registry, and Update would
+ *  refuse an install that npm can make. So the host then reads the one
+ *  `npm_config_registry` names, else npm's own, without credentials. */
 export function registryOf(env: Env, place: InstallPlace): Registry {
   const config = npmConfig(env, place);
   const scope = PACKAGE.split('/')[0]!;
-  const named = config[`${scope}:registry`] || config.registry || DEFAULT_REGISTRY;
-  const url = named.endsWith('/') ? named : `${named}/`;
+  const url = slashed(config[`${scope}:registry`] || config.registry || DEFAULT_REGISTRY);
   if (!hasHost(url)) throw new Error(`What npm's configuration sets as ${scope}:registry isn't a URL.`);
-  return { url, authorization: authorizationFor(url, config), tls: tlsOf(config, env) };
+  if (connectsItsOwnWay(new URL(url).host, config)) {
+    return { url: slashed(env.npm_config_registry || DEFAULT_REGISTRY), authorization: null };
+  }
+  return { url, authorization: authorizationFor(url, config) };
 }
