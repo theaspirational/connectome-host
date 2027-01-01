@@ -28,6 +28,21 @@ export const RELEASE_HOST = join('node_modules', '@animalabs', 'connectome-host'
 export const HOST_ENTRY = join(RELEASE_HOST, 'src', 'index.ts');
 export const LAUNCHER = join(RELEASE_HOST, 'src', 'update', 'launcher.ts');
 
+/** A file in a release's directory that says where its host is, where that isn't one npm install: the release of an agent's own
+ *  code (own-code/store.ts) is a folder of its installer, or one beside this file. */
+export const RELEASE_HOST_FILE = 'host';
+
+/** The directory of a release's host. */
+export function releaseHostDir(root: string, version: string): string {
+  const dir = releaseDir(root, version);
+  try {
+    return resolve(dir, readFileSync(join(dir, RELEASE_HOST_FILE), 'utf-8').trim());
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    return join(dir, RELEASE_HOST);
+  }
+}
+
 const ROOM_MARGIN = 256 * 2 ** 20;
 
 export interface LauncherOps {
@@ -52,7 +67,7 @@ export interface Start {
 }
 
 export function releaseEntry(root: string, version: string): string {
-  return join(releaseDir(root, version), HOST_ENTRY);
+  return join(releaseHostDir(root, version), 'src', 'index.ts');
 }
 
 function errorText(error: unknown): string {
@@ -394,7 +409,7 @@ function stopForMounts(dir: string, ops: LauncherOps): void {
 export async function checkRelease(root: string, version: string, ops: LauncherOps): Promise<void> {
   const entry = releaseEntry(root, version);
   if (!existsSync(entry)) throw new ContractError(`${version} isn't installed here: ${entry} isn't there`);
-  const path = join(releaseDir(root, version), LAUNCHER);
+  const path = join(releaseHostDir(root, version), 'src', 'update', 'launcher.ts');
   let launcher: unknown;
   try {
     launcher = await ops.importModule(path);
@@ -1304,6 +1319,19 @@ function windowsMayHaveWritten(pid: number, writtenAt: string): boolean {
   return Number.isNaN(at) || at <= Date.parse(writtenAt) + 2_000;
 }
 
+let boot: string | null | undefined;
+/** This boot of the machine, or null where it can't be told. */
+export function bootId(): string | null {
+  if (boot !== undefined) return boot;
+  try {
+    boot = (process.platform === 'darwin' ? Bun.spawnSync(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid']).stdout.toString()
+      : readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')).trim() || null;
+  } catch {
+    boot = null;
+  }
+  return boot;
+}
+
 export function machineOps(): LauncherOps {
   return {
     now: () => new Date(),
@@ -1311,13 +1339,7 @@ export function machineOps(): LauncherOps {
     dataDir: () => resolve(process.env.DATA_DIR || './data'),
     agentOverlay: () => agentOverlayPath(process.cwd(), process.env),
     cwd: () => process.cwd(),
-    bootId: () => {
-      try {
-        return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
-      } catch {
-        return null;
-      }
-    },
+    bootId,
     pidAlive: (pid, writtenAt) => signalReaches(pid) &&
       (process.platform !== 'win32' || writtenAt === undefined || windowsMayHaveWritten(pid, writtenAt)),
     groupAlive: (pid) => signalReaches(-pid),
@@ -1334,7 +1356,7 @@ export function machineOps(): LauncherOps {
 /** Decides which release starts, and becomes its host: by execve, or, on Windows, which has none, by loading the host into
  *  this process. Either way the host has the launcher's pid, which the lock names, and its streams, and its exit status is
  *  the one its service sees. */
-export async function launch(root: string, argv: string[]): Promise<void> {
+export async function launch(root: string, argv: string[], starting: (start: Start) => void = () => {}): Promise<void> {
   const ops = machineOps();
   if (argv[0] === SUPERVISE_FLAG) return (await import('../cli/windows-supervisor.js')).supervise(argv[1] ?? '');
   if (argv[0] === GO_BACK_FLAG) process.exit(await goBackFromStart(root, argv.slice(1), ops));
@@ -1355,7 +1377,7 @@ export async function launch(root: string, argv: string[]): Promise<void> {
     ops.report(`[update] Nothing started: ${start.release}'s host isn't at ${entry}.`);
     process.exit(1);
   }
-  if (!start.trial) {
+  if (!start.trial && !existsSync(join(releaseDir(root, start.release), RELEASE_HOST_FILE))) {
     try {
       const offer = goBackOffer(root, start.release);
       if (offer !== null) ops.report(goBackLine(root, offer));
@@ -1363,6 +1385,7 @@ export async function launch(root: string, argv: string[]): Promise<void> {
       ops.report(`[update] Whether a Go back is offered can't be told: ${errorText(error)}`);
     }
   }
+  starting(start);
   if (loads) {
     process.env[INSTALL_ROOT_ENV] = root;
     process.argv = [process.execPath, entry, ...argv];

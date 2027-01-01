@@ -87,11 +87,11 @@ const MODEL_FAMILY: Record<string, (first: string) => boolean> = {
 const BUILT_IN_MODULES = [
   'subagents', 'lessons', 'retrieval', 'wake', 'workspace', 'instructions', 'activity', 'notices',
   'mcplAdmin', 'history', 'identity', 'fleet', 'webui', 'ttsRelay', 'subscriptionGc', 'channelMode',
-  'selfRestart', 'setup', 'fetch', 'selfUpdate',
+  'selfRestart', 'ownCode', 'setup', 'fetch', 'selfUpdate',
 ];
 const LIVE_MODULE_NAMES = new Set([
   'about', 'activity', 'api', 'channel-mode', 'discord', 'fetch', 'fleet', 'health', 'history', 'identity', 'instructions',
-  'lessons', 'lifecycle', 'mcpl-admin', 'notices', 'observers', 'openai-codex', 'retrieval', 'settings', 'setup',
+  'lessons', 'lifecycle', 'mcpl-admin', 'notices', 'observers', 'openai-codex', 'own-code', 'retrieval', 'settings', 'setup',
   'subagent', 'subscription-gc', 'time', 'tts-relay', 'tui', 'webui', 'workspace',
 ]);
 
@@ -138,7 +138,7 @@ export const HOST_LOG_TAGS = new Set([
   'lessons', 'liveness-watchdog', 'llm-calls', 'mcp', 'mcpl', 'mcpl-admin', 'membrane', 'membrane-oversize', 'membrane:bedrock',
   'membrane:content', 'membrane:cost', 'membrane:gemini', 'membrane:normalize-tool-pairs',
   'membrane:openrouter', 'membrane:usage', 'memory-review', 'merge-quarantine', 'merge-topology', 'message-store',
-  'mint-preimage', 'model-facts', 'notices', 'notices:home', 'nudge', 'openai-codex', 'operator', 'operator-log', 'ops-alert', 'own-settings',
+  'mint-preimage', 'model-facts', 'notices', 'notices:home', 'nudge', 'openai-codex', 'operator', 'operator-log', 'ops-alert', 'own-code', 'own-settings',
   'picker-config-drift', 'picker-dead-ids', 'picker-unrealizable', 'pins', 'prose', 'provider-admission',
   'provider-cooldown', 'puppet', 'push-event-rejected', 'reasoning', 'reasoning-effort', 'refusal-retry',
   'refusal-rewind', 'rfc005', 'routespeech', 'routing', 'section', 'self-restart', 'self-wake', 'session', 'settings', 'shutdown',

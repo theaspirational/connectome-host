@@ -148,6 +148,7 @@ export const everySetting = {
     subscriptionGc: { defaultLimitChars: 20000, serverId: 'discord', toolPrefix: 'x' },
     channelMode: { serverId: 's', toolPrefix: 't', gcModuleName: 'g', defaultDebounceMs: 180000 },
     selfRestart: { cooldownMinutes: 10 },
+    ownCode: { on: true, alone: false },
     setup: false,
     selfUpdate: false,
   },
@@ -205,7 +206,7 @@ export const variants: Readonly<Record<string, readonly Edit[]>> = {
   ],
   modulesOff: [
     ...['subagents', 'lessons', 'retrieval', 'fetch', 'wake', 'heartbeat', 'workspace', 'instructions', 'activity', 'notices',
-      'mcplAdmin', 'history', 'identity', 'fleet', 'webui', 'ttsRelay', 'subscriptionGc', 'channelMode', 'selfRestart', 'setup',
+      'mcplAdmin', 'history', 'identity', 'fleet', 'webui', 'ttsRelay', 'subscriptionGc', 'channelMode', 'selfRestart', 'ownCode', 'setup',
       'selfUpdate'].map((k): Edit => [`modules.${k}`, false]),
     ['agent.toolPresentation', DELETE],
   ],

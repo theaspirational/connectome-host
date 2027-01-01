@@ -192,6 +192,12 @@ const ALLOWED: Array<{ file: string; call: string; count: number; why: string }>
       'no inference: no host sender names one.',
   },
   {
+    file: 'src/modules/own-code-module.ts',
+    call: 'EventResponse.addMessages',
+    count: 1,
+    why: "What became of a build of the agent's own code. Its inference request names the agent whose code that is.",
+  },
+  {
     file: 'src/modules/subscription-gc-module.ts',
     call: 'EventResponse.addMessages',
     count: 1,

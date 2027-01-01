@@ -60,6 +60,8 @@ export interface HostStop {
 
 export interface UpdateSetup {
   here: ReleaseHere | null;
+  /** The install holds an agent's own code (own-code/store.ts): it installs no release, and restarts only into builds of that. */
+  ownCode?: { problem(release: string): string | null };
   running: string;
   host: UpdateHost;
   headless?: boolean;
@@ -223,7 +225,7 @@ export class HostUpdate {
     if (candidate !== null && !this.logged.has(candidate)) {
       let installed: string | null = null;
       let unread: string | null = null;
-      if (setup.here !== null) {
+      if (this.updates() !== null) {
         try {
           installed = this.installedTarget();
         } catch (error) {
@@ -231,7 +233,7 @@ export class HostUpdate {
         }
       }
       if (unread === null) this.logged.add(candidate);
-      const lines = noticeLines(this.check, setup.running, setup.here !== null, this.hostWays(), installed);
+      const lines = noticeLines(this.check, setup.running, this.updates() !== null, this.hostWays(), installed);
       if (unread !== null) {
         lines.push(`The installed releases couldn't be read, so ${candidate} may be installed already: ${unread}`);
       }
@@ -256,11 +258,11 @@ export class HostUpdate {
   private async beginInstall(ways: UpdateWays):
     Promise<{ refusal: UpdateAnswer } | { version: string; installed: Promise<UpdateAnswer> }> {
     const setup = this.need();
-    if (setup.here === null) return { refusal: refused(notAnInstall(ways)) };
+    const here = this.updates();
+    if (here === null) return { refusal: refused(notAnInstall(ways)) };
     if (this.installing !== null) return { refusal: refused(`An install of ${this.installing} is under way.`) };
     if (this.restart !== null) return { refusal: refused(`${restartName(this.restart, true)} is under way.`) };
     if (this.endingSwitchQuiesce) return { refusal: refused(ENDING_SWITCH_QUIESCE) };
-    const here = setup.here;
     const at = this.now().toISOString();
     this.installing = 'the newest release';
     let check: ReadCheck;
@@ -302,7 +304,7 @@ export class HostUpdate {
   }
 
   async restartToInstalled(expected?: string, ways: UpdateWays = COMMAND_WAYS): Promise<UpdateAnswer> {
-    const refusal = this.restartRefusal(ways);
+    const refusal = this.updates() === null ? notAnInstall(ways) : this.restartRefusal(ways);
     if (refusal !== null) return refused(refusal);
     let to: string | null;
     try {
@@ -321,9 +323,9 @@ export class HostUpdate {
   }
 
   async goBack(keepData: boolean, expected?: string, ways: UpdateWays = COMMAND_WAYS): Promise<UpdateAnswer> {
-    const refusal = this.restartRefusal(ways);
-    if (refusal !== null) return refused(refusal);
-    const here = this.need().here!;
+    const here = this.updates();
+    const refusal = here === null ? notAnInstall(ways) : this.restartRefusal(ways);
+    if (here === null || refusal !== null) return refused(refusal ?? notAnInstall(ways));
     let offer: { to: string } | null;
     try {
       offer = goBackOffer(here.root, here.release);
@@ -339,7 +341,7 @@ export class HostUpdate {
   }
 
   armRestart(by: string | null, expected?: string, ways: UpdateWays = toolWays(this.need().headless === true)): UpdateAnswer {
-    const refusal = this.armRefusal(ways);
+    const refusal = this.updates() === null ? NO_INSTALL_OF_ITS_OWN : this.armRefusal(ways);
     if (refusal !== null) return refused(refusal);
     let to: string | null;
     try {
@@ -379,8 +381,33 @@ export class HostUpdate {
   }
 
   private hostWays(): UpdateWays {
+    const here = this.updates();
+    return here !== null && this.need().headless === true ? cliWays(installCommandAt(here.root)) : COMMAND_WAYS;
+  }
+
+  /** The install whose releases come from the registry, if this host runs in one. */
+  private updates(): ReleaseHere | null {
     const setup = this.need();
-    return setup.here !== null && setup.headless === true ? cliWays(installCommandAt(setup.here.root)) : COMMAND_WAYS;
+    return setup.ownCode ? null : setup.here;
+  }
+
+  /** Arms a restart into a build of the agent's own code. */
+  armOwnCode(to: string, by: string): UpdateAnswer {
+    if (!this.need().ownCode) return refused(NO_INSTALL_OF_ITS_OWN);
+    const refusal = this.armRefusal(TOOL_WAYS);
+    return refusal !== null ? refused(refusal) : this.arm({ to }, by, TOOL_WAYS);
+  }
+
+  /** Why the last armed switch didn't go ahead. */
+  lastDropped(): UpdateStatus['armedDropped'] {
+    return this.armedDropped;
+  }
+
+  /** Stops the host so that its service starts it again at once. False where it has no such stop. */
+  stopForRestart(reason: string): boolean {
+    if (this.stopper === null || !this.stopper.supervised) return false;
+    this.stopper.stop(reason, `Stopping: ${reason}. The service starts the host again.`);
+    return true;
   }
 
   installOrSwitchUnderWayOrArmed(): boolean {
@@ -419,7 +446,7 @@ export class HostUpdate {
       if (refusal !== null) return await this.dropArmed(refusal);
       let gone: string | null;
       try {
-        const problem = hostProblem(releaseDir(here.root, armed.to), armed.to);
+        const problem = setup.ownCode ? setup.ownCode.problem(armed.to) : hostProblem(releaseDir(here.root, armed.to), armed.to);
         gone = problem === null ? null : `${armed.to} can't be switched to: ${problem}`;
       } catch (error) {
         gone = `what it was armed for can't be read: ${said(error)}`;
@@ -562,7 +589,7 @@ export class HostUpdate {
         return null;
       }
     };
-    const here = setup.here;
+    const here = this.updates();
     const quiesced = read('the host\'s serving state', () => setup.host.framework().getHostModeStatus());
     const installed = here === null ? null : read('which releases are installed', () => this.installedTarget());
     const goBack = here === null ? null : read(GO_BACK_UNREAD, () => goBackOffer(here.root, here.release));
@@ -624,15 +651,15 @@ export class HostUpdate {
   }
 
   notesPointer(installed: string | null): string[] {
-    const setup = this.need();
-    if (setup.here === null || installed === null) return [];
+    const setup = this.need(), here = this.updates();
+    if (here === null || installed === null) return [];
     return [`lifecycle--update notes reads the notes of each release after ${setup.running} up to ${installed} from ` +
-      `${notesPath(setup.here.root, installed)}.`];
+      `${notesPath(here.root, installed)}.`];
   }
 
   installedNotes(version?: string, ways: UpdateWays = TOOL_WAYS, cap?: number): UpdateAnswer {
-    const setup = this.need();
-    if (setup.here === null) return refused(`No notes were given: ${notAnInstall(ways)}`);
+    const setup = this.need(), here = this.updates();
+    if (here === null) return refused(`No notes were given: ${notAnInstall(ways)}`);
     let installed: string | null;
     try {
       installed = this.installedTarget();
@@ -643,7 +670,7 @@ export class HostUpdate {
       return refused(`No notes were given: no release newer than ${setup.running} is installed. ${ways.check} ` +
         'says what\'s out, with its notes link.');
     }
-    return notesAnswer(notesPath(setup.here.root, installed), setup.running, installed, version,
+    return notesAnswer(notesPath(here.root, installed), setup.running, installed, version,
       cap ?? NOTES_BUDGET);
   }
 

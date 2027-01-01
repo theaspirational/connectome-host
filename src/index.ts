@@ -85,6 +85,8 @@ import { ObserversModule } from './modules/observers-module.js';
 import { IdentityModule, identityHomesOf, identityHomesForStartCheck, accessHomeFault } from './modules/identity-module.js';
 import { McplAdminModule } from './modules/mcpl-admin-module.js';
 import { LifecycleModule } from './modules/lifecycle-module.js';
+import { OwnCodeModule } from './modules/own-code-module.js';
+import { holdsOwnCode, ownCodeHook, ownCodeMount, ownCodeUpdate } from './own-code/host.js';
 import { REFUSED_TURN, SETUP_MODULE, SetupModule, openingMessage, showsItself, type SecretAsker } from './modules/setup-module.js';
 import { askHidden } from './setup/terminal-secret.js';
 import { speakerOf } from './speaker.js';
@@ -300,6 +302,8 @@ let noticesRef: NoticesModule | null = null;
 // A process identity, not a fencing token. Single active host per journal in v1.
 const noticesRuntimeInstance = randomUUID();
 let instructionsRef: InstructionsModule | null = null;
+// One for the process: what it tells the agent after a start, it tells once, not again in the next session.
+let ownCodeRef: OwnCodeModule | null = null;
 let installHere: ReleaseHere | null = null;
 let terminalAsker: SecretAsker | null = null;
 
@@ -423,9 +427,12 @@ async function createFramework(
   // (gate-options.ts). Path is per-session: {storePath}/config/gate.json
   const gateOptions = gateOptionsFor(modules.wake, storePath);
 
+  const ownCode = typeof modules.ownCode === 'object' && modules.ownCode.on && headless
+    ? ownCodeHook(recipe, modules.ownCode.alone === true, resolve(config.dataDir), () => agentName) : null;
   let workspaceModule: WorkspaceModule | null = null;
   const workspaceSettings = workspaceConfig(modules.workspace, storePath);
   if (workspaceSettings && changesSettings(recipe.ownSettings)) workspaceSettings.mounts.push(ownSettingsMount(config.dataDir));
+  if (workspaceSettings && ownCode) workspaceSettings.mounts.push(ownCodeMount(ownCode.root));
   if (workspaceSettings) {
     workspaceModule = new WorkspaceModule(workspaceSettings);
     moduleInstances.push(workspaceModule);
@@ -517,10 +524,12 @@ async function createFramework(
       selfUpdate: modules.selfUpdate === true,
       headless,
       changesItself: mcplAdminModule !== null && changesSettings(recipe.ownSettings),
-      ...(installHere ? { installCommand: installCommandAt(installHere.root) } : {}),
+      ...(installHere && !holdsOwnCode(installHere) ? { installCommand: installCommandAt(installHere.root) } : {}),
       ...(srCfg.cooldownMinutes !== undefined ? { cooldownMinutes: srCfg.cooldownMinutes } : {}),
     }));
   }
+
+  if (ownCode !== null) moduleInstances.push(ownCodeRef ??= new OwnCodeModule(ownCode));
 
   let identityModule: IdentityModule | null = null;
   if (modules.setup === true) {
@@ -1634,7 +1643,7 @@ async function main() {
   if (backupLayout) {
     try {
       recordLayout({
-        data: config.dataDir, root: installHere?.root ?? null, recipe, agent: agentName, store: storePath, child,
+        data: config.dataDir, root: holdsOwnCode(installHere) ? null : installHere?.root ?? null, recipe, agent: agentName, store: storePath, child,
         codexHome: config.codexHome,
         source: parseRecipeArg(process.argv).source ?? undefined,
         socket: headless ? (await import('./headless.js')).parseHeadlessArgs(process.argv.slice(2)).socketPath : undefined,
@@ -1650,6 +1659,7 @@ async function main() {
   setupMcplStderrLog(app, storePath);
   hostUpdate.configure({
     here: installHere,
+    ...ownCodeUpdate(installHere),
     running: hostVersionOf(HOST_PACKAGE_JSON),
     headless,
     host: {

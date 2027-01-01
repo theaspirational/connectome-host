@@ -39,6 +39,8 @@
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inRunningApp } from './own-code/store.js';
+import { HOST_ROOT } from './update/host.js';
 import type { AutobiographicalConfig, ContextEntry } from '@animalabs/context-manager';
 import type { ContextStrategy, McplServerConfig, Module } from '@animalabs/agent-framework';
 import type { MembraneHooks, NormalizedRequest } from '@animalabs/membrane';
@@ -487,7 +489,7 @@ async function loadOneExtension(
 
   let mod: Record<string, unknown>;
   try {
-    mod = await import(pathToFileURL(ext.path).href) as Record<string, unknown>;
+    mod = await import(pathToFileURL(inRunningApp(ext.path, HOST_ROOT)).href) as Record<string, unknown>;
   } catch (err) {
     throw new Error(
       `extension "${name}": failed to import ${ext.path}: ` +

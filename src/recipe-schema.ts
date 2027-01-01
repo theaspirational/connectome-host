@@ -2031,6 +2031,11 @@ const selfRestart = z.strictObject({
   cooldownMinutes: nonNegative('a non-negative number of minutes').optional(),
 }, takes('true, false or an object ({ cooldownMinutes? })'));
 
+const ownCode = z.strictObject({
+  on: trueOrFalse(),
+  alone: trueOrFalse().optional(),
+}, takes('false or an object ({ on, alone? })'));
+
 const modulesShape = {
   /**
    * Subagent forking (spawn/fork parallel agents). OPT-IN — defaults to off
@@ -2375,6 +2380,15 @@ const modulesShape = {
    * the agent stays down after its own request.
    */
   selfRestart: either(selfRestart, 'true, false or an object ({ cooldownMinutes? })').optional(),
+  /**
+   * The agent's own code (`own-code--change`, in the built-in toolset "settings"). Off by default. The agent changes a copy of
+   * the host, agent-framework and context-manager, and the host restarts into it once a person has seen the change and said yes,
+   * or, with `alone`, without asking anybody. The released program stays as it is, and the host goes back to it by itself when
+   * a build doesn't work. Needs a host that its installer starts through `src/own-code/start.ts`; in any other it does nothing.
+   *
+   * SECURITY: a build runs with everything the host has, its keys included.
+   */
+  ownCode: either(ownCode, 'false or an object ({ on, alone? })').optional(),
   /** The host's own setup agent's tools, which `connectome setup` starts. */
   setup: trueOrFalse().optional(),
   /**
