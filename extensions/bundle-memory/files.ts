@@ -1,13 +1,18 @@
 /** What the files of the memory and the programs over them need on Windows beside POSIX. The Host has the same for its own (src/sync-path.ts, src/update/rename-path.ts, src/file-owner.ts); this extension imports nothing of it. */
-import { closeSync, fsyncSync, openSync, realpathSync, renameSync, statSync, type Stats } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, openSync, realpathSync, renameSync, statSync, type Stats } from 'node:fs';
 
 const WINDOWS = process.platform === 'win32';
 
 /** On the disk when this returns. Windows syncs a file only through a handle that may write, and a directory not at all: NTFS keeps names in a journal of its own. */
 export function syncPath(path: string): void {
-  if (WINDOWS && statSync(path).isDirectory()) return;
-  const fd = openSync(path, WINDOWS ? 'r+' : 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  const info = WINDOWS ? statSync(path) : undefined;
+  if (info?.isDirectory()) return;
+  const readOnly = info !== undefined && !(info.mode & 0o200); // as Git leaves its objects
+  if (readOnly) chmodSync(path, 0o600);
+  try {
+    const fd = openSync(path, WINDOWS ? 'r+' : 'r');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  } finally { if (readOnly) chmodSync(path, 0o400); }
 }
 
 /** Rename; on Windows again, for some seconds, while another program has a file of it open. */
