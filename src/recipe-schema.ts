@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { CREDENTIALS } from './claude-gate.js';
 import * as z from 'zod';
 import { resolveClockConfig, WorkspaceModule } from '@animalabs/agent-framework';
 import type { CompressionInstructions } from '@animalabs/context-manager';
@@ -797,6 +798,9 @@ const agentShape = {
    * 'mock' wires membrane's MockAdapter — canned/echo responses, no API key,
    * no provider spend; for exercising the full host loop offline. */
   provider: oneOf(PROVIDERS).optional(),
+  /** The one credential that the agent uses, where the environment holds several for its provider: the name of its variable, or `login`,
+   * the host's own ChatGPT sign-in. Unset: the order that the README gives. */
+  credential: oneOf(CREDENTIALS).optional(),
   /**
    * Base URL of an OpenAI-compatible chat-completions endpoint, e.g.
    * `http://localhost:11434/v1` (Ollama), a vLLM server, Together, Groq,
@@ -1090,6 +1094,10 @@ const agent: z.ZodType<AgentShape> = z.looseObject(agentShape, takes('an object'
         && a.thinking.budgetTokens >= a.maxTokens
         ? ({ at }) => `Recipe ${at('thinking.budgetTokens')} (${a.thinking?.budgetTokens}) must be less than agent.maxTokens (${a.maxTokens}) ` +
           '(Anthropic requires max_tokens > thinking.budget_tokens).'
+        : undefined),
+    rule<AgentShape>(['provider', 'credential'], (a) =>
+      a.credential !== undefined && (a.provider ?? 'anthropic') !== (['CODEX_GATE_TOKEN', 'login'].includes(a.credential) ? 'openai-codex' : 'anthropic')
+        ? ({ show }) => `Recipe agent.credential ${show('credential', a.credential)} is not one of provider ${a.provider === undefined ? '"anthropic"' : show('provider', a.provider)}.`
         : undefined),
     rule<AgentShape>(['provider', 'baseUrl'], (a) =>
       a.provider === 'openai-compatible' && a.baseUrl === undefined

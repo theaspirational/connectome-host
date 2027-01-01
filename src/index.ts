@@ -18,6 +18,8 @@
  *                         refreshToken + expiresAt, Claude Code's shape or flat);
  *                         a refresh token makes the credential host-rotatable.
  *                         Point it at a COPY, never at ~/.claude/.credentials.json.
+ *   CLAUDE_GATE_TOKEN   - Token of an inference gate that holds the Claude accounts,
+ *                         instead of all three; needs CLAUDE_GATE_URL
  *   ANTHROPIC_OAUTH_AUTO_REFRESH - 1/true: rotate on a 401 without asking
  *                         (default: alert + operator action)
  *   MODEL               - Override model (default: from recipe, else
@@ -162,6 +164,7 @@ import { tokenCommandProvider } from './token-command.js';
 import { QuotaMeter, AnthropicOAuthQuotaSource, CodexQuotaSource, quotaProviderHold } from './quota-meter.js';
 import { stopForSessionSwitch } from './session-switch-stop.js';
 import { failureHint } from './failure-hint.js';
+import { keepTokensAtGate, onlyCredential, useClaudeGate } from './claude-gate.js';
 
 export type { AppContext };
 
@@ -169,13 +172,18 @@ const headless = process.argv.includes('--headless');
 const noTui = !headless && (process.argv.includes('--no-tui') || !process.stdin.isTTY);
 const batch = noTui && !process.stdin.isTTY;
 
-const config = {
+/** What the environment holds to reach a model with. */
+const credentialsOf = (): { apiKey?: string; authToken?: string; anthropicCredentialsFile?: string } => ({
   apiKey: process.env.ANTHROPIC_API_KEY,
   // OAuth/Bearer token (e.g. a Claude subscription token). When set, it takes
   // precedence over the API key so requests never carry both auth schemes.
   authToken: process.env.ANTHROPIC_AUTH_TOKEN,
   // Refreshable OAuth credential file (see header). Wins over the bare token.
   anthropicCredentialsFile: process.env.ANTHROPIC_OAUTH_CREDENTIALS_FILE,
+});
+
+const config = {
+  ...credentialsOf(),
   anthropicAutoRefresh: ['1', 'true'].includes((process.env.ANTHROPIC_OAUTH_AUTO_REFRESH ?? '').trim().toLowerCase()),
   openaiApiKey: process.env.OPENAI_API_KEY,
   openrouterApiKey: process.env.OPENROUTER_API_KEY,
@@ -1115,6 +1123,13 @@ async function main() {
   // and the fit is decided once on those, below, so a kept file can't refuse
   // a start that a read would have passed (and the read names what it did).
   const operator = await resolveRecipe();
+  // Before anything uses a credential.
+  try {
+    onlyCredential(operator.recipe.agent.credential);
+    useClaudeGate();
+    keepTokensAtGate();
+  } catch (error) { throw new StartRefusal((error as Error).message); }
+  Object.assign(config, credentialsOf());
   // The extensions load from the operator's recipe, so their recipe validators check it, and each of a resident's own
   // settings, before anything else starts. Where one of those changes an extension's config, they load again with it. Setup's conversation opens
   // its terminal first, so their boot lines go to its error log.

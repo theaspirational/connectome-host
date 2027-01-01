@@ -4,6 +4,7 @@
  * sign-in lives in CODEX_HOME/auth.json, in the Codex CLI's own format.
  */
 
+import { isMakersOwn } from './claude-gate.js';
 import { MembraneError, OpenAIResponsesAPIAdapter, type CredentialResolver } from '@animalabs/membrane';
 import { ChatGptAuth, type ChatGptAuthConfig } from './chatgpt-auth.js';
 export { ChatGptAuth, resolveCodexHome, type ChatGptAuthConfig } from './chatgpt-auth.js';
@@ -48,6 +49,7 @@ export function codexGateAuth(env: NodeJS.ProcessEnv = process.env): CodexAuthPr
     );
   }
   const baseURL = env.CODEX_BASE_URL.trim();
+  if (isMakersOwn(baseURL)) throw new Error(`CODEX_GATE_TOKEN is set, but CODEX_BASE_URL names ${new URL(baseURL).hostname}, which is no gate: refusing to send a gate token there.`);
   return { getAccessToken: async () => token, gateway: { baseURL }, staticToken: true,
     readModels: () => fetchModels(baseURL, token, false) };
 }

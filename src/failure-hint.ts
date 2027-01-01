@@ -17,7 +17,7 @@ function routeOf(recipe: Recipe, env: Env, credentials: BuiltCredential | null |
     case 'anthropic':
       return {
         endpoint: { setting: 'ANTHROPIC_BASE_URL', value: env.ANTHROPIC_BASE_URL },
-        credential: credentials ? 'the subscription credential (/auth status shows its state)' : 'ANTHROPIC_API_KEY',
+        credential: credentials ? 'the subscription credential (/auth status shows its state)' : env.CLAUDE_GATE_TOKEN?.trim() ? 'CLAUDE_GATE_TOKEN' : 'ANTHROPIC_API_KEY',
       };
     case 'openai-responses':
       return { endpoint: { setting: 'OPENAI_BASE_URL', value: env.OPENAI_BASE_URL }, credential: 'OPENAI_API_KEY' };
