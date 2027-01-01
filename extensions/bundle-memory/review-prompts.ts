@@ -126,6 +126,7 @@ const CORRECTION_WHY: Readonly<Record<string, string>> = {
     'the memory store refused the timeline record, which the host makes of the texts of your final decision ("summary", ' +
     '"handoff" and any other): {fault}',
   'facts-refused': 'the memory store refused the rows of "facts" for what one of them says: {fault}. Find that row and say it in other words, or leave it out',
+  'events-refused': 'the memory store refused {page} for what one of the rows of "events" or "rules" for it says: {fault}. Find it and say it in other words, or leave it out',
   'write-refused': 'the memory store refused {page}: {fault}. No other update of the plan was sent',
 };
 
@@ -654,14 +655,14 @@ const specs: Record<string, ReviewPromptSpec> = {
       '"until": the day it is due or lasts to.\n' +
       '- "basis" as for facts. An event that did not happen after all: the same row with "remove": true.',
   },
-  eventsRecord: { text: 'A rule that the conversation states, as when something counts as late, or what the person wants to be reminded of and when, goes into the record in its own words and is idle work.' },
+  eventsRecord: { text: 'A rule that the conversation states, as when something counts as late, or what the person wants to be reminded of and when, goes into the record in its own words and is idle work. Hours in which no reminder should come are the fact "reminders", "quiet hours", "22:00-08:00".' },
   eventsInUse: { text: 'Events in use, the most used first; take one of these words where it fits: {events}.', vars: ['events'] },
   eventsWaited: { text: 'Rules also wait for these events, of which there is none yet: {events}.', vars: ['events'] },
   rules: {
     text: 'Rules: what follows from facts and events, worked out by the host each time it is asked, so that nobody has to count. Give changes beside "facts", each statement with the topic whose page it belongs on, ' +
       'and the host writes them under notes/rules/:\n' +
       '"rules": [{"topic": "promises", "rule": "starts waiting(W, X) on D :- promised(W, X) on D.", "note": "an answer is waited for until it comes"}, ' +
-      '{"topic": "promises", "rule": "ends waiting(W, X) on D :- answered(W, X) on D."}, ' +
+      '{"topic": "promises", "rule": "ends waiting(W, X) on D :- answered(W, X) on D."}, {"topic": "promises", "rule": "expects answered."}, ' +
       '{"topic": "promises", "rule": "overdue(W, X, U) :- promised(W, X, _, U), waiting(W, X), U < today."}, ' +
       '{"topic": "promises", "rule": "about overdue(who, what, due): \\"a promised answer that is late\\"."}, {"rule": "late", "remove": true}]\n' +
       'They are Datalog as Prolog writes it. A variable begins with a capital letter; a name with a small one, or it stands in double quotes; "_" is anything. Every statement ends with a dot, and an ' +
@@ -669,13 +670,16 @@ const specs: Record<string, ReviewPromptSpec> = {
       '- An event: its name with "_" for a space, then subject, object, amount and until as far as you need them, and "on" with its day: promised(W, X) on D.\n' +
       '- A fact: value(subject, property, V), also value("Harbor", "limit", V) on D. Of a set of values it gives each.\n' +
       '- A state that lasts: "starts name(...) on D :- ..." and "ends name(...) on D :- ...". It holds from the start until the day it ends.\n' +
-      '- not a(...), =, !=, <, <=, >, >=, + - * /, and T = sum{A : paid(W, _, A) on D, D <= today}, count{...}, min{X : ...}, max{X : ...}.\n' +
-      '- Time: today and now; a day + 3; an instant + 8h or + 30min; now - T is a length of time; time(D, 08:00) is that hour of a day, day(T), clock(T), weekday(D) = "Monday" in any language, ' +
-      'workday(D, 2) the second working day after D. From a row that has a day and no time no hours are counted.\n' +
+      '- not a(...), =, !=, <, <=, >, >=, + - * /, and T = sum{A : paid(W, _, A) on D, D <= today}, count{...}, min{X : ...}, max{X : ...}. ' +
+      'The same conclusion is one, however often it follows: to sum over conclusions, keep the day in them.\n' +
+      '- Time: today and now; a day + 3, or + N where a fact says "2 weeks" or "3 months"; an instant + 8h or + 30min; now - T is a length of time; time(D, 08:00) is that hour of a day, day(T), clock(T), ' +
+      'weekday(D) = "Monday" in any language, workday(D, 2) the second day after D that is no Saturday or Sunday, workday(D, 2, "bank") and none of the events "day off" of the bank. From a row that has a day and no time no hours are counted.\n' +
       '- "never" and conditions says what cannot be: never answered(W, X) on E, promised(W, X) on D, E < D.\n' +
       '- "about" gives a conclusion its words: a name for each argument, and in quotes what it means. Every conclusion somebody may ask for gets one.\n' +
-      '- "expects stopped(medicine)." says that a name is right though no row has it yet. Without it a name that nothing gives is an error, as a slip of the pen is.\n' +
+      '- "expects stopped." says that a name is right though no row has it yet. Without it a name that nothing gives is an error, as a slip of the pen is.\n' +
       '- A reminder: remind("Take", M, Dose) on time(today, C) :- taking(M), value(M, "dose", Dose), value(M, "hour", C). At that time the host wakes you, and you tell the person. Its words are what stands in the brackets. ' +
+      'Count its time from an hour of today or from the day or time of an event or fact, never from now or from today + 1. More than one hour a day is a set of facts: "+ 08:00", "+ 20:00". ' +
+      'One whose time has passed before you write it is not told. ' +
       '"alarm" in place of "remind" comes through in quiet hours too, which are the fact "reminders", "quiet hours", "22:00-08:00". ' +
       'Write one only for what the person asked to be reminded of, at the time they said; an alarm only where they said that it may wake them.\n' +
       'Write a rule only where somebody whose word counts said that things are so, or where the same count is asked again and again. A number or an hour that may change is a fact the rule reads, never a number in the rule. ' +

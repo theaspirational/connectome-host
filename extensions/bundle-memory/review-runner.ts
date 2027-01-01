@@ -47,7 +47,7 @@ import { noteSplitFault } from './note-split.js';
 import { FACTS_NAMES_PAGE, FACTS_TYPE, inFactsFolder, type Facts } from './facts.js';
 import { ownTypes } from './rules-language.js';
 import { rulesCatalog } from './rules-read.js';
-import { mendRules, parseGivenRules, rulesFaultText, withWrites, writeRules, type GivenRules } from './rules-write.js';
+import { mendRules, parseGivenRules, refusedGiven, rulesFaultText, withWrites, writeRules, type GivenRules, type RulesWritten, withoutGiven } from './rules-write.js';
 import { factsAnswer, factsCatalog, type FactsCatalog, type FactsOption } from './facts-read.js';
 import { faultsText, givenFaults, parseGivenFacts, refusedRow, writeFacts, type GivenFact, type GivenFacts } from './facts-write.js';
 import { pageDateFault, pageExpiresAt } from './frontmatter-dates.js';
@@ -4659,7 +4659,7 @@ async function runReadBeforeWriteReview(params: {
       return null;
     }
     const why = writeRefusal(refusal.conceptId, refusal.okfyCode, declaredTypes, p, hostTypes);
-    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: 'facts-refused' } : why;
+    return ofRecord ? { ...why, key: 'record-refused' } : coordinator.isFactsPage(refusal.conceptId) ? { ...why, key: ofRules(refusal).size ? 'events-refused' : 'facts-refused' } : why;
   };
 
   // The page OKFy refused for its text with nothing of the plan written, for leaveOut. Any other refusal (the page or the
@@ -4811,7 +4811,7 @@ async function runReadBeforeWriteReview(params: {
       if (!given.rules) return ofFacts;
       // The rules are tried over the facts that come with them.
       const after = withWrites(there, writeFacts(given, there, facts.timeZone).writes);
-      return [ofFacts, rulesFaultText(mendRules(given.rules, after, Date.now()).faults)].filter(Boolean).join('\n') || null;
+      return [ofFacts, rulesFaultText(mendRules(given.rules, after, Date.now(), { still: new Set(coordinator.changedFacts()) }).faults)].filter(Boolean).join('\n') || null;
     } catch (err) {
       console.warn(`[bundle-memory] the given facts were not checked: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300));
       return null;
@@ -4820,20 +4820,26 @@ async function runReadBeforeWriteReview(params: {
   /** The page that the last writes put each given row on, and the text of those pages. */
   let factsPlaced: ReadonlyMap<GivenFact, string> = new Map();
   let factsText: ReadonlyMap<string, string> = new Map();
+  /** The same of the given events and rules. */
+  let rulesPlaced: RulesWritten['placed'] = new Map();
   /** The given row on the line that OKFy named when it refused a page of facts, or undefined where that is none of them. */
   const factAtFault = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): GivenFact | undefined => {
     const text = factsText.get(conceptId);
     const own = [...factsPlaced].flatMap(([row, page]) => (page === conceptId ? [row] : []));
     return text === undefined ? undefined : refusedRow(text, okfyMessage, own);
   };
+  /** The given events and rules that may be what OKFy refused a page of the Host's for. */
+  const ofRules = ({ conceptId, okfyMessage }: ZeroEffectWriteRefusal): ReturnType<typeof refusedGiven> =>
+    factAtFault({ conceptId, okfyMessage } as ZeroEffectWriteRefusal) ? new Set() : refusedGiven(conceptId, factsText.get(conceptId) ?? '', okfyMessage, rulesPlaced);
   /** The pages that the given events and rules change, over `after`, the facts as they are with the given ones. What goes wrong here costs the facts nothing. */
   const rulesWrites = (given: GivenRules, after: Facts, options: NonNullable<Parameters<typeof writeRules>[2]>): ReturnType<typeof writeRules>['writes'] => {
     try {
       // Only what can be worked out together with what is there.
       const { given: kept, faults } = mendRules(given, after, Date.now(), options);
       const more = writeRules(kept, after, options);
+      rulesPlaced = more.placed;
       const count = (rules: GivenRules): number => rules.events.length + rules.rules.length;
-      console.log(`[bundle-memory] events: ${more.added} added, ${more.known} known already, ${more.removed} removed; rules: ${more.rulesAdded} added, ${more.rulesRemoved} removed; ${count(given) - count(kept) + more.unusable} left out`);
+      console.log(`[bundle-memory] events: ${more.added} added, ${more.known} known already, ${more.removed} removed; rules: ${more.rulesAdded} added, ${more.rulesRemoved} removed; ${Math.max(0, count(given) - count(kept)) + more.unusable + more.rulesHeld} left out`);
       if (faults.length) console.warn(`[bundle-memory] events and rules that are not written: ${faults.join('; ')}`.slice(0, 1000));
       return more.writes;
     } catch (err) {
@@ -4855,6 +4861,7 @@ async function runReadBeforeWriteReview(params: {
     const closed = there.pages.filter((one) => one.closed);
     if (closed.length) console.warn(`[bundle-memory] pages of facts that take no change: ${closed.slice(0, 5).map((one) => `${one.id} (${one.closed})`).join(', ')}${closed.length > 5 ? ` and ${closed.length - 5} more` : ''}`);
     console.log(`[bundle-memory] facts: ${added} added, ${known} known already, ${removed} removed, ${unusable} left out; ${writes.length} pages`);
+    rulesPlaced = new Map();
     const made = new Map(writes.map((write) => [write.id, write]));
     for (const { id, mode, content } of given.rules ? rulesWrites(given.rules, withWrites(there, writes), options) : []) made.set(id, { id, mode: made.get(id)?.mode ?? mode, content });
     for (const { id, text } of there.rules) pages.set(id, text);
@@ -5406,6 +5413,15 @@ async function runReadBeforeWriteReview(params: {
       }
       // A page that was there already: what is wrong with it may be a person's, and its rows may go beside it. Where they are
       // at fault themselves, the store says so of the new page.
+      const rulesAtFault = ofFacts && refusedForItsText(ofFacts) && step.given!.rules ? ofRules(ofFacts) : new Set<never>();
+      if (ofFacts && rulesAtFault.size) {
+        if (correct(mendableWrite(ofFacts, page?.path) ?? undefined, responseText)) return 'corrected';
+        // Without them the page may hold all the rest.
+        console.warn(`[bundle-memory] the memory store refused ${rulesAtFault.size} given events or rules for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
+        const rules = withoutGiven(step.given!.rules!, rulesAtFault);
+        if (rules) step.given!.rules = rules; else delete step.given!.rules;
+        continue;
+      }
       const standing = ofFacts !== undefined && !atFault && !ofFacts.wholePlan && ofFacts.baseSha256 !== 'absent' && !leaveFacts.has(ofFacts.conceptId);
       if (standing && refusedForItsText(ofFacts)) {
         console.warn(`[bundle-memory] the memory store takes no change of ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}): the rows go beside it`);
@@ -5437,12 +5453,6 @@ async function runReadBeforeWriteReview(params: {
         if (!factsAgain) leaveFacts.add(ofFacts.conceptId);
         if (leaveFacts.size >= MAX_FACTS_LEFT && !step.given!.facts.some(({ remove }) => remove)) for (const { id } of coordinator.diskFacts().pages) if (id !== FACTS_NAMES_PAGE) leaveFacts.add(id);
         factsAgain = false;
-        continue;
-      }
-      if (ofFacts && refusedForItsText(ofFacts) && !atFault && step.given!.rules) {
-        // Nothing says which event or rule it is: the facts are written without them.
-        console.warn(`[bundle-memory] the memory store refused the events and rules for ${ofFacts.conceptId} (${okfyRefusalDetail(ofFacts.okfyCode)}); the rest is written without them`);
-        delete step.given!.rules;
         continue;
       }
       if (ofFacts && refusedForItsText(ofFacts)) {

@@ -159,7 +159,7 @@ describe('what the Host answers to a refused reply', () => {
     'plan-target-unread': { page: PAGE }, 'plan-target-absent': { page: PAGE }, 'plan-target-truncated': { page: PAGE },
     'plan-relocate-truncated': { page: PAGE }, 'plan-read-evicted': { page: PAGE }, 'plan-base-mismatch': { page: PAGE, sha: 'a'.repeat(64) },
     'plan-base-moved': { page: PAGE }, 'plan-target-exists': { page: PAGE }, 'plan-update-count': { got: 7, limit: 4 },
-    'plan-fact-row': { fault: 'X | plan | | : it has no value' }, 'plan-facts-page': { page: PAGE }, 'plan-rules-page': { page: PAGE }, 'facts-refused': { fault: 'it reads like a secret' },
+    'plan-fact-row': { fault: 'X | plan | | : it has no value' }, 'plan-facts-page': { page: PAGE }, 'plan-rules-page': { page: PAGE }, 'facts-refused': { fault: 'it reads like a secret' }, 'events-refused': { page: PAGE, fault: 'it reads like a secret' },
     'plan-duplicate-path': { page: PAGE }, 'plan-duplicate-body': { page: PAGE, other: CORE }, 'plan-core-embeds-dna': { page: CORE },
     'plan-notes-only': { page: CORE }, 'plan-patch-absent': { page: PAGE, index: 3 }, 'plan-patch-repeated': { page: PAGE, index: 3, count: 5 },
     'plan-patch-overlap': { page: PAGE, index: 3, other: 6 }, 'plan-patch-size': { page: PAGE, bytes: 300_001, limit: 262_144 },

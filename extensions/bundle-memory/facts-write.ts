@@ -399,10 +399,14 @@ export function writeFacts(given: GivenFacts, from: From, zone: string, { taken 
  * body alone are counted: OKFy adds fields of its own to a page before it looks at its words.
  */
 export function refusedRow(text: string, message: string | undefined, given: readonly GivenFact[]): GivenFact | undefined {
-  const named = Number(/\bat line (\d+) of the body\b/.exec(message ?? '')?.[1]);
-  const front = frontmatterOf(text);
-  if (!named || !front) return undefined;
-  const at = front.length + 2 + named - 1;
+  const at = refusedLine(text, message);
+  if (at === undefined) return undefined;
   const row = tableRows(text, isFactHead).find(one => one.at === at);
   return row && given.find(one => (['property', 'value', 'basis'] as const).every(name => nameKey(line(one[name])) === nameKey(row.cell(name))));
+}
+/** The line of the page, from 0, that OKFy named so, or undefined. */
+export function refusedLine(text: string, message: string | undefined): number | undefined {
+  const named = Number(/\bat line (\d+) of the body\b/.exec(message ?? '')?.[1]);
+  const front = frontmatterOf(text);
+  return named && front ? front.length + 2 + named - 1 : undefined;
 }

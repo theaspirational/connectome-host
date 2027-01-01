@@ -7,7 +7,7 @@
  */
 import { factSlug } from './fact-id.js';
 import { allFacts, cellOf, closedFor, factsPage, FACTS_NAMES_PAGE, FACTS_PREFIX, nameKey, tableRows, titleOf, type Facts, type TableRow } from './facts.js';
-import { FACTS_PAGE_BYTES, frontmatter, tableLine, type WriteOptions } from './facts-write.js';
+import { FACTS_PAGE_BYTES, frontmatter, refusedLine, tableLine, type WriteOptions } from './facts-write.js';
 import { noteBytes } from './note-size.js';
 import { concludes, eventRows, isEventHead, NOT_REACHED, type Conclusions } from './rules.js';
 import { blocksOf, knownName, readRules, readStatement, REMINDERS, ruleName, RULES_MARK, RULES_PREFIX, RULES_TYPE, statementName, statements, withoutComments, type RuleNames } from './rules-language.js';
@@ -93,12 +93,14 @@ export interface RulesWritten {
   added: number; known: number; removed: number; unusable: number; rulesAdded: number; rulesRemoved: number;
   /** Rules that wait because the one they replace cannot be removed now. */
   rulesHeld: number;
+  /** The page that each given event and rule went to. */
+  placed: Map<GivenEvent | GivenRule, string>;
 }
 
 /** The pages with the given events and rules on them. `given` has to be what `mendRules` left. */
 export function writeRules(given: GivenRules, facts: Facts, { taken = () => false, still = new Set(), limit = FACTS_PAGE_BYTES }: WriteOptions = {}): RulesWritten {
   const { zone, names } = facts;
-  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0, rulesHeld: 0 };
+  const out: RulesWritten = { writes: [], added: 0, known: 0, removed: 0, unusable: 0, rulesAdded: 0, rulesRemoved: 0, rulesHeld: 0, placed: new Map() };
   const sheets: Sheet[] = facts.pages.filter(({ id }) => id !== FACTS_NAMES_PAGE).map(page => ({ id: page.id, title: page.title, before: page.text, text: page.text, closed: !isOpen(page, still) }));
   const topics: Sheet[] = facts.rules.map(page => ({ ...page, title: titleOf(page.text), before: page.text, closed: !isOpen(page, still) || (blocksOf(page.text).some(({ end }) => end === null) && readRules(page.id, page.text, zone, names).faults.length > 0) }));
   const there = (id: string): boolean => [...sheets, ...topics].some(sheet => sheet.id === id) || taken(id);
@@ -162,7 +164,8 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     sheet.text = text;
     return true;
   };
-  for (const { remove, ...own } of given.events) {
+  for (const one of given.events) {
+    const { remove, ...own } = one;
     if (remove) continue;
     let row: EventCells = own;
     if (eventFault(row, zone, names) !== null) { out.unusable++; continue; }
@@ -173,11 +176,12 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
     // What the row said beside that still holds.
     if (had && !row.until) row = { ...row, until: had.cells.until };
     // The same event with what was not known of it before: its row says it now.
-    if (had && replaced(had.sheet, row)) { known.set(key(row), { sheet: had.sheet, cells: row }); out.added++; continue; }
+    if (had && replaced(had.sheet, row)) { known.set(key(row), { sheet: had.sheet, cells: row }); out.placed.set(one, had.sheet.id); out.added++; continue; }
     if (had) drop(had.sheet, tableRows(had.sheet.text, isEventHead).filter(one => key(cellsOf(one, had.sheet.title)) === key(row)));
     const sheet = put(row);
     if (!sheet) { out.unusable++; if (had) had.sheet.text = withEvent(had.sheet, had.cells, names) ?? had.sheet.text; continue; }
     known.set(key(row), { sheet, cells: row });
+    out.placed.set(one, sheet.id);
     out.added++;
   }
 
@@ -191,12 +195,13 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
   const have = new Set(topics.flatMap(({ text }) => statementsOn(text)));
   // A rule that could not be removed, as on a page that somebody is changing, would stand beside the one that was to replace it: then the new one waits.
   const stuck = new Set(topics.filter(({ closed }) => closed).flatMap(({ text }) => statementsOn(text)).filter(own => removals.some(goes => goes(own))).flatMap(own => statementName(own, names) ?? []));
-  for (const { remove, rule, topic, note } of given.rules) {
+  for (const one of given.rules) {
+    const { remove, rule, topic, note } = one;
     if (remove || have.has(rule)) continue;
     if (stuck.has(statementName(rule, names) ?? '')) { out.rulesHeld++; continue; }
     const added = [...(note ? [`% ${note}`] : []), rule];
     const own = topics.filter(({ title, closed }) => title && !closed && nameKey(title) === nameKey(topic)).sort((a, b) => a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
-    const fits = (sheet: Sheet): boolean => { const text = withRule(sheet.text, added); if (text === null || noteBytes(text) > limit) return false; sheet.text = text; return true; };
+    const fits = (sheet: Sheet): boolean => { const text = withRule(sheet.text, added); if (text === null || noteBytes(text) > limit) return false; sheet.text = text; out.placed.set(one, sheet.id); return true; };
     if (!own.some(fits)) {
       const made: Sheet = { id: free(`${RULES_PREFIX}/${factSlug(topic)}`), title: topic, before: undefined, text: rulesPage(topic), closed: false };
       fits(made);
@@ -207,6 +212,28 @@ export function writeRules(given: GivenRules, facts: Facts, { taken = () => fals
   }
   out.writes = [...sheets, ...topics].filter(({ before, text }) => before !== text).map(({ id, before, text }) => ({ id, mode: before === undefined ? 'create' as const : 'update' as const, content: text }));
   return out;
+}
+
+/**
+ * What of the given events and rules is at fault when OKFy refuses a page for its words: the one on the line that it named, else all that went to that page.
+ * `text`: the page as it was to be written.
+ */
+export function refusedGiven(page: string, text: string, message: string | undefined, placed: RulesWritten['placed']): Set<GivenEvent | GivenRule> {
+  const own = [...placed].flatMap(([one, id]) => (id === page ? [one] : []));
+  const at = refusedLine(text, message);
+  if (at === undefined) return new Set(own);
+  const row = tableRows(text, isEventHead).find(one => one.at === at);
+  const named = text.split('\n')[at] ?? '';
+  const found = own.filter(one => 'rule' in one ? named === one.rule || (one.note !== '' && named === `% ${one.note}`) : row !== undefined && (['event', 'object', 'amount', 'on', 'basis'] as const).every(name => one[name] === row.cell(name)));
+  return new Set(found);
+}
+
+/** `given` without some of it. A rule that goes takes the removal of the one it was to replace with it; what the Host added to them by itself goes with all the rest. */
+export function withoutGiven(given: GivenRules, gone: ReadonlySet<GivenEvent | GivenRule>): GivenRules | undefined {
+  const names = new Set([...gone].flatMap(one => 'rule' in one ? statementName(one.rule) ?? [] : []));
+  const events = given.events.filter(one => !gone.has(one));
+  const rules = given.rules.filter(one => !gone.has(one) && !(one.remove && names.has(statementName(one.rule) ?? '')));
+  return events.length + rules.length === given.events.length + given.rules.length || !(events.length + rules.length) ? undefined : { ...given, events, rules };
 }
 
 // ---------------------------------------------------------------- rules
@@ -329,7 +356,7 @@ export function mendRules(given: GivenRules, facts: Facts, now: number, options:
     const name = statementName(row.rule, names);
     const topic = row.topic || standing.find(({ rule }) => statementName(rule, names) === name)?.title || '';
     if (!topic || topic.length > MAX_TOPIC_CHARS) { faults.push(`rule ${shownRule}: ${topic ? `its topic is longer than ${MAX_TOPIC_CHARS} characters` : 'it has no "topic": name the page it belongs on in a word or two'}`); continue; }
-    if (!own.rules.some(({ remove, rule }) => !remove && rule === row.rule)) own.rules.push({ ...row, topic });
+    if (!own.rules.some(({ remove, rule }) => !remove && rule === row.rule)) own.rules.push(Object.assign(row, { topic }));
   }
 
   const added = (): GivenRule[] => own.rules.filter(({ remove }) => !remove);
@@ -398,7 +425,11 @@ export function mendRules(given: GivenRules, facts: Facts, now: number, options:
     // A rule that stood, and that these take down: the added ones go, those of its own name first.
     const standingNames = givenBy(left());
     const down = [...made.withheld.keys()].filter(name => !before.withheld.has(name) && standingNames.has(name));
-    if (!down.length && !wrong.length) break;
+    if (!down.length && !wrong.length) {
+      // A reminder that cannot be told for some rows is written, and the rows are asked about.
+      for (const { rule, why } of made.silent) if (mineAre.has(rule.text) && !faults.some(fault => fault.includes(rule.text))) faults.push(`rule ${rule.text.slice(0, 300)}: ${why}. Mend those rows, or give the rule another condition; else it is written as it is`);
+      break;
+    }
     const why = wrong[0] ? `with it, ${wrong[0].line.slice(0, 200)} cannot be worked out: ${wrong[0].fault}` : `with it, ${down.join(', ')} cannot be worked out`;
     const near = added().filter(({ rule }) => down.includes(nameOf(rule) ?? ''));
     if (mineAre.size) for (const { rule } of near.length ? near : added()) drop(rule, why);

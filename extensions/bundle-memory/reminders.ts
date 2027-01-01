@@ -174,7 +174,8 @@ export class RuleReminders {
   private held: { commit: string; facts: Facts } | undefined;
   private state: ReminderState | null = null;
   private asked = -Infinity;
-  /** How often in a row a turn was asked for and the message was not read. */
+  /** When a turn was last asked for a message that is stored, and how often in a row it was not read. */
+  private reminded = -Infinity;
   private asks = 0;
   private unreadable = false;
   constructor(private readonly host: ReminderHost) {}
@@ -204,11 +205,11 @@ export class RuleReminders {
         wait = Math.min(LOOK_MS, Math.max(look.next - now, 1000));
         const unread = this.settle(now);
         if (this.state!.waiting.length > look.state.waiting.length) wait = 1000;
-        const again = unread ? Math.max(this.asked, unread.at) + Math.min(ASK_AGAIN_MS * 2 ** Math.max(this.asks - 1, 0), ASK_SELDOM_MS) : Infinity;
+        const again = unread ? Math.max(this.reminded, unread.at) + Math.min(ASK_AGAIN_MS * 2 ** Math.max(this.asks - 1, 0), ASK_SELDOM_MS) : Infinity;
         wait = Math.min(wait, Math.max(again - now, 1000));
         if (look.due.length || look.broken.length) { if (now - this.asked >= ASK_AGAIN_MS) { this.asked = now; this.host.ask(false); } }
         else if (now >= again && this.host.idle()) {
-          this.asked = now;
+          this.reminded = now;
           if (++this.asks === 3) console.warn('[bundle-memory] a reminder is stored and no turn came for it: where the agent\'s wake rules skip what they do not name, a rule for source "heartbeat" lets reminders through');
           this.host.ask(true);
         }
