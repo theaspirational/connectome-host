@@ -12,6 +12,7 @@ import type {
 } from '@animalabs/agent-framework';
 import type { Agent, AgentFramework, AgentRecord } from '@animalabs/agent-framework';
 import { AgentStoppedError, KnowledgeStrategy, formatZonedDateTime, resolveTimeZone, storeOwnRow, storedInjectionMarkOf, taskForkSpec, workerSpec } from '@animalabs/agent-framework';
+import { jsonTokenEstimator } from '@animalabs/context-manager';
 import { compiledWithoutStoredInjections } from '../stored-injection.js';
 import { isToolResultContent, isToolUseContent } from '@animalabs/membrane';
 import type { ContentBlock } from '@animalabs/membrane';
@@ -1904,13 +1905,29 @@ export class SubagentModule implements Module {
    * then failed would take it along. So each later attempt is given it too.
    * Called right before runEphemeralToCompletion, which registers the attempt
    * before its first await, so no result held before then is missed.
+   *
+   * `promptTokens` is the checked first prompt's estimate. An item that would
+   * take the prompt over its room is left held, since past it the attempt's own
+   * task could be folded out of the request, or the request refused.
    */
-  private copyHeldResults(framework: AgentFramework, agent: Agent, run: string): void {
+  private copyHeldResults(framework: AgentFramework, agent: Agent, launch: SubagentLaunch, run: string, promptTokens: number): void {
     const earlier = new Set([...this.runOfAttempt].filter(([name, of]) => of === run && name !== agent.name).map(([name]) => name));
     if (earlier.size === 0) return;
+    const { contextBudgetTokens } = launch.strategy;
+    const messageRoom = contextBudgetTokens === undefined ? DEFAULT_MESSAGE_ROOM : contextBudgetTokens - launch.maxTokens;
+    const messageTokens = agent.getContextManager().getRenderStats()?.total.tokens ?? Infinity;
+    let room = Math.min(messageRoom - messageTokens, this.maxPromptTokens - promptTokens);
     for (const mail of framework.listHeldMail().filter((m) => earlier.has(m.to))) {
       const head = { type: 'text' as const, text: '[This came for an earlier attempt at your task, after that attempt had ended.]' };
-      storeOwnRow(agent, 'user', [head, ...mail.content as ContentBlock[]], hostNoteMetadata('held-for-earlier-attempt'));
+      const content = [head, ...mail.content as ContentBlock[]];
+      // At context-manager's densest rate, and whole where the message cap would cut it, so it's never priced under what it takes.
+      const tokens = jsonTokenEstimator(JSON.stringify(content));
+      if (tokens > room) {
+        console.error(`[subagent] what '${mail.from.agent}' sent an earlier attempt of '${run}' doesn't fit in the next one's first prompt; it stays held as mail for '${mail.to}'.`);
+        continue;
+      }
+      room -= tokens;
+      storeOwnRow(agent, 'user', content, hostNoteMetadata('held-for-earlier-attempt'));
     }
   }
 
@@ -3504,7 +3521,7 @@ export class SubagentModule implements Module {
 
           if (deadline !== undefined && monotonicNow() >= deadline) throw this.timedOut('spawn', executionTimeoutMs!);
 
-          this.copyHeldResults(framework, agent, input.name);
+          this.copyHeldResults(framework, agent, launch, input.name, est);
           run.started = true;
           let { speech, toolCallsCount } = await Promise.race([
             this.withTimeout(
@@ -3810,7 +3827,7 @@ export class SubagentModule implements Module {
 
           if (deadline !== undefined && monotonicNow() >= deadline) throw this.timedOut('fork', executionTimeoutMs!);
 
-          this.copyHeldResults(framework, agent, input.name);
+          this.copyHeldResults(framework, agent, launch, input.name, est);
           run.started = true;
           let { speech, toolCallsCount } = await Promise.race([
             this.withTimeout(

@@ -7,7 +7,7 @@ import { SubagentModule } from '../src/modules/subagent-module.js';
  * 'lead' launches 'kid' and fails; its run goes on, and its next attempt
  * starts when `retry` is called. Nothing is listed for the run in between.
  */
-async function boot(lead: 'spawn' | 'fork' = 'spawn') {
+async function boot(lead: 'spawn' | 'fork' = 'spawn', parentRows = 0) {
   const subagent = new SubagentModule({ provider: 'mock', parentAgentName: 'parent' });
   const h = await bootPresentedHost({ agents: ['parent'], modules: [subagent as unknown as Module], prefix: 'subagent-retried-' });
   subagent.setFramework(h.framework);
@@ -43,21 +43,25 @@ async function boot(lead: 'spawn' | 'fork' = 'spawn') {
     failing.delete(modelOf(name));
   };
 
+  for (let row = 0; row < parentRows; row++) {
+    h.framework.getAgent('parent')!.getContextManager()
+      .addMessage(row % 2 ? 'parent' : 'user', [{ type: 'text', text: `row ${row} ${'some words '.repeat(600)}` }]);
+  }
   h.adapter.script('lead', { wait: 'lead-1' });
   expect((await launch(lead, 'lead')).success).toBe(true);
   await until(() => h.gates.entered.has('lead-1'), "lead's first attempt");
   const first = records('lead')[0]!.name;
   return {
     h, subagent, call, launch, records, retry, fail, first,
-    spawnKid: async () => {
-      h.adapter.script('kid', { wait: 'kid' }, { text: 'kid done' });
-      expect((await launch('spawn', 'kid', first)).success).toBe(true);
+    spawnKid: async (name = 'kid', says = 'kid done') => {
+      h.adapter.script(name, { wait: name }, { text: says });
+      expect((await launch('spawn', name, first)).success).toBe(true);
     },
     failLead: () => fail('lead', 1, 'lead-1'),
-    kidEnds: async () => {
-      await until(() => h.gates.entered.has('kid'), "kid's run");
-      h.gates.release('kid');
-      await until(() => records('kid').at(-1)?.ended !== undefined, "kid's end");
+    kidEnds: async (name = 'kid') => {
+      await until(() => h.gates.entered.has(name), `${name}'s run`);
+      h.gates.release(name);
+      await until(() => records(name).at(-1)?.ended !== undefined, `${name}'s end`);
     },
     leadReturns: () => until(() => h.rowWith('parent', "[Subagent 'lead' returned]") !== undefined, "lead's result"),
   };
@@ -139,6 +143,27 @@ describe("a result held for an attempt that has ended, while its run goes on", (
       t.retry();
       await t.leadReturns();
       expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
+  // The scripted provider summarizes nothing, as one under a rate limit may not.
+  test('is left held where the next attempt has no room for it, so a fork of a long conversation still runs with its task', async () => {
+    const t = await boot('fork', 40);
+    try {
+      const kids = ['kid-1', 'kid-2', 'kid-3', 'kid-4'];
+      for (const kid of kids) await t.spawnKid(kid, `${kid} done ${'lorem ipsum '.repeat(1_400)}`);
+      await t.failLead();
+      for (const kid of kids) await t.kidEnds(kid);
+      await until(() => heldFor(t.h, t.first).length === kids.length, 'the results to be held');
+      t.h.adapter.script('lead', { text: 'lead done' });
+      t.retry();
+      await until(() => t.h.rowWith('parent', "[Subagent 'lead' ") !== undefined, "lead's end");
+      expect(parentWas(t.h)).toContain("[Subagent 'lead' returned]");
+      const request = t.h.adapter.wireOf('lead').at(-1)!;
+      expect(request).toContain('Your intention for this stream: answer');
+      expect(timesIn(request, HEAD)).toBeGreaterThan(0);
+      expect(timesIn(request, HEAD)).toBeLessThan(kids.length);
+      expect(heldFor(t.h, t.first)).toHaveLength(kids.length);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
