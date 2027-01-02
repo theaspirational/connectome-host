@@ -375,11 +375,21 @@ define a server outright (`command` + `args`, or `url` for WebSocket), or name
 an id from **`mcpl-servers.json`** — a registry in the working directory
 (edited with `/mcp add|remove|env`). Registry servers are **opt-in**: one
 loads only when a recipe names its id. For a named id the registry supplies
-the command, args and env, and the recipe entry may carry only policy fields —
-no `command` or `url` needed: `channelSubscription`, `toolPrefix`, feature-set
-and tool toggles, reconnect settings, WebSocket transport, `access`, `tokenCommand`,
-`toolLifecycle`, `toolHints`, `presentation` and `inheritEnv` (`RECIPE_OVERRIDABLE_SERVER_FIELDS` in
-`src/mcpl-config.ts`).
+the command, args and env, and the recipe's entry needs no `command` or `url`.
+Every other setting works in either file, and the recipe's value replaces the
+registry's whole value, lists included (`RECIPE_OVERRIDABLE_SERVER_FIELDS` in
+`src/mcpl-config.ts`). There are two exceptions:
+
+- `tokenCommand` works only in the recipe, in an entry that gives the `url` too.
+- `allowHostCommands` and `enabledCapabilities` work only on a server the
+  recipe defines itself, under an id the registry doesn't define.
+
+The registry's `token` and `access` aren't used where the recipe's entry gives
+a `token`, `access` or `tokenCommand` of its own, or a `url` other than the one
+in the registry's entry. Where only the recipe gives a `url`, they are used for
+it. One line at start names each setting that is ignored, in either file. A registry entry that a recipe names gets the checks a recipe's own
+server gets, so a malformed setting stops the start. `${NAME}` is filled in
+only in a recipe: the registry's values are used as written.
 An id-only entry the registry doesn't define is a startup error. Changes take
 effect on restart.
 

@@ -1279,7 +1279,9 @@ const credentialFile: z.ZodType<CredentialFileShape> = z.looseObject(credentialF
       : undefined;
   }));
 
-const mcpServerShape = {
+/** A server's settings. A key added here also goes in a list of mcpl-config.ts:
+ *  what a server from mcpl-servers.json takes, or what it leaves out. */
+export const mcpServerShape = {
   /** Command to spawn (stdio transport). With a url too, `transport` says which
    *  to use. */
   command: nonEmptyText().optional(),
@@ -3049,10 +3051,15 @@ export function settingTakes(name: string): string | undefined {
   return result.success ? undefined : result.error.issues[0]?.message;
 }
 
-export function parseToolLifecycle(value: unknown, where: string): RecipeToolLifecycle {
-  const result = toolLifecycleSchema.safeParse(value, { error: words });
+/**
+ * `value`, a server's settings from mcpl-servers.json, checked as a recipe's
+ * own server is. A fault's message starts at `where` and prints no string
+ * from the file, which can hold a token.
+ */
+export function parseServerSettings(value: unknown, where: string): RecipeMcpServer {
+  const result = mcpServer.safeParse(value, { error: words });
   if (result.success) return result.data;
-  throw new Error(faultMessage(result.error.issues, value, { kind: 'literal' }, toolLifecycleSchema, (at) => (at === '' ? where : `${where}.${at}`), where));
+  throw new Error(faultMessage(result.error.issues, value, { kind: 'resolved' }, mcpServer, (at) => (at === '' ? where : `${where}.${at}`), where));
 }
 
 type PersistentArm = Extract<z.output<typeof subconscious>, { systemPrompt: string }>;

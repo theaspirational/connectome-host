@@ -33,7 +33,7 @@ import { asOwnRow, OperatorActionError, type Agent, type AgentFramework, type Op
 import { type ContextManager, type MessageMetadata } from '@animalabs/context-manager';
 import type { Recipe } from './recipe.js';
 import type { CredentialActionId, CredentialState } from './credential-state.js';
-import { readMcplServersFile, saveMcplServers, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
+import { readMcplServersFile, serverFileTarget, saveMcplServers, DEFAULT_CONFIG_PATH, DEFAULT_AGENT_OVERLAY_PATH } from './mcpl-config.js';
 import { buildBugReport, composedServerConfigs, gatherBugReportFacts, runtimeMode, type LiveSetup } from './bug-report.js';
 import { parseCommand } from './command-name.js';
 import type { Line } from './output-line.js';
@@ -2097,7 +2097,7 @@ function handleMcpList(): CommandResult {
 
   const lines: Line[] = [{ text: `--- MCPL Servers (${entries.length}) ---`, style: 'system' }];
   for (const [id, entry] of entries) {
-    const cmdLine = [entry.command, ...(entry.args ?? [])].join(' ');
+    const cmdLine = [serverFileTarget(entry), ...(entry.args ?? [])].join(' ');
     lines.push({ text: `  ${id}: ${cmdLine}`, style: 'system' });
     if (entry.env && Object.keys(entry.env).length > 0) {
       const envStr = Object.entries(entry.env).map(([k, v]) => `${k}=${v}`).join(' ');
@@ -2109,6 +2109,9 @@ function handleMcpList(): CommandResult {
   }
   return { lines };
 }
+
+/** Settings only a server reached by its url uses. */
+const NETWORK_SERVER_FIELDS = ['url', 'transport', 'token', 'tokenTransport', 'credentialRequired', 'access'] as const;
 
 function handleMcpAdd(args: string[]): CommandResult {
   if (args.length < 2) {
@@ -2127,6 +2130,9 @@ function handleMcpAdd(args: string[]): CommandResult {
     ...(cmdArgs.length > 0 ? { args: cmdArgs } : {}),
   };
   if (cmdArgs.length === 0) delete servers[id!]!.args;
+  // What dials the url it had: agent-framework refuses a command beside these.
+  const dropped = prev?.url === undefined ? [] : NETWORK_SERVER_FIELDS.filter((field) => prev[field] !== undefined);
+  for (const field of dropped) delete servers[id!]![field];
   saveMcplServers(DEFAULT_CONFIG_PATH, servers);
 
   const keptEnv = prev?.env ? Object.keys(prev.env) : [];
@@ -2135,6 +2141,9 @@ function handleMcpAdd(args: string[]): CommandResult {
       { text: `${prev ? 'Updated' : 'Added'} server "${id}". Restart to apply.`, style: 'system' },
       ...(keptEnv.length > 0
         ? [{ text: `  (kept env: ${keptEnv.join(', ')})`, style: 'system' as const }]
+        : []),
+      ...(dropped.length > 0
+        ? [{ text: `  (removed, since the server now runs a command: ${dropped.join(', ')})`, style: 'system' as const }]
         : []),
     ],
   };

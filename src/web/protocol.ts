@@ -554,6 +554,7 @@ export interface McplListMessage {
   configPath: string;
   servers: Array<{
     id: string;
+    /** The entry's command, or its url, without credentials, where it has no command. */
     command: string;
     args?: string[];
     env?: Record<string, string>;

@@ -344,7 +344,7 @@ export function composedServerConfigs(
   const notes: string[] = [];
   let fileServers: ReturnType<typeof loadMcplServers> = [];
   try {
-    fileServers = loadMcplServers(configPath);
+    fileServers = loadMcplServers(configPath, new Set(Object.keys(recipeServers ?? {})));
   } catch {
     notes.push("the servers file couldn't be read");
   }

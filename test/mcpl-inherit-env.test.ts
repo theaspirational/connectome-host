@@ -98,7 +98,7 @@ describe('MCPL inheritEnv configuration', () => {
   ] as const) {
     test(`${source} rejects malformed inheritEnv instead of treating it as truthy`, () => {
       for (const value of ['false', 'true', 0, 1, null, {}, []]) {
-        expect(() => load(value)).toThrow(source === 'recipe' ? /^Recipe mcpServers\.tools\.inheritEnv must be true or false, got / : /tools\.inheritEnv must be a boolean/);
+        expect(() => load(value)).toThrow(source === 'recipe' ? /^Recipe mcpServers\.tools\.inheritEnv must be true or false, got / : /^mcpl-servers\.json: mcplServers\.tools\.inheritEnv must be true or false, got /);
       }
     });
   }

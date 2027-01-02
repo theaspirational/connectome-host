@@ -2,8 +2,8 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { serviceNameFault } from './modules/identity-module.js';
 import { resolve, dirname } from 'node:path';
 import { agentOverlayPath } from './update/agent-overlay-path.js';
-import { namesEnvReference, type RecipeToolLifecycle } from './recipe.js';
-import { parseToolLifecycle } from './recipe-schema.js';
+import { namesEnvReference, type RecipeMcpServer, type RecipeToolLifecycle } from './recipe.js';
+import { nearestKey, parseServerSettings } from './recipe-schema.js';
 import { parseHandWrittenJson } from './hand-written-json.js';
 import { resolveServerBinding, serverConfigProblems } from '@animalabs/agent-framework';
 import { isServerPresentation, SERVER_PRESENTATIONS_TEXT, type ServerPresentation } from './server-presentation.js';
@@ -32,7 +32,8 @@ function parseServersFile(path: string): unknown {
  * Serializable subset of McplServerConfig.
  */
 export interface ServerFileEntry {
-  command: string;
+  /** A server has a `command` (stdio) or a `url` (network), or both with a `transport`. */
+  command?: string;
   args?: string[];
   env?: Record<string, string>;
   /** Opt in to the full host environment for stdio servers. Requires an
@@ -61,6 +62,16 @@ export interface ServerFileEntry {
   toolHints?: boolean;
   /** How the server is presented to agents at first — see RecipeMcpServer.presentation. */
   presentation?: ServerPresentation;
+  url?: string;
+  transport?: RecipeMcpServer['transport'];
+  token?: string;
+  tokenTransport?: RecipeMcpServer['tokenTransport'];
+  credentialRequired?: boolean;
+  protocol?: RecipeMcpServer['protocol'];
+  requestTimeoutMs?: number;
+  disabledCapabilities?: string[];
+  scopes?: RecipeMcpServer['scopes'];
+  autofetch?: RecipeMcpServer['autofetch'];
 }
 
 export interface McplServersFile {
@@ -69,7 +80,15 @@ export interface McplServersFile {
 
 export type LoadedServerConfig = ServerFileEntry & { id: string };
 
-export function loadMcplServers(configPath: string): LoadedServerConfig[] {
+const isEntry = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The servers that the file defines, each checked as a recipe's own server
+ * is. With `named`, only those of its ids, so that an entry that nothing
+ * loads can't stop a start.
+ */
+export function loadMcplServers(configPath: string, named?: ReadonlySet<string>): LoadedServerConfig[] {
   if (!existsSync(configPath)) return [];
 
   const parsed = parseServersFile(configPath) as McplServersFile;
@@ -78,59 +97,25 @@ export function loadMcplServers(configPath: string): LoadedServerConfig[] {
   const configDir = dirname(resolve(configPath));
   const servers: LoadedServerConfig[] = [];
 
-  for (const [id, entry] of Object.entries(parsed.mcplServers)) {
-    const args = entry.args?.map(arg => {
-      if (arg.startsWith('./') || arg.startsWith('../')) {
-        return resolve(configDir, arg);
-      }
-      return arg;
-    });
-
+  for (const [id, entry] of Object.entries(parsed.mcplServers) as Array<[string, unknown]>) {
+    if (named && !named.has(id)) continue;
+    const settings = isEntry(entry)
+      ? Object.fromEntries(FILE_SERVER_FIELDS.filter((field) => entry[field] !== undefined).map((field) => [field, entry[field]]))
+      : entry;
+    const checked = parseServerSettings(settings, `mcpl-servers.json: mcplServers.${id}`);
     servers.push({
       id,
-      command: entry.command,
-      args,
-      env: entry.env,
-      ...(entry.inheritEnv !== undefined
-        ? { inheritEnv: checkedInheritEnv(entry.inheritEnv, `mcpl-servers.json: mcplServers.${id}`) }
+      ...checked,
+      ...(checked.args
+        ? {
+            args: checked.args.map((arg) =>
+              typeof arg === 'string' && (arg.startsWith('./') || arg.startsWith('../')) ? resolve(configDir, arg) : arg),
+          }
         : {}),
-      toolPrefix: entry.toolPrefix,
-      reconnect: entry.reconnect,
-      reconnectIntervalMs: entry.reconnectIntervalMs,
-      reconnectMaxIntervalMs: entry.reconnectMaxIntervalMs,
-      enabledFeatureSets: entry.enabledFeatureSets,
-      disabledFeatureSets: entry.disabledFeatureSets,
-      enabledTools: entry.enabledTools,
-      disabledTools: entry.disabledTools,
-      channelSubscription: entry.channelSubscription,
-      ...(entry.toolLifecycle !== undefined ? { toolLifecycle: checkedToolLifecycle(entry.toolLifecycle, id) } : {}),
-      ...(entry.toolHints !== undefined ? { toolHints: checkedToolHints(entry.toolHints, id) } : {}),
-      ...(entry.presentation !== undefined ? { presentation: checkedPresentation(entry.presentation, id) } : {}),
-    });
+    } as LoadedServerConfig);
   }
 
   return servers;
-}
-
-function checkedInheritEnv(value: unknown, where: string): boolean {
-  if (typeof value !== 'boolean') throw new Error(`${where}.inheritEnv must be a boolean`);
-  return value;
-}
-
-function checkedToolHints(value: unknown, id: string): boolean {
-  if (typeof value !== 'boolean') throw new Error(`mcpl-servers.json: mcplServers.${id}.toolHints must be true or false`);
-  return value;
-}
-
-function checkedPresentation(value: unknown, id: string): ServerPresentation {
-  if (!isServerPresentation(value)) {
-    throw new Error(`mcpl-servers.json: mcplServers.${id}.presentation must be ${SERVER_PRESENTATIONS_TEXT}`);
-  }
-  return value;
-}
-
-function checkedToolLifecycle(value: unknown, id: string): RecipeToolLifecycle {
-  return parseToolLifecycle(value, `mcpl-servers.json: mcplServers.${id}.toolLifecycle`);
 }
 
 /**
@@ -153,13 +138,82 @@ export const RECIPE_OVERRIDABLE_SERVER_FIELDS = [
   // How the server is presented to agents at first (full, tab, closed tab):
   // how the agent is shown its tools, likewise the recipe's to decide.
   'presentation',
+  // What the server may do and how it's reached: the same settings that a
+  // server the recipe defines itself takes.
+  'disabledCapabilities', 'requestTimeoutMs', 'protocol', 'credentialRequired', 'tokenTransport', 'scopes', 'autofetch',
 ] as const;
+
+/** What the file supplies for a server it defines, whatever the recipe's entry says. */
+const FILE_LAUNCH_FIELDS = ['command', 'args', 'env'] as const;
+
+/** What a server from mcpl-servers.json never gets, from the file or from the recipe's entry. */
+export const RECIPE_OWN_SERVER_FIELDS = ['allowHostCommands', 'enabledCapabilities'] as const;
+
+/** What the host itself reads nowhere: build tooling's. */
+export const BUILD_SERVER_FIELDS = ['source', 'sourceMeta', 'credentialFiles'] as const;
+
+/** The settings an mcpl-servers.json entry passes on: a recipe's entry may
+ *  override each but the launch fields. `tokenCommand` is the recipe's alone. */
+export const FILE_SERVER_FIELDS: readonly string[] = [
+  ...FILE_LAUNCH_FIELDS,
+  ...RECIPE_OVERRIDABLE_SERVER_FIELDS.filter((field) => field !== 'tokenCommand'),
+];
+
+/**
+ * The file's credential settings that the recipe's entry puts out of use: it
+ * gives a credential of its own, which the file's could otherwise outrank, or
+ * dials another url, which the file's credential isn't for.
+ */
+function unusedFileCredentials(fileEntry: Record<string, unknown>, recipeEntry: Record<string, unknown>): string[] {
+  const ownCredential = ['token', 'access', 'tokenCommand'].some((field) => recipeEntry[field] !== undefined);
+  const otherUrl = fileEntry.url !== undefined && recipeEntry.url !== undefined && recipeEntry.url !== fileEntry.url;
+  return ownCredential || otherUrl
+    ? ['token', 'access'].filter((field) => fileEntry[field] !== undefined && recipeEntry[field] === undefined)
+    : [];
+}
+
+/**
+ * One line naming every setting, in mcpl-servers.json or in the recipe's
+ * entry, that a server the recipe takes from that file doesn't get, or
+ * undefined where there is none. It prints no values.
+ */
+export function ignoredServerSettings(
+  recipe: { mcpServers?: unknown },
+  configPath: string = DEFAULT_CONFIG_PATH,
+): string | undefined {
+  const file = readMcplServersFile(configPath) as Record<string, unknown>;
+  const inFile: string[] = [];
+  const inRecipe: string[] = [];
+  const has = (entry: Record<string, unknown>) => (field: string) => entry[field] !== undefined;
+  for (const [id, recipeEntry] of Object.entries((recipe.mcpServers ?? {}) as Record<string, Record<string, unknown>>)) {
+    const entry = Object.hasOwn(file, id) ? file[id] : undefined;
+    if (!isEntry(entry)) continue;
+    const known = [...FILE_SERVER_FIELDS, ...BUILD_SERVER_FIELDS];
+    const fileFields = [
+      ...Object.keys(entry).filter((key) => !known.includes(key) && !(key === 'id' && entry.id === id)).map((key) => {
+        const near = ['tokenCommand', ...RECIPE_OWN_SERVER_FIELDS].includes(key) ? null : nearestKey(key, FILE_SERVER_FIELDS);
+        return near ? `${key} (did you mean ${near}?)` : key;
+      }),
+      ...unusedFileCredentials(entry, recipeEntry),
+    ];
+    const recipeFields = [...FILE_LAUNCH_FIELDS, ...RECIPE_OWN_SERVER_FIELDS].filter(has(recipeEntry));
+    if (fileFields.length > 0) inFile.push(`"${id}" ${fileFields.join(', ')}`);
+    if (recipeFields.length > 0) inRecipe.push(`"${id}" ${recipeFields.join(', ')}`);
+  }
+  if (inFile.length === 0 && inRecipe.length === 0) return undefined;
+  const where = [
+    ...(inFile.length > 0 ? [`in mcpl-servers.json: ${inFile.join('; ')}`] : []),
+    ...(inRecipe.length > 0 ? [`in the recipe: ${inRecipe.join('; ')}`] : []),
+  ];
+  return `[mcpl] ignored settings of servers that mcpl-servers.json defines, ${where.join('. And ')}. README.md, "MCP servers", says what each file may set`;
+}
 
 export function applyRecipeServerOverrides<T extends Record<string, unknown>>(
   fileEntry: T,
   recipeEntry: Record<string, unknown>,
 ): T & Record<string, unknown> {
   const merged: Record<string, unknown> = { ...fileEntry };
+  for (const field of unusedFileCredentials(fileEntry, recipeEntry)) delete merged[field];
   for (const field of RECIPE_OVERRIDABLE_SERVER_FIELDS) {
     if (recipeEntry[field] !== undefined) merged[field] = recipeEntry[field];
   }
@@ -740,9 +794,10 @@ export function operatorServers(
   recipe: { mcpServers?: unknown },
   configPath: string = DEFAULT_CONFIG_PATH,
 ): Array<{ id: string } & Record<string, unknown>> {
+  const recipeServers = (recipe.mcpServers ?? {}) as Record<string, Record<string, unknown>>;
   return mergeRecipeServers(
-    (recipe.mcpServers ?? {}) as Record<string, Record<string, unknown>>,
-    loadMcplServers(configPath) as unknown as Array<{ id: string } & Record<string, unknown>>,
+    recipeServers,
+    loadMcplServers(configPath, new Set(Object.keys(recipeServers))) as unknown as Array<{ id: string } & Record<string, unknown>>,
   );
 }
 
@@ -843,6 +898,18 @@ export function overlayWarnings(
     }
   }
   return lines;
+}
+
+/** What a file entry starts or dials, for display: its command, or its url
+ *  without the user, password and query, which can hold a credential. */
+export function serverFileTarget(entry: ServerFileEntry): string {
+  if (entry.command !== undefined || entry.url === undefined) return entry.command ?? '';
+  try {
+    const url = new URL(entry.url);
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    return '(a url that can\'t be read)';
+  }
 }
 
 export function readMcplServersFile(configPath: string): Record<string, ServerFileEntry> {

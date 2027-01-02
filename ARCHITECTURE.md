@@ -268,9 +268,9 @@ it off).
 - **Opt-in per recipe.** `mcpl-servers.json` (CWD) is a registry: a server in
   it loads only when the recipe names its id under `mcpServers`. The file
   supplies the command, args and env; the recipe entry may be id-only or
-  override policy (`channelSubscription`, `toolPrefix`, feature sets,
-  enabled/disabled tools, reconnect, transport, `access`, `tokenCommand`,
-  `toolLifecycle`, `inheritEnv`).
+  override any other setting (`RECIPE_OVERRIDABLE_SERVER_FIELDS`).
+  `allowHostCommands` and `enabledCapabilities` work in neither for such a
+  server, and `tokenCommand` only in the recipe; the start names what it ignores.
   An id-only entry the file doesn't define is a startup error. A recipe may
   also define servers the file doesn't have. `/mcp add|remove|env` edits the
   file; changes apply on restart.

@@ -9,6 +9,7 @@ import type { QuotaMeter } from '../quota-meter.js';
 import type { CredentialMonitor, CredentialActionId } from '../credential-state.js';
 import {
   readMcplServersFile,
+  serverFileTarget,
   DEFAULT_CONFIG_PATH,
 } from '../mcpl-config.js';
 import {
@@ -318,7 +319,7 @@ export function buildMcplSnapshot(app: PanelAppRef): Record<string, unknown> {
     configPath: DEFAULT_CONFIG_PATH,
     servers: Object.entries(servers).map(([id, entry]) => ({
       id,
-      command: entry.command,
+      command: serverFileTarget(entry),
       ...(entry.args ? { args: entry.args } : {}),
       ...(entry.env ? { env: entry.env } : {}),
       ...(entry.toolPrefix ? { toolPrefix: entry.toolPrefix } : {}),

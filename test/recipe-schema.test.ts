@@ -551,7 +551,7 @@ describe('connectome-servers file', () => {
     const file = join(dir, 'mcpl-servers.json');
     writeFileSync(file, JSON.stringify({ mcplServers: { x: { command: 'node', toolLifecycle: { observe: { tool: ['a'] }, maxInputBytes: 0 } } } }));
     expect(refusal(() => loadMcplServers(file))).toBe([
-      'mcpl-servers.json: mcplServers.x.toolLifecycle has 2 faults:',
+      'mcpl-servers.json: mcplServers.x has 2 faults:',
       '- mcpl-servers.json: mcplServers.x.toolLifecycle.observe has unknown key "tool" (did you mean "tools"?); it takes tools, classes and conversations.',
       '- mcpl-servers.json: mcplServers.x.toolLifecycle.maxInputBytes must be a positive integer, got 0.',
     ].join('\n'));
