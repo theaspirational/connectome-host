@@ -438,6 +438,12 @@ export function movesWith(name: string, value: unknown, recipe: Recipe): Readonl
 export const OWN_SETTINGS_TOOL = 'settings--own';
 export const WRITE_TOOL = 'workspace--write';
 
+/** Whether the recipe leaves the agent the tool `name`, where the host has it. */
+export const leavesTool = (recipe: Pick<Recipe, 'agent'>, name: string): boolean => {
+  const { allowedTools, withheldTools } = recipe.agent;
+  return (!Array.isArray(allowedTools) || allowedTools.includes(name)) && !withheldTools?.includes(name);
+};
+
 /**
  * The warnings about `ownSettings` that a start's log and `connectome doctor`
  * give: one for each setting that the list names and that does nothing on
@@ -457,11 +463,9 @@ export function ownSettingsWarnings(recipe: Recipe): string[] {
     }
   }
   const allowed = recipe.agent.allowedTools;
-  if (Array.isArray(allowed)) {
-    if (!allowed.includes(OWN_SETTINGS_TOOL)) {
-      warnings.push(`Recipe agent.allowedTools leaves out ${OWN_SETTINGS_TOOL}, which ownSettings needs: it shows the resident its ` +
-        `settings${changesSettings(grant) ? ' and changes them' : ''}. Add it to the list.`);
-    }
+  if (Array.isArray(allowed) && !allowed.includes(OWN_SETTINGS_TOOL)) {
+    warnings.push(`Recipe agent.allowedTools leaves out ${OWN_SETTINGS_TOOL}, which ownSettings needs: it shows the resident its ` +
+      `settings${changesSettings(grant) ? ' and changes them' : ''}. Add it to the list.`);
   }
   return warnings;
 }

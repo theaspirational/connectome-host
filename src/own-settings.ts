@@ -15,7 +15,7 @@ import { syncPath } from './sync-path.js';
 import { PRIVATE_DIR_MODE } from './update/data-swap.js';
 import {
   AVAILABILITY, OWN_SETTING_NAMES, OWN_SETTINGS, OWN_SETTINGS_FILE, OWN_SETTINGS_MAX_BYTES, OWN_SETTINGS_MOUNT,
-  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, SOFT_LIMIT, asSoftLimit, changesSettings, domainTakes, givesWayToSoftLimit, insideDomain, movesWith, ownSettingsDir, ownSettingsWarnings,
+  OWN_SETTINGS_SET_ASIDE, OWN_SETTINGS_TOOL, WRITE_TOOL, SOFT_LIMIT, asSoftLimit, changesSettings, domainTakes, givesWayToSoftLimit, insideDomain, leavesTool, movesWith, ownSettingsDir, ownSettingsWarnings,
   type OwnSetting, type OwnSettingName,
 } from './own-settings-table.js';
 
@@ -133,10 +133,7 @@ function publish(path: string, bytes: Buffer, replace = false): void {
   }
 }
 
-const callsOwnTool = (recipe: Recipe): boolean => {
-  const allowed = recipe.agent.allowedTools;
-  return recipe.ownSettings !== undefined && (!Array.isArray(allowed) || allowed.includes(OWN_SETTINGS_TOOL));
-};
+const callsOwnTool = (recipe: Recipe): boolean => recipe.ownSettings !== undefined && leavesTool(recipe, OWN_SETTINGS_TOOL);
 
 function residentRemedy(file: Extract<OwnFile, { kind: 'unread' | 'not-an-object' }>, recipe: Recipe): string {
   if (changesSettings(recipe.ownSettings) && callsOwnTool(recipe)) {
@@ -763,8 +760,7 @@ export function ownSettingsAnswer(input: {
   if (changesSettings(grant)) {
     const example = OWN_SETTINGS.find((setting) => mayChange(grant, setting.name) && isAvailable(setting, operator.recipe))
       ?? OWN_SETTINGS.find((setting) => mayChange(grant, setting.name));
-    const allowed = operator.recipe.agent.allowedTools;
-    const writes = mounted && (!Array.isArray(allowed) || allowed.includes(WRITE_TOOL));
+    const writes = mounted && leavesTool(operator.recipe, WRITE_TOOL);
     const [name, value] = example === undefined ? ['a setting', '...'] : [example.name, example.example];
     sections.push(`These settings are yours to change. Call ${OWN_SETTINGS_TOOL} with set, such as {"set": {${JSON.stringify(name)}: ${shown(value)}}}; ` +
       'a value is given whole. With reset, such as ' +

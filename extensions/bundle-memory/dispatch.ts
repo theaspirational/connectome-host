@@ -30,8 +30,8 @@ const STDIO_FIELDS = new Set([
 // comparing paths, preserving any missing components.
 /** Whether the agent is offered `history--search`: the recipe has the history module and allows the agent its search. */
 export function offersHistorySearch(recipe: Recipe): boolean {
-  const allowed = recipe.agent.allowedTools;
-  return Boolean(recipe.modules?.history) && (!Array.isArray(allowed) || allowed.includes('history--search'));
+  const { allowedTools: allowed, withheldTools: withheld } = recipe.agent;
+  return Boolean(recipe.modules?.history) && (!Array.isArray(allowed) || allowed.includes('history--search')) && !withheld?.includes('history--search');
 }
 
 /** The mounts the Host makes where `modules.workspace` is true or left out (its buildWorkspaceMounts). */

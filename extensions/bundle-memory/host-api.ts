@@ -25,6 +25,7 @@ export interface HostRecipe {
     /** 'all', or the names of the tools. */
     allowedTools?: unknown;
     denyTools?: string[];
+    withheldTools?: string[];
     toolPresentation?: unknown;
     strategy?: { type?: string | null } & Record<string, unknown>;
     [key: string]: unknown;

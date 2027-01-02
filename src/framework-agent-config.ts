@@ -78,15 +78,20 @@ export function withHeartbeatNames(names: readonly string[]): string[] {
   }))];
 }
 
-/** Says at start which `agent.denyTools` entries name no tool in `offered`: a misspelled one refuses nothing, with no other
- *  sign. A server's dynamic tool isn't in the list, and is refused all the same. */
+/** The names that the recipe's `agent.withheldTools` keeps from everybody. */
+export const withheldToolsOf = (recipe: Recipe): string[] => withHeartbeatNames(recipe.agent.withheldTools ?? []);
+
+/** Says at start which entries of `agent.denyTools` and `agent.withheldTools` name no tool in `offered` (every tool of the host, the
+ *  withheld ones too): a misspelled one does nothing, with no other sign. A server's dynamic tool isn't in the list, and the entry
+ *  holds for it all the same. */
 export function warnUnknownDeniedTools(recipe: Recipe, offered: readonly string[]): string[] {
   const known = new Set(withHeartbeatNames(offered));
-  const warnings = (recipe.agent.denyTools ?? []).filter((name) => !known.has(name)).map((name) => {
+  const unknown = (key: 'denyTools' | 'withheldTools') => (recipe.agent[key] ?? []).filter((name) => !known.has(name)).map((name) => {
     const near = nearestKey(name, offered);
-    return `[agent-settings] agent.denyTools names ${JSON.stringify(name)}, but this host lists no tool of that name now` +
-      `${near ? ` (did you mean "${near}"?)` : ''}. The entry refuses something only if it names a tool that a server adds later or offers through its toolsets.`;
+    return `[agent-settings] agent.${key} names ${JSON.stringify(name)}, but this host lists no tool of that name now` +
+      `${near ? ` (did you mean "${near}"?)` : ''}. The entry ${key === 'denyTools' ? 'refuses' : 'withholds'} something only if it names a tool that a server adds later or offers through its toolsets.`;
   });
+  const warnings = [...unknown('denyTools'), ...unknown('withheldTools')];
   for (const warning of warnings) {
     console.warn(warning);
     noteRecipeWarning(warning);

@@ -555,6 +555,21 @@ The list refuses calls by name. It doesn't cover:
 For an MCPL server's tool, `disabledTools` on the server's entry is stronger: it
 takes the tool away from every agent.
 
+### Leaving tools out (`agent.withheldTools`)
+
+`agent.withheldTools` lists tools that this host offers to nobody: the agent, its
+forks and its subagents aren't shown them, and a call of one is refused. What the
+host tells the agent of its tools leaves them out too, so without `skip_reply`
+nothing advises it. An entry is a whole name, as in `denyTools`, and the start
+warns of one that matches no tool. Use it for what an agent doesn't need, since
+every listed tool is paid for with every request; use `denyTools` where the tool
+block must stay as it is.
+
+Some tools are how others work, and the host doesn't stop you from withholding
+them: `toolsets--open` and `toolsets--act` reach the rarely used tools, a
+subagent reports with `subagent--return`, and a tune-out's reader with
+`deliver_summary`.
+
 ### Tool lifecycle and tool classes (MCPL RFC-007 / RFC-008)
 
 An MCPL server can follow the agent's calls to *other* tools: a desktop avatar picking up a prop while a shell command runs, or pointing where the agent clicks. It receives `tools/lifecycle` notifications (`started`, then `completed` / `failed` / `aborted`) and never tool results. Both permissions are **off by default**. A `toolLifecycle` block on the server's entry, in the recipe or in `mcpl-servers.json`, is the grant:

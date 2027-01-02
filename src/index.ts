@@ -141,7 +141,7 @@ import {
   runningFit,
 } from './recipe.js';
 import { createBranchState, resetBranchState, handleExport, type BranchState } from './commands.js';
-import { buildFrameworkAgentConfig, responsesEffort, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames } from './framework-agent-config.js';
+import { buildFrameworkAgentConfig, responsesEffort, membraneCachingOverride, autoContinueSupportWarning, codeExecutionOption, subagentModuleConfig, warnServerBoundModules, warnTransportSettings, warnUnknownDeniedTools, withHeartbeatNames, withheldToolsOf } from './framework-agent-config.js';
 import { probeAccountBinding } from './thinking-binding-probe.js';
 import { limitsAt } from './context-limits.js';
 import { loadModelFacts, modelFacts, refreshModelFacts } from './model-facts.js';
@@ -695,6 +695,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
     // Passed by spread, so an agent-framework without it reads nothing it
     // doesn't know (and the line after create says so).
     ...(heartbeatOptions !== undefined ? { heartbeat: heartbeatOptions } : {}),
+    withheldTools: withheldToolsOf(recipe),
     timeZone,
     // The TUI and the Web UI's chat (both send as `tui`) show the agent's
     // plain speech, so it isn't told that a reply there reached no channel.
@@ -737,8 +738,6 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     const autoContinueWarning = autoContinueSupportWarning(recipe, framework.getAgent(agentName) ?? undefined);
     if (autoContinueWarning) console.warn(autoContinueWarning);
-    // What the isolation refuses is a name it knows, though it may offer the tool by another.
-    warnUnknownDeniedTools(recipe, [...framework.listToolClasses().map((t) => t.tool), ...(isolated?.denyToolsAtDispatch ?? [])]);
 
     {
       const alarmCapable = strategy as unknown as {
@@ -790,6 +789,8 @@ agents: [withToolIsolation(agentConfig, isolated)],
       const hooked = instance as unknown as { setFramework?: (f: AgentFramework) => void };
       hooked.setFramework?.(framework);
     }
+    // Now that the extensions have added their tools. What the isolation refuses is a name it knows, though it may offer the tool by another.
+    warnUnknownDeniedTools(recipe, [...framework.listToolClasses().map((t) => t.tool), ...framework.listWithheldTools(), ...(isolated?.denyToolsAtDispatch ?? [])]);
 
     if (mcplAdminModule) {
       mcplAdminModule.setFramework(framework);

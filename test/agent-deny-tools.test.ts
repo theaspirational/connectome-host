@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { AgentFramework, workerSpec } from '@animalabs/agent-framework';
 import type { Module, ToolCall } from '@animalabs/agent-framework';
 import { Membrane, NativeFormatter } from '@animalabs/membrane';
-import { buildFrameworkAgentConfig, subagentModuleConfig, warnUnknownDeniedTools } from '../src/framework-agent-config.js';
+import { buildFrameworkAgentConfig, subagentModuleConfig, warnUnknownDeniedTools, withheldToolsOf } from '../src/framework-agent-config.js';
 import { heartbeatOptionsFor } from '../src/heartbeat-options.js';
 import { SubagentModule } from '../src/modules/subagent-module.js';
 import { validateRecipe } from '../src/recipe.js';
@@ -21,8 +21,8 @@ test("the agent's config holds the recipe's own allowedTools list: a tool isolat
 
 /** A running host whose recipe denies `denyTools`. Beside its resident `parent` runs `narrow`, which an extension
  *  denied `observers--revoke` too. `ran` is what the calls of `observers--grant` and `observers--revoke` reached. */
-async function host(denyTools: string[]) {
-  const recipe = recipeWith({ denyTools });
+async function host(denyTools: string[], withheldTools: string[] = []) {
+  const recipe = recipeWith({ denyTools, withheldTools });
   const dir = mkdtempSync(join(tmpdir(), 'agent-deny-tools-'));
   const adapter = new ScriptedAdapter();
   const ran: string[] = [];
@@ -39,6 +39,7 @@ async function host(denyTools: string[]) {
     agents: [resident, { ...resident, name: 'narrow', model: modelOf('narrow'), denyToolsAtDispatch: [...resident.denyToolsAtDispatch!, 'observers--revoke'] }],
     modules: [subagent as unknown as Module, observers],
     heartbeat: heartbeatOptionsFor(recipe.modules?.heartbeat, dir),
+    withheldTools: withheldToolsOf(recipe),
   } as never);
   subagent.setFramework(framework);
   framework.start();
@@ -170,5 +171,38 @@ describe('agent.denyTools', () => {
       expect(() => recipeWith({ denyTools: [name] })).toThrow(/agent\.denyTools\[0\] must be the full name of one tool/);
     }
     expect(() => recipeWith({ denyTools: 'observers--grant' })).toThrow(/agent\.denyTools must be a list of tool names/);
+  });
+});
+
+describe('agent.withheldTools', () => {
+  test('a withheld tool is in nobody\'s list and never runs: resident, spawn or fork, whose list stays the same', async () => {
+    const h = await host([], ['observers--grant', 'mcpl--heartbeat--reminder_list']);
+    const listed = (agent: string) => (h.adapter.requests.filter((r) => r.agent === agent).at(-1)!.request.tools ?? []).map((tool) => (tool as unknown as { name: string }).name);
+    try {
+      expect(await h.reaches('parent', () => { expect(h.framework.nudgeAgent('parent', 'test').ok).toBe(true); })).toEqual(['revoke']);
+      const own = listed('parent');
+      expect(own).toContain('observers--revoke');
+      expect(own.filter((name) => /observers--grant|reminder_list/.test(name))).toEqual([]);
+      for (const [kind, name] of [['spawn', 'a'], ['fork', 'b']] as const) {
+        expect(await h.reaches('child', () => h.launch('parent', kind, name))).toEqual(['revoke']);
+        expect(listed('child')).toEqual(own);
+      }
+      expect(await h.callAs('parent', 'observers--grant')).toMatchObject({ success: false, error: expect.stringContaining("no tool 'observers--grant'") });
+    } finally { await h.cleanup(); }
+  }, 60_000);
+
+  test('the start warns of a withheld name that no tool has, and is silent about the others', async () => {
+    const h = await host([], ['observers--grant']);
+    const warned = spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(h.framework.listWithheldTools()).toEqual(['observers--grant']);
+      const offered = [...h.framework.listToolClasses().map((t) => t.tool), ...h.framework.listWithheldTools()];
+      expect(warnUnknownDeniedTools(recipeWith({ withheldTools: ['observers--grant', 'think', 'observers--grnt'] }), [...offered, 'think']))
+        .toEqual([expect.stringContaining('agent.withheldTools names "observers--grnt", but this host lists no tool of that name now (did you mean "observers--grant"?)')]);
+    } finally { warned.mockRestore(); await h.cleanup(); }
+  }, 60_000);
+
+  test('takes whole names only', () => {
+    expect(() => recipeWith({ withheldTools: ['observers--*'] })).toThrow(/agent\.withheldTools\[0\] must be the full name of one tool/);
   });
 });

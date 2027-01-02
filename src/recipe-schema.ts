@@ -850,6 +850,10 @@ const agentShape = {
    *  framework compares whole names, so a pattern or a joined list would refuse nothing. */
   denyTools: listOf(textWhere('the full name of one tool, with no space, comma or "*"', (s) => /^[^\s*,]+$/.test(s)),
     'a list of tool names').optional(),
+  /** Tools this host offers to nobody (agent-framework `withheldTools`): the agent, its subagents and forks aren't shown them,
+   *  and a call of one is refused. Whole names, as in denyTools. */
+  withheldTools: listOf(textWhere('the full name of one tool, with no space, comma or "*"', (s) => /^[^\s*,]+$/.test(s)),
+    'a list of tool names').optional(),
   /** The reply's max_tokens. When unset, 32,000 on a model that binds its
    *  thinking where contextBudgetTokens is left out too, and 16,384 otherwise
    *  (memory-defaults.ts, recipe-fit.ts). On a model the host knows a
