@@ -160,9 +160,11 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
     return left.state;
   }
 
-  /** The state is the earlier one with the note and nothing else; no publication was recorded; the bundle is as it was. */
+  /** The state is the earlier one with the note and the DNA in use, which that Host had from the files, and nothing else; no publication was recorded; the bundle is as it was. */
   function onlyNoted(before: PersistedBundleStrategyState, files: string[], at: object) {
-    expect(stored()).toEqual({ state: { ...before, confirmedMain: at } as never, publications: 0 });
+    const { state: { activeDna, ...state }, publications } = stored();
+    expect({ state, publications }).toEqual({ state: { ...before, confirmedMain: at } as never, publications: 0 });
+    expect([activeDna?.sha256, activeDna?.files.map(file => file.path)]).toEqual([before.dnaSha256, ['dna/10-discipline.md', 'dna/20-disclosure.md']]);
     expect(bundleNow()).toEqual(files);
   }
   function nothingNoted(before: PersistedBundleStrategyState, files: string[]) {
@@ -226,7 +228,7 @@ describe.skipIf(!PYTHON)('the first start over a bundle that never published by 
       if (host) await expect(host.looked()).rejects.toBeInstanceOf(HostLost);
       expect(readFileSync(`${lostAt()}.hit`, 'utf8')).toBe(point);
       // Whole or absent, never a part of it.
-      const { confirmedMain, ...rest } = stored().state;
+      const { confirmedMain, activeDna: _dna, ...rest } = stored().state;
       expect([rest, bundleNow()]).toEqual([before as never, files]);
       expect([undefined, at]).toContainEqual(confirmedMain as never);
       if (point === 'before-check' || point === 'before-save') expect(confirmedMain).toBeUndefined();
