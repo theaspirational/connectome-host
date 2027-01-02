@@ -2,7 +2,7 @@
   a server from it:** settings of such a server that the host dropped without a
   word now apply, from the file and from the recipe's entry, which wins:
   `disabledCapabilities`, `requestTimeoutMs`, `protocol`, `credentialRequired`,
-  `tokenTransport`, `scopes` and `autofetch`. `url`, `transport`, `token` and
+  `tokenTransport` and `autofetch`. `url`, `transport`, `token` and
   `access` now work in the file too; before, only the recipe's entry could set
   them. **Who needs to act:** whoever has one of these on such a server. Before
   the upgrade, look at each entry of the file that a recipe names, and at the
@@ -25,6 +25,11 @@
   - Each entry that the recipe names gets the checks of a recipe's own server.
     A setting of the wrong kind, a `null` included, stops the start with a line
     that names it. Correct it, or leave the key out.
+  - `scopes` is passed on too, but agent-framework doesn't enforce it: it says
+    so in the log, and it refuses a modern server that has a `whitelist` there.
+  - Code that imports `ServerFileEntry` or `LoadedServerConfig` from
+    `src/mcpl-config.ts`: `command` is now optional, since an entry can have a
+    `url` instead.
 
   One line at start now names each setting still ignored on such a server:
   `allowHostCommands` and `enabledCapabilities`, which only a server the recipe

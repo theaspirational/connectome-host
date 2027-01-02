@@ -160,7 +160,8 @@ const words: z.core.$ZodErrorMap = (issue) => {
  *   environment values went in. A message prints a string that names one as
  *   it is written there, such as `"prefix-${TOKEN}"`.
  * - `resolved`: a legacy snapshot, saved with its environment values in and
- *   no references. A message prints no string of it, only its kind.
+ *   no references. A message prints no string of it, only its kind, and no
+ *   number given as a `token`.
  */
 export type RecipeOrigin =
   | { readonly kind: 'literal' }
@@ -184,7 +185,7 @@ function printed(value: unknown, path: readonly PropertyKey[], origin: RecipeOri
   if (value === undefined) return 'nothing';
   if (Array.isArray(value)) return value.length === 0 ? 'an empty list' : 'a list';
   if (value !== null && typeof value === 'object') return 'an object';
-  if (typeof value !== 'string') return shown(value);
+  if (typeof value !== 'string') return origin.kind === 'resolved' && typeof value === 'number' && path.at(-1) === 'token' ? 'a number' : shown(value);
   if (origin.kind === 'resolved') return 'a string';
   if (origin.kind === 'authored') {
     const written = valueAt(origin.document, path);
@@ -2962,6 +2963,13 @@ export function unknownRecipeKeys(raw: unknown): string[] {
   return found;
 }
 
+/** unknownRecipeKeys for one server's entry, with paths that start in it. */
+export function unknownServerKeys(entry: unknown): string[] {
+  const found: string[] = [];
+  unknownIn(mcpServer, entry, '', found);
+  return found;
+}
+
 function checkRecipeStrategy(raw: unknown): void {
   const strategy = valueAt(raw, ['agent', 'strategy']);
   if (isPlainObject(strategy)) validateBuiltinStrategy(strategy);
@@ -3059,8 +3067,8 @@ export function parseToolLifecycle(value: unknown, where: string): RecipeToolLif
 
 /**
  * `value`, a server's settings from mcpl-servers.json, checked as a recipe's
- * own server is. A fault's message starts at `where` and prints no string
- * from the file, which can hold a token.
+ * own server is. A fault's message starts at `where` and prints no string or
+ * token from the file.
  */
 export function parseServerSettings(value: unknown, where: string): RecipeMcpServer {
   const result = mcpServer.safeParse(value, { error: words });

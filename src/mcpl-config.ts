@@ -3,7 +3,7 @@ import { serviceNameFault } from './modules/identity-module.js';
 import { resolve, dirname } from 'node:path';
 import { agentOverlayPath } from './update/agent-overlay-path.js';
 import { namesEnvReference, type RecipeMcpServer, type RecipeToolLifecycle } from './recipe.js';
-import { nearestKey, parseServerSettings } from './recipe-schema.js';
+import { parseServerSettings, unknownServerKeys } from './recipe-schema.js';
 import { parseHandWrittenJson } from './hand-written-json.js';
 import { resolveServerBinding, serverConfigProblems } from '@animalabs/agent-framework';
 import { isServerPresentation, SERVER_PRESENTATIONS_TEXT, type ServerPresentation } from './server-presentation.js';
@@ -149,7 +149,7 @@ const FILE_LAUNCH_FIELDS = ['command', 'args', 'env'] as const;
 /** What a server from mcpl-servers.json never gets, from the file or from the recipe's entry. */
 export const RECIPE_OWN_SERVER_FIELDS = ['allowHostCommands', 'enabledCapabilities'] as const;
 
-/** What the host itself reads nowhere: build tooling's. */
+/** Build tooling's, so the file's aren't passed on, and not named as ignored either. */
 export const BUILD_SERVER_FIELDS = ['source', 'sourceMeta', 'credentialFiles'] as const;
 
 /** The settings an mcpl-servers.json entry passes on: a recipe's entry may
@@ -188,12 +188,9 @@ export function ignoredServerSettings(
   for (const [id, recipeEntry] of Object.entries((recipe.mcpServers ?? {}) as Record<string, Record<string, unknown>>)) {
     const entry = Object.hasOwn(file, id) ? file[id] : undefined;
     if (!isEntry(entry)) continue;
-    const known = [...FILE_SERVER_FIELDS, ...BUILD_SERVER_FIELDS];
     const fileFields = [
-      ...Object.keys(entry).filter((key) => !known.includes(key) && !(key === 'id' && entry.id === id)).map((key) => {
-        const near = ['tokenCommand', ...RECIPE_OWN_SERVER_FIELDS].includes(key) ? null : nearestKey(key, FILE_SERVER_FIELDS);
-        return near ? `${key} (did you mean ${near}?)` : key;
-      }),
+      ...[...RECIPE_OWN_SERVER_FIELDS, 'tokenCommand'].filter(has(entry)),
+      ...unknownServerKeys(entry),
       ...unusedFileCredentials(entry, recipeEntry),
     ];
     const recipeFields = [...FILE_LAUNCH_FIELDS, ...RECIPE_OWN_SERVER_FIELDS].filter(has(recipeEntry));
@@ -256,9 +253,8 @@ export const DEFAULT_AGENT_OVERLAY_PATH = agentOverlayPath(process.cwd(), proces
  * unconditionally — no recipe opt-in needed) or a tombstone `{disabled: true}`
  * that suppresses a recipe/file server the agent unloaded.
  *
- * Unlike `ServerFileEntry`, `command` is optional here: an entry has a
- * `command` (stdio) or a `url` (WebSocket), or both with a `transport`
- * saying which, and tombstones have neither.
+ * An entry has a `command` (stdio) or a `url` (WebSocket), or both with a
+ * `transport` saying which, and tombstones have neither.
  */
 export interface AgentOverlayEntry extends Partial<ServerFileEntry> {
   /** WebSocket URL (WebSocket transport). */

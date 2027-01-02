@@ -72,6 +72,7 @@ describe('a server from mcpl-servers.json', () => {
       [{ requestTimeoutMs: -1 }, 'requestTimeoutMs must be a non-negative number (ms; 0 disables), got -1.'],
       [{ credentialRequired: 'true' }, 'credentialRequired must be true or false, got a string.'],
       [{ env: 'TOKEN=hunter2' }, 'env must be an object, got a string.'],
+      [{ token: 918273645 }, 'token must be a string, got a number.'],
     ];
     for (const [setting, fault] of faults) {
       expect(() => merged({ s: {} }, { s: { command: 'node', ...setting } })).toThrow(new Error(`mcpl-servers.json: mcplServers.s.${fault}`));
@@ -105,13 +106,13 @@ describe('a server from mcpl-servers.json', () => {
     const line = ignored(
       { a: { enabledCapabilities: ['channels'], env: { KEY: 'secret' } }, b: { command: 'other' }, own: { command: 'node', allowHostCommands: true }, fine: {} },
       {
-        a: { command: 'node', allowHostCommands: true, tokenCommand: ['mint', 'secret'], disabledCapabilites: ['contextHooks'] },
-        b: { command: 'node', id: 'b', credentialFiles: [], source: {} },
+        a: { command: 'node', allowHostCommands: true, tokenCommand: ['mint', 'secret'], disabledCapabilites: ['contextHooks'], autofetch: { maxByte: 1 } },
+        b: { command: 'node', credentialFiles: [], source: {} },
         fine: { command: 'node', requestTimeoutMs: 5 },
       },
     );
     expect(line).toBe('[mcpl] ignored settings of servers that mcpl-servers.json defines, '
-      + 'in mcpl-servers.json: "a" allowHostCommands, tokenCommand, disabledCapabilites (did you mean disabledCapabilities?). '
+      + 'in mcpl-servers.json: "a" allowHostCommands, tokenCommand, disabledCapabilites (did you mean disabledCapabilities?), autofetch.maxByte (did you mean autofetch.maxBytes?). '
       + 'And in the recipe: "a" env, enabledCapabilities; "b" command. README.md, "MCP servers", says what each file may set');
     expect(ignored({ fine: { requestTimeoutMs: 7 } }, { fine: { command: 'node' } })).toBeUndefined();
   });
