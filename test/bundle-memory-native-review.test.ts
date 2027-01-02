@@ -11246,7 +11246,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(() => resolve({ v1IdleReview: { maxPlanUpdates: 6 } })).toThrow('v1IdleReview requires v1AutoStart: true');
         expect(() => resolve({ ...base, v1IdleReview: { instructions: 7 } })).toThrow('v1IdleReview.instructions must be a string');
         expect(() => resolve({ ...base, v1IdleReview: { instructions: ' \n ' } })).toThrow('v1IdleReview.instructions must not be blank');
-        expect(() => resolve({ ...base, v1IdleReview: { instructions: 'x'.repeat(2001) } })).toThrow('v1IdleReview.instructions must be at most 2000 characters (got 2001)');
+        expect(() => resolve({ ...base, v1IdleReview: { instructions: 'x'.repeat(4001) } })).toThrow('v1IdleReview.instructions must be at most 4000 characters (got 4001)');
         expect(resolve({ ...base, v1IdleReview: { instructions: 'x'.repeat(2000) } }).v1IdleReview?.instructions).toHaveLength(2000);
         expect(() => resolve({ ...base, v1IdleReview: { instructions: 'a\u0007b' } })).toThrow('v1IdleReview.instructions must not contain control characters');
         // Never below the ordinary pass, never above the maximum, integers only.
@@ -13802,7 +13802,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(refusal(5)).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must be a string');
       expect(refusal(null)).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must be a string');
       expect(refusal('  \n ')).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must not be blank');
-      expect(refusal('SECRET-GUIDE ' + 'g'.repeat(2000))).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must be at most 2000 characters (got 2013)');
+      expect(refusal('SECRET-GUIDE ' + 'g'.repeat(4000))).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must be at most 4000 characters (got 4013)');
       expect(refusal('SECRET-GUIDE \u0007 bell')).toBe('bundle-memory nativeReview.v1TimelineHandoffInstructions must not contain control characters other than newline and tab');
       // Accepted without the timeline or without the handoff: it has no effect there (below).
       expect(resolve({ v1Handoff: true, v1TimelineHandoffInstructions: GUIDE }).v1TimelineHandoffInstructions).toBe(GUIDE);

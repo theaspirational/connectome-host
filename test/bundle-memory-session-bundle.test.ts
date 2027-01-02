@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { BundleStore } from '../extensions/bundle-memory/bundle-store.js';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
 import { guidePages } from '../extensions/bundle-memory/guides.js';
-import { makeSessionBundle, sessionBundlePath, sessionBundles } from '../extensions/bundle-memory/session-bundle.js';
+import { makeSessionBundle, sessionBundleRefusal, sessionBundlePath, sessionBundles } from '../extensions/bundle-memory/session-bundle.js';
 import { HAS_OKFY, doc, makeWorld } from './fixtures/publication-world.js';
 
 const page = (title: string, body: string) => `---\ntype: Memory\ntitle: ${title}\ndescription: Fictional.\n---\n${body}\n`;
@@ -167,6 +167,16 @@ describe('the bundle of a new session', () => {
     lived();
     makeSessionBundle(memory, store(), '1a2b3c4d');
     expect(committed(join(root, 'memory-1a2b3c4d'))).toEqual(['core/seed.md', 'dna/00-identity.md', 'meta/extraction-plan.md', 'meta/purpose.md']);
+  });
+
+  test('of an agent without DNA has none either, and opens as the one in use does', () => {
+    installed();
+    git('rm', '-r', '-q', 'dna');
+    commit('As a new agent is made now');
+    makeSessionBundle(memory, store(), '1a2b3c4d');
+    const made = join(root, 'memory-1a2b3c4d');
+    expect(committed(made).filter(path => path.startsWith('dna/'))).toEqual([]);
+    expect(sessionBundleRefusal(made, store())).toBeNull();
   });
 
   test('is not made, and leaves nothing, where the committed dna/ is not the pinned one or the folder is taken', () => {

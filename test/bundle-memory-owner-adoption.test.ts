@@ -148,6 +148,23 @@ beforeEach(async () => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe('ownerAdoption: an owner DNA/core edit at stop/start', () => {
+  test('the last file of the DNA may go, and a first one may come, each by the same exact grant', async () => {
+    rmSync(join(bundle, 'dna'), { recursive: true });
+    commit('no DNA');
+    const none = readDnaManifest(bundle).sha256;
+    await expect(start(pin0)).rejects.toThrow(/protected DNA is missing/);
+    await expect(start(none)).rejects.toThrow(/Incompatible stored generation or DNA binding/);
+    await start(none, { generation: 'gen.0', dna: { from: pin0, to: none } });
+    expect(stored()).toMatchObject({ dnaSha256: none, activeFiles: baseline.activeFiles });
+    await start(none);
+    mkdirSync(join(bundle, 'dna'));
+    write('dna/10-rules.md', '# Rules\nRule one.\n');
+    commit('DNA again');
+    await expect(start(none)).rejects.toThrow(/manifest mismatch/);
+    await start(pin0, { generation: 'gen.0', dna: { from: none, to: pin0 } });
+    expect(stored().dnaSha256).toBe(pin0);
+  });
+
   test('without authorization a mismatch is refused; with the exact grant it is adopted once and then inert', async () => {
     const before = history();
     write('dna/10-rules.md', '# Rules\nRule one.\nRule two (owner edit).\n');

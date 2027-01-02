@@ -51,13 +51,17 @@ Commit the synthetic baseline. Set the recipe's `dnaSha256` to the output of:
 bun extensions/bundle-memory/scripts/dna-digest.ts /absolute/canonical/bundle-root
 ```
 
-The manifest accepts a flat, nonempty `dna/` directory with names like
+The manifest accepts a flat `dna/` directory with names like
 `10-discipline.md` and `20-disclosure.md`. Each name starts with a unique
 two-digit ordinal and a lowercase ASCII kebab slug. Order is ascending
 filename byte order. Only unlinked, regular UTF-8 Markdown files with
 nonempty bodies are allowed. Extra entries, legacy `dna.md`, aliases,
 missing or unreadable files, and digest changes are refused. Do not
 normalize line endings or other bytes when copying a pinned seed.
+
+A bundle may also have no DNA: no `dna/`, or nothing in it. `dna-digest.ts`
+prints the digest of that, the same for every such bundle, and the recipe pins
+it like any other.
 
 The digest is SHA-256 of ASCII `connectome.bundle-memory.dna.manifest.v1`
 followed by a NUL byte, the entry count, then in order the path length,

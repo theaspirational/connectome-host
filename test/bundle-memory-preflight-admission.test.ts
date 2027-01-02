@@ -622,7 +622,7 @@ describe('bundle-memory preflight --admission-only: the Host admission on the Co
           const json = parsedCli(out);
           expect(json.checks.find(c => c.name === 'host-isolation')?.ok).toBe(true);
           expect(json.checks.find(c => c.name === 'okfy-launcher')?.ok).toBe(false);
-          expect(json.checks.find(c => c.name === 'dna-manifest')?.code).toBe('dna-manifest-unreadable');
+          expect(json.checks.find(c => c.name === 'dna-manifest')?.code).toBe('dna-mismatch');
         },
       },
     ];

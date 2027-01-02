@@ -66,6 +66,7 @@ function dnaBody(raw: string, path: string): string {
 }
 
 /** The operator helper and the Host use the same layout and versioned byte encoder.
+ * A bundle may have no DNA: with no dna/, or nothing in it, the manifest holds no file and has a digest of its own.
  * No metadata or line-ending normalization takes place before hashing. */
 export function readDnaManifest(bundlePath: string): DnaManifest {
   const root = resolve(bundlePath);
@@ -77,11 +78,10 @@ export function readDnaManifest(bundlePath: string): DnaManifest {
       throw new DnaLayoutError('layout', `Refusing legacy or ambiguous DNA entry ${JSON.stringify(name)}`);
   }
   const dir = join(root, 'dna');
-  const entry = lstatSync(dir);
-  if (entry.isSymbolicLink()) throw new DnaLayoutError('link', 'Refusing linked dna/ directory');
-  if (!entry.isDirectory()) throw new DnaLayoutError('layout', 'Expected a real dna/ directory');
-  const names = readdirSync(dir).sort(); // Canonical ASCII names: byte order, not locale.
-  if (!names.length) throw new DnaLayoutError('empty', 'Protected dna/ directory is empty');
+  const entry = lstatSync(dir, { throwIfNoEntry: false });
+  if (entry?.isSymbolicLink()) throw new DnaLayoutError('link', 'Refusing linked dna/ directory');
+  if (entry && !entry.isDirectory()) throw new DnaLayoutError('layout', 'Expected a real dna/ directory');
+  const names = entry ? readdirSync(dir).sort() : []; // Canonical ASCII names: byte order, not locale.
 
   const ordinals = new Set<string>();
   const sha = createHash('sha256').update(domain).update(u32(names.length));

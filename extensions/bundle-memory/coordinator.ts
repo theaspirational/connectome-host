@@ -263,9 +263,10 @@ export interface ReviewAssemblyScope {
 /**
  * The memory pack of the system text: the DNA under its heading (prompts.dnaPreamble), then the core files under
  * theirs (prompts.corePreamble, which a recipe may have name the generation, {tag}), each file under "## core/<path>.md".
+ * A bundle without DNA has no heading of it either: the pack then opens with corePreamble.
  */
 function renderPack(dna: string, tag: string, core: string, p: ReviewPrompts): string {
-  return renderPackDna(dna, p) + '\n' + p.text('corePreamble', { tag }) + '\n\n' + core;
+  return (dna ? renderPackDna(dna, p) + '\n' : '') + p.text('corePreamble', { tag }) + '\n\n' + core;
 }
 
 /** The system text of a request as it is handed to the adapter. */
@@ -275,9 +276,16 @@ function systemTextOf(raw: unknown): string {
   return typeof text === 'string' ? text : '';
 }
 
-/** How the pack opens: the DNA under its heading. A formatted request that does not open so carries no verified DNA. */
 function renderPackDna(dna: string, p: ReviewPrompts): string {
   return p.text('dnaPreamble') + '\n\n' + dna;
+}
+
+/**
+ * What every pack of this memory holds, whatever its generation: the DNA under its heading, or without DNA the text over the core,
+ * in the parts around the generation's tag. A formatted request that does not open with the first carries no verified pack.
+ */
+function packMarks(dna: string, p: ReviewPrompts): string[] {
+  return (dna ? [renderPackDna(dna, p)] : p.text('corePreamble', { tag: '\0' }).split('\0')).map(part => part.trim());
 }
 
 /** How an agent of the Host has the memory (BundleMemoryModule.packKindOf): as its owner, as a fork that reads the same pack, or not at all. */
@@ -881,7 +889,7 @@ export class BundleMemoryCoordinator {
       this.notify(
         `${this.config.dnaAlertKind}-clear`,
         targetAgent,
-        `Verified DNA loaded (${result.files.map(file => file.path).join(', ')}); DNA verification restored`,
+        `Verified DNA loaded (${result.files.map(file => file.path).join(', ') || 'none'}); DNA verification restored`,
         { sha256: result.sha256 },
       );
     }
@@ -993,7 +1001,7 @@ export class BundleMemoryCoordinator {
 
   private assertDna(raw: unknown): void {
     const dna = this.store.loadVerifiedDna();
-    if (!dna.ok || !systemTextOf(raw).includes(renderPackDna(dna.text, this.reviewPrompts).trim())) {
+    if (!dna.ok || !packMarks(dna.text, this.reviewPrompts).every(part => systemTextOf(raw).includes(part))) {
       throw new Error('Verified memory pack missing from the formatted request of a fork or of a summary');
     }
   }
@@ -1003,7 +1011,7 @@ export class BundleMemoryCoordinator {
     const dna = this.refreshAndVerifyDna();
     if (!dna.ok) throw new Error('Verified DNA unavailable');
     const expected = this.pack(); // diagnose an unavailable pack before inspecting the request
-    if (!text.trimStart().startsWith(renderPackDna(dna.text, this.reviewPrompts).trim())) {
+    if (!text.trimStart().startsWith(packMarks(dna.text, this.reviewPrompts)[0]!)) {
       if (!this.formattedDnaAlertActive) {
         this.formattedDnaAlertActive = true;
         this.notify('bundle-request-dna-missing', this.agentName, 'Refusing inference: verified DNA missing from formatted request');

@@ -998,7 +998,7 @@ const READ_BEFORE_WRITE_KEYS = new Set([
 ]);
 
 /** Upper bound on recipe Review guidance, in UTF-16 code units after trimming. */
-export const MAX_REVIEW_INSTRUCTIONS_CHARS = 2000;
+export const MAX_REVIEW_INSTRUCTIONS_CHARS = 4000;
 
 /**
  * Validates optional recipe Review guidance. Errors never echo the supplied

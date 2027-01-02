@@ -66,7 +66,7 @@ describe('bundle-memory reviewInstructions — configuration', () => {
     expect(resolveBundleMemoryConfig({ ...rbw, reviewInstructions: `  ${GUIDANCE}\n` }).reviewInstructions).toBe(GUIDANCE);
     const atLimit = 'x'.repeat(MAX_REVIEW_INSTRUCTIONS_CHARS);
     expect(resolveBundleMemoryConfig({ ...rbw, reviewInstructions: atLimit }).reviewInstructions).toBe(atLimit);
-    expect(MAX_REVIEW_INSTRUCTIONS_CHARS).toBe(2000);
+    expect(MAX_REVIEW_INSTRUCTIONS_CHARS).toBe(4000);
   });
 
   test('refuses wrong types, blank, oversize and control characters without echoing content', () => {
@@ -80,7 +80,7 @@ describe('bundle-memory reviewInstructions — configuration', () => {
       [{ preset: 'default' }, /must be a string/],
       ['', /must not be blank/],
       [' \n\t ', /must not be blank/],
-      [`${CANARY}${'y'.repeat(MAX_REVIEW_INSTRUCTIONS_CHARS)}`, /at most 2000 characters/],
+      [`${CANARY}${'y'.repeat(MAX_REVIEW_INSTRUCTIONS_CHARS)}`, /at most 4000 characters/],
       [`${CANARY}\u0000tail`, /control characters/],
       [`${CANARY}\u001b[31m`, /control characters/],
     ];

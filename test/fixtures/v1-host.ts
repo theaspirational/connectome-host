@@ -1,7 +1,7 @@
 // A small Host of the v1 window for the Bundle Memory tests: the real agent-framework, Chronicle and strategy,
 // a scripted provider and an in-memory Review client. No network, provider or credentials.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent, type TraceEvent } from '@animalabs/agent-framework';
 import {
@@ -129,6 +129,10 @@ function fakeReviewMemory() {
 }
 
 export interface V1HostOptions {
+  /** The bundle has no DNA, as that of a new agent. */
+  noDna?: boolean;
+  /** Texts of the recipe in place of the Host's own. */
+  prompts?: Record<string, unknown>;
   now?: () => number;
   contextBudgetTokens?: number;
   /** The longest reply; replyFor of the limit unless set. */
@@ -163,7 +167,8 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const bundlePath = join(dir, 'bundle');
   if (!existsSync(bundlePath)) {
     for (const sub of ['dna', 'core', 'notes']) mkdirSync(join(bundlePath, sub), { recursive: true });
-    writeFileSync(join(bundlePath, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
+    if (opts.noDna) rmdirSync(join(bundlePath, 'dna'));
+    else writeFileSync(join(bundlePath, 'dna/10-fixture.md'), 'Synthetic DNA.\n');
     writeFileSync(join(bundlePath, 'core/standing.md'),
       '---\ntype: Memory\ntitle: Standing context\ndescription: Synthetic core.\n---\nSynthetic core: a fictional test team.\n');
   }
@@ -172,6 +177,7 @@ export async function v1Host(opts: V1HostOptions = {}) {
   const { v1EarlyStartPercent: _percent, reviewCeilingTokens: _ceiling, ...byLimits } = V1_BACKGROUND;
   const config = {
     bundlePath, dnaSha256: readDnaManifest(bundlePath).sha256, readBeforeWrite: { enabled: true },
+    ...(opts.prompts && { prompts: opts.prompts }),
     nativeReview: { enabled: true, ...(limited ? byLimits : V1_BACKGROUND), ...(opts.nativeReview ?? {}) },
   };
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig(config));

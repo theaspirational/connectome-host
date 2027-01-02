@@ -47,9 +47,9 @@ function privateMainRoundOpenerOf(fw: AgentFramework, agentName: string): { open
  * `core/` into the effective system prompt via `gatherContext()`.
  *
  * Ordering invariant:
- *   1. The verified `dna/` bodies are injected FIRST, in manifest order.
+ *   1. The verified `dna/` bodies are injected FIRST, in manifest order, where the bundle has any.
  *      The recipe contributes no `systemPrompt` text.
- *   2. Active `gen.N` `core/` is injected AFTER DNA.
+ *   2. Active `gen.N` `core/` is injected AFTER DNA, under the text that the recipe or the Host has for it (prompts.corePreamble).
  *
  * Fail-closed invariant:
  *   If verified DNA cannot be loaded, this module notifies the configured

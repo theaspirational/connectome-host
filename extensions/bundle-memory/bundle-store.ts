@@ -238,6 +238,10 @@ export class BundleStore {
   loadVerifiedDna(): DnaVerificationResult {
     try {
       const manifest = readDnaManifest(this.rootPath);
+      if (manifest.sha256 !== this.dnaSha256 && !manifest.files.length) {
+        const code = existsSync(join(this.rootPath, 'dna')) ? 'empty' : 'missing';
+        return { ok: false, code, reason: `protected DNA is ${code}, and the recipe pins ${this.dnaSha256}` };
+      }
       if (manifest.sha256 !== this.dnaSha256) {
         return {
           ok: false,

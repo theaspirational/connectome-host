@@ -204,7 +204,7 @@ export function makeWorld() {
   });
 
   return {
-    root, bundle, env, faultFile, scratch, git, read, tip, write, seed, startHost, review, client, propose, holdLock, state,
+    root, bundle, recipe, env, faultFile, scratch, git, read, tip, write, seed, startHost, review, client, propose, holdLock, state,
     epoch: () => JSON.parse(git('cat-file', 'blob', 'refs/okfy/epoch')) as { attempt: string; epoch: string; outcome: string; commit: string | null },
     exists: (rel: string) => existsSync(join(bundle, rel)),
     append: (rel: string, text: string) => appendFileSync(join(bundle, rel), text),
