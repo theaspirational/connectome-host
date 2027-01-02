@@ -1559,6 +1559,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.coordinator.branchMemory = { refusal: to => this.branchMoveRefusal(to), told: () => this.branchMoveTold() };
       this.coordinator.ledgerBeforeWrite = () => this.ledgerBeforeWrite();
       this.coordinator.takeCommitted = () => { if (!this.storageFault && this.store && this.onBranch()) this.adoptCommitted(true); };
+      this.coordinator.noteCommittedDna = () => this.noteCommittedDna();
       // The stop of a plan that the branch before has on record stays with it, and stands again there. What of it OKFy may still
       // publish is an attempt, which stops the writes of every branch until it is settled.
       const standing = this.coordinator.getUnreconciledWrite();
@@ -1593,6 +1594,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.branchMemory = null;
     this.coordinator.ledgerBeforeWrite = null;
     this.coordinator.takeCommitted = null;
+    this.coordinator.noteCommittedDna = null;
     this.memoryBranches = null;
     this.resetV1Memory();
     this.detached = true;
@@ -6870,6 +6872,24 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.notice('bundle-core-commit-adopted',
       `The core committed at ${head} ${operation !== null && this.coordinator.publications?.announcedAt(operation) != null
         ? 'by a Review whose credit this conversation does not have yet' : 'by somebody else'} is taken as ${next.tag}; it is in use from ${opening ? 'this' : 'the next'} window on`);
+  }
+
+  /**
+   * gitPublication, as the Host stops: a commit made since the last look, or while a window is about to move, is in the state's
+   * `dnaSha256`, which an earlier Host that is started next on this store compares with the files (going-back.ts). What this Host
+   * has in use, and what waits, stay as they are, and its next start goes by those.
+   */
+  private noteCommittedDna(): void {
+    if (this.storageFault || !this.store || !this.onBranch()) return;
+    const { activeDna, pendingGeneration: pending, reviewWriteJournal } = this.state;
+    if (!activeDna || reviewWriteJournal) return;
+    try {
+      const { dna } = committedDna(this.coordinator.store, this.coordinator.store.gitHead(), this.dnaRoom(), pending?.dna ?? activeDna);
+      if (dna === null || dna.sha256 === this.state.dnaSha256) return;
+      this.state = { ...this.state, dnaSha256: dna.sha256 };
+      this.persistState();
+      this.store.sync();
+    } catch { /* a stop waits for nothing: the earlier Host then says what it found */ }
   }
 
   /** What was last told of a DNA that is not taken, and of one that is not committed, so that no look says the same again. */

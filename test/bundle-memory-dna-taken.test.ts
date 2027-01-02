@@ -273,8 +273,10 @@ test('the way back to a Host that pins the DNA: its recipe gets the digest that 
   const draft = recipe();
   expect(() => goingBack(draft, data)).toThrow('dna/20-more.md is not committed');
   expect(pin(draft)).toBe(NONE);
+  const inUse = h.strategy.getState().activeDna;
   commit();
-  await h.look();
+  h.coordinator.noteCommittedDna!();                         // as the module's stop does: no look was made since the commit
+  expect(h.strategy.getState()).toMatchObject({ dnaSha256: readDnaManifest(w.bundle).sha256, activeDna: inUse, pendingGeneration: null });
   await h.stop();
   const ready = recipe();
   expect(goingBack(ready, data)).toBe(true);

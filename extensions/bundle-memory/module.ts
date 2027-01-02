@@ -456,6 +456,7 @@ export class BundleMemoryModule implements Module {
   async stop(): Promise<void> {
     this.reminders?.stop();
     this.reminders = undefined;
+    this.coordinator.noteCommittedDna?.();
     this.coordinator.setStopped(true);
     this.coordinator.reviewOpener = undefined;
     this.ctx = null;

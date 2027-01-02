@@ -2,7 +2,7 @@
  * The agent goes back to a release whose recipe pins the DNA (gitPublication before a change of the DNA was taken up by itself).
  * That Host starts only where the pin, the files of dna/ and the digest in the memory state are one and the same, and the DNA may
  * have changed since. So the recipe of that release gets the digest of the files as they are now; the memory state has it
- * already, since a running Host notes the newest committed DNA each time it looks, and as it stops.
+ * already, since a running Host notes the newest committed DNA each time it looks, and as it stops (noteCommittedDna).
  *
  * Called by the launcher of the release that the agent goes back from (src/update/launcher.ts, readyToGoBack), once it is settled
  * which data the older one starts on.

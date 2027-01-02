@@ -367,6 +367,8 @@ export class BundleMemoryCoordinator {
   private readonly dnaTexts = new Map<string, string>();
   /** gitPublication, as a window is about to open: takes up what was committed since the last look (bound by the strategy). */
   takeCommitted: (() => void) | null = null;
+  /** gitPublication, as the Host stops: notes the digest of the newest committed DNA (bound by the strategy). */
+  noteCommittedDna: (() => void) | null = null;
   /** What was to be said before a sink was bound. */
   private early: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
   private gatheredPending: PendingGeneration | null = null;
