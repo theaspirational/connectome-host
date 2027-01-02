@@ -94,6 +94,9 @@ describe('register: the hooks that replaced the host\'s bundle-memory code', () 
       'bundle-native-review-finished',
       'bundle-native-review-failed',
       'bundle-native-review-evidence-incomplete',
+      'bundle-dna-taken',
+      'bundle-dna-unusable',
+      'bundle-dna-uncommitted',
     ]);
   });
 

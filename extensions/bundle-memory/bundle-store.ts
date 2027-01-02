@@ -17,7 +17,7 @@ import { isUtf8 } from 'node:buffer';
 import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { digest, SHA256_RE } from './digests.js';
 import { REVIEW_ACTOR } from './write-origin.js';
-import { DnaLayoutError, readDnaManifest } from './dna-manifest.js';
+import { DnaLayoutError, readDnaFiles, readDnaManifest, type DnaFileBytes } from './dna-manifest.js';
 import { frontmatterEnd } from './timeline-file.js';
 import type {
   CoreSnapshot,
@@ -228,14 +228,17 @@ export class BundleStore {
   /** The bundle's writable directories: always core/ and notes/. */
   readonly coreRelDir = 'core';
   readonly notesRelDir = 'notes';
-  readonly dnaSha256: string;
+  /** The recipe's pin of the DNA, or undefined under gitPublication: the DNA is then what the bundle has committed (dna-in-use.ts). */
+  readonly dnaSha256: string | undefined;
 
   constructor(config: Pick<ResolvedBundleMemoryConfig, 'bundlePath' | 'dnaSha256'>) {
     this.rootPath = resolve(config.bundlePath);
     this.dnaSha256 = config.dnaSha256;
   }
 
+  /** The DNA on disk against the recipe's pin. Not asked under gitPublication. */
   loadVerifiedDna(): DnaVerificationResult {
+    if (this.dnaSha256 === undefined) throw new Error('the recipe pins no DNA');
     try {
       const manifest = readDnaManifest(this.rootPath);
       if (manifest.sha256 !== this.dnaSha256 && !manifest.files.length) {
@@ -257,9 +260,59 @@ export class BundleStore {
     }
   }
 
+  /** The DNA text whose copies are no part of the core, or undefined. */
+  copiesLeftOut(dnaText: string | undefined): string | undefined {
+    return this.dnaSha256 === undefined ? undefined : dnaText?.trim();
+  }
+
+  /** The files on disk in dna/, as they are. Throws on what is no file of a DNA. */
+  diskDnaFiles(): DnaFileBytes[] {
+    return readDnaFiles(this.rootPath);
+  }
+
+  /**
+   * What the tree of `commit` holds in dna/ (`bytes` null: no regular file), names with a dot in front left out as in the
+   * core, and the names at its top.
+   */
+  committedDnaEntries(commit: string): { entries: Array<{ path: string; bytes: Buffer | null }>; top: string[] } {
+    if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
+    const list = (...args: string[]) => this.git(['ls-tree', '-z', '--full-tree', ...args]).toString('utf8').split('\0').filter(Boolean);
+    const rows = new Set([...list('-r', commit, '--', 'dna/'), ...list(commit, '--', 'dna').filter(row => !/^040000 tree /.test(row))]);
+    return {
+      entries: [...rows].flatMap(row => {
+        const [, mode, id, path] = /^(\d+) \w+ ([0-9a-f]+)\t([^]+)$/.exec(row) ?? [];
+        if (!path || path.split('/').some(part => part.startsWith('.'))) return [];
+        return [{ path, bytes: mode === '100644' || mode === '100755' ? this.git(['cat-file', 'blob', id!]) : null }];
+      }),
+      top: list('--name-only', commit),
+    };
+  }
+
+  /** What the top of `commit`'s tree has as the core and as the DNA, by Git's names of their contents: two commits with the same have the same. */
+  committedTrees(commit: string): { core: string; dna: string } {
+    if (!COMMIT_RE.test(commit)) throw new Error('Expected a full commit ID');
+    const rows = this.git(['ls-tree', '-z', '--full-tree', commit]).toString('utf8').split('\0');
+    const name = (row: string) => row.slice(row.indexOf('\t') + 1);
+    return { core: rows.filter(row => name(row) === 'core').join(), dna: rows.filter(row => /^dna/i.test(name(row).normalize('NFKC'))).join() };
+  }
+
+  /** The commits up to `to` that changed dna/, newest first: those after `from` where it is in that history, otherwise the last one. */
+  dnaCommits(from: string | null, to: string): Array<{ commit: string; author: string }> {
+    const read = (...range: string[]) => {
+      const { status, stdout } = this.gitAnswer(['log', '--no-show-signature', '--format=%H%x00%an', ...range, '--', 'dna/']);
+      return status !== 0 ? [] : stdout.toString('utf8').split('\n').filter(Boolean).map(line => {
+        const [commit = '', author = ''] = line.split('\0');
+        return { commit, author: author.replace(/[\p{C}`]/gu, ' ').trim().slice(0, 80) };
+      });
+    };
+    const since = from !== null && this.gitAnswer(['merge-base', '--is-ancestor', from, to]).status === 0 ? read(`${from}..${to}`) : [];
+    return since.length > 0 ? since : read('-1', to);
+  }
+
   /**
    * Load the current `core/` hierarchy deterministically.
-   * Omit accidental copies of the full verified DNA text from the core pack.
+   * Omit accidental copies of the full verified DNA text from the core pack (not under gitPublication, whose DNA changes
+   * without the core: a page of the core must not come and go with it).
    */
   loadCoreSnapshot(verifiedDnaText?: string): CoreSnapshot {
     if (!existsSync(this.rootPath)) {
@@ -272,7 +325,7 @@ export class BundleStore {
     }
     const collected = collectFilesSorted(rootReal, coreAbs);
     const files: Array<{ relativePath: string; content: string }> = [];
-    const normalizedDna = verifiedDnaText?.trim();
+    const normalizedDna = this.copiesLeftOut(verifiedDnaText);
 
     for (const f of collected) {
       const content = coreFileText(f.relativePath, readFileSync(f.absPath), normalizedDna);
@@ -522,7 +575,7 @@ export class BundleStore {
    */
   coreSnapshotOfFiles(files: readonly CoreFileBytes[], verifiedDnaText?: string): CoreSnapshot {
     const dir = normalizeRelativePath(this.coreRelDir).replace(/\/+$/, '');
-    const normalizedDna = verifiedDnaText?.trim();
+    const normalizedDna = this.copiesLeftOut(verifiedDnaText);
     const kept: Array<{ relativePath: string; content: string }> = [];
     for (const f of files) {
       if (!f.relativePath.startsWith(`${dir}/`)) throw new Error(`Not a core file: ${f.relativePath}`);

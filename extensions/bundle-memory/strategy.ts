@@ -17,7 +17,11 @@ import {
   type TokenBudget,
 } from '@animalabs/context-manager';
 import { isDeepStrictEqual } from 'node:util';
-import { inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './bundle-store.js';
+import { BundleGitError, inventoryDifference, MEMORY_LEDGER, orderCoreFiles, snapshot } from './bundle-store.js';
+import {
+  committedDna, DNA_TAKEN_KIND, DNA_UNCOMMITTED_KIND, DNA_UNUSABLE_KIND, diskDna, dnaDraft, dnaTaken, dnaTakenText, NO_DNA, validDnaInUse, verifiedDna,
+  type CommittedDna, type DnaTaken,
+} from './dna-in-use.js';
 import type { InitialBaselineResult, InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
 import {
@@ -46,6 +50,7 @@ import {
 import type {
   BundleGenerationRecord,
   CoreSnapshot,
+  DnaInUse,
   DnaVerificationResult,
   OwnerAdoptionRecord,
   PendingGeneration,
@@ -1016,7 +1021,7 @@ export function storedStateFault(raw: PersistedBundleStrategyState, currentSeque
  *   timeline entry is still open by that; one with no account is retried only as the bundle's history allows (gap-retry.ts).
  * - v1Timeline: goes on at the timeline's own length (`timelineLength`); entries still owed to it are lost.
  * - pendingGeneration, with `committed` (gitPublication) alone: the core committed on top of the active one is taken again
- *   at the next look (adoptCommittedCore).
+ *   at the next look (adoptCommitted), and so is a DNA.
  * - v1Pressure, v1WindowMove and the rest: none. A window over its room begins an episode anew, a move that is owed no
  *   more is made at the next one, a version not noted yet is validated afresh.
  */
@@ -1058,7 +1063,7 @@ const handledThrough = (state: PersistedBundleStrategyState): Sequence =>
 function validPendingGeneration(pending: PendingGeneration | null, state: PersistedBundleStrategyState): boolean {
   return pending === null || (!!pending && pending.gen === state.activeGeneration.gen + 1 &&
     pending.tag === `gen.${pending.gen}` && Array.isArray(pending.provenance) &&
-    Number.isSafeInteger(pending.reviewedThroughSequence) &&
+    Number.isSafeInteger(pending.reviewedThroughSequence) && (pending.dna === undefined || validDnaInUse(pending.dna)) &&
     // Equal only for core effects staged without credit (an explicit
     // reconciliation or an owner adoption), which never advance the frontier.
     pending.reviewedThroughSequence >= state.activeGeneration.reviewedThroughSequence &&
@@ -1071,7 +1076,7 @@ function validConfirmedMain(value: unknown): boolean {
     [value.commit, value.tree].every(id => typeof id === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id));
 }
 
-function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStrategyState {
+function defaultState(core: CoreSnapshot, dnaSha256: string, dna: DnaInUse | null = null): PersistedBundleStrategyState {
   const gen0: BundleGenerationRecord = {
     gen: 0,
     tag: 'gen.0',
@@ -1084,6 +1089,7 @@ function defaultState(core: CoreSnapshot, dnaSha256: string): PersistedBundleStr
   return {
     version: 3,
     dnaSha256,
+    ...(dna ? { activeDna: { ...dna, generation: gen0.tag } } : {}),
     activeFiles: core.files,
     anchor: 0,
     reviewedThroughSequence: 0,
@@ -1452,8 +1458,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.lastActivityAt = this.now();
     this.stateId = memoryStateId(ctx.namespace);
     this.storageFault = true;
-    const dna = this.coordinator.refreshAndVerifyDna();
-    if (!dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
+    // gitPublication: loadState says what the DNA is, and no fault of the files stops a start.
+    const dna = this.config.gitPublication ? null : this.coordinator.refreshAndVerifyDna();
+    if (dna && !dna.ok) throw new DnaUnavailableError(dna.code, dna.reason);
     if (this.config.nativeReview.v1TimelineFiles || this.config.facts) {
       let declared: string[] | null;
       try {
@@ -1551,6 +1558,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.coordinator.releasePublications = () => this.releasePublications();
       this.coordinator.branchMemory = { refusal: to => this.branchMoveRefusal(to), told: () => this.branchMoveTold() };
       this.coordinator.ledgerBeforeWrite = () => this.ledgerBeforeWrite();
+      this.coordinator.takeCommitted = () => { if (!this.storageFault && this.store && this.onBranch()) this.adoptCommitted(true); };
       // The stop of a plan that the branch before has on record stays with it, and stands again there. What of it OKFy may still
       // publish is an attempt, which stops the writes of every branch until it is settled.
       const standing = this.coordinator.getUnreconciledWrite();
@@ -1584,6 +1592,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.releasePublications = null;
     this.coordinator.branchMemory = null;
     this.coordinator.ledgerBeforeWrite = null;
+    this.coordinator.takeCommitted = null;
     this.memoryBranches = null;
     this.resetV1Memory();
     this.detached = true;
@@ -6174,7 +6183,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     if (binding.agentName !== this.coordinator.getAgentName() ||
         binding.bundleDnaSha256 !== this.state.dnaSha256 ||
-        binding.bundleDnaSha256 !== this.coordinator.store.dnaSha256) {
+        (this.coordinator.store.dnaSha256 !== undefined && binding.bundleDnaSha256 !== this.coordinator.store.dnaSha256)) {
       return blocked('binding-mismatch');
     }
     const stored: unknown = this.state.reviewWriteJournal;
@@ -6329,7 +6338,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       }
       const core = this.coordinator.loadDiskCore(dna.text);
       const coreCommitted = core.files.every(f => store.committedFileDigest(head, f.relativePath) === sha256Text(f.content));
-      const dnaText = dna.text.trim();
+      const dnaText = store.copiesLeftOut(dna.text);
       const beforeFiles = core.files.filter(f => !beforeImages.has(f.relativePath));
       for (const [relativePath, content] of beforeImages) {
         // As the disk reader does: a file that did not exist, or a copy of the DNA, is not part of the core.
@@ -6437,6 +6446,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         reviewedThroughSequence: this.state.reviewedThroughSequence,
         createdAt: Date.now(),
         provenance: [...(this.state.pendingGeneration?.provenance ?? [])],
+        ...(this.state.pendingGeneration?.dna ? { dna: this.state.pendingGeneration.dna } : {}),
       };
     }
 
@@ -6797,38 +6807,56 @@ export class BundleMemoryStrategy implements ContextStrategy {
   }
 
   /**
-   * gitPublication, with nothing outstanding: a core that somebody else committed (a person, another Host), or that an older
-   * copy of the bundle has, is the next generation, and waits for the next window as a Review's does. The files must be as
-   * committed; a draft is not taken. No credit, and no byte of the bundle changes.
+   * gitPublication, with nothing outstanding: a core or a DNA that somebody else committed (a person, another Host), or that
+   * an older copy of the bundle has, comes with the next generation, and waits for the next window as a Review's does. The
+   * last commit says what they are; a draft beside it is not taken. No credit, and no byte of the bundle changes.
+   * `opening`: the pack of the window that opens now is about to be gathered (BundleMemoryCoordinator.gatherPack).
    */
-  private adoptCommittedCore(): void {
-    const { pendingGeneration: pending, activeGeneration: active } = this.state;
-    // Not while a window is about to open with what is pending now. A held turn whose Review is still to run waits for
-    // nothing here: without this core that Review could not start, and its window would move past as a gap.
-    if (this.state.reviewWriteJournal || this.state.v1Pressure?.moveThrough !== undefined || this.state.v1WindowMove ||
-        this.config.ownerAdoption) return;
+  private adoptCommitted(opening = false): void {
+    const { pendingGeneration: pending, activeGeneration: active, activeDna } = this.state;
+    if (this.state.reviewWriteJournal || !activeDna) return;
+    // Not while a window is about to open with what is pending now: a turn may have its pack already. A held turn whose Review is
+    // still to run waits for nothing here: without this core that Review could not start, and its window would move past as a gap.
+    if (!opening && (this.state.v1Pressure?.moveThrough !== undefined || this.state.v1WindowMove)) return;
     const store = this.coordinator.store;
-    const dna = this.coordinator.refreshAndVerifyDna();
-    if (!dna.ok) return;
-    let core: CoreSnapshot;
     let head: string;
+    let trees: { core: string; dna: string };
     try {
-      core = store.loadCoreSnapshot(dna.text);
-      if (core.sha256 === (pending ?? active).coreSha256) return;
       head = store.gitHead();
-      if (store.coreSnapshotOfFiles(store.committedCoreFiles(head), dna.text).sha256 !== core.sha256) return;
+      trees = store.committedTrees(head);
     } catch {
       return; // unreadable now: the next look
     }
+    const dna = this.committedDna(head, trees.dna, pending?.dna ?? activeDna, opening);
+    const confirmed = (pending ?? active).coreSha256;
+    if (this.coreSeen?.tree !== trees.core) {
+      let sha256: string | null = null;
+      try {
+        sha256 = store.coreSnapshotOfFiles(store.committedCoreFiles(head)).sha256;
+      } catch (err) { // the core stays, and the look before a Review says so
+        if (err instanceof BundleGitError) return;
+      }
+      this.coreSeen = { tree: trees.core, sha256 };
+    }
+    const atHead = this.coreSeen.sha256;
+    // An owner's adoption in the recipe says which core it is.
+    const core = atHead !== null && atHead !== confirmed && !this.config.ownerAdoption ? atHead : null;
+    if (dna === null && core === null) return;
     const prev = this.state;
+    const coreSha256 = core ?? confirmed;
+    // A DNA that was taken back before its window opened leaves nothing to come into use.
+    const nextDna = dna === null ? pending?.dna : dna.sha256 === activeDna.sha256 ? undefined : dna;
     const next: PendingGeneration = {
       ...((pending ?? active).sharedNote ? { sharedNote: (pending ?? active).sharedNote } : {}),
-      gen: active.gen + 1, tag: `gen.${active.gen + 1}`, gitCommit: head, coreSha256: core.sha256,
+      gen: active.gen + 1, tag: `gen.${active.gen + 1}`,
+      gitCommit: atHead === coreSha256 ? head : (pending ?? active).gitCommit ?? head, coreSha256,
       reviewedThroughSequence: prev.reviewedThroughSequence, createdAt: this.now(),
-      provenance: [...(pending?.provenance ?? []), { sourceType: 'external', id: `core-commit:${head}` }],
+      provenance: [...(pending?.provenance ?? []), ...(core !== null ? [{ sourceType: 'external' as const, id: `core-commit:${head}` }] : []),
+        ...(dna !== null ? [{ sourceType: 'external' as const, id: `dna-commit:${head}` }] : [])],
+      ...(nextDna ? { dna: nextDna } : {}),
     };
     try {
-      this.state = { ...prev, pendingGeneration: next };
+      this.state = { ...prev, dnaSha256: (nextDna ?? activeDna).sha256, pendingGeneration: next };
       this.persistState();
       this.store!.sync();
     } catch (err) {
@@ -6837,10 +6865,98 @@ export class BundleMemoryStrategy implements ContextStrategy {
       return;
     }
     this.coordinator.setPendingGeneration(next);
+    if (core === null) return;
     const operation = store.coreOperation(head);
     this.coordinator.notice('bundle-core-commit-adopted',
       `The core committed at ${head} ${operation !== null && this.coordinator.publications?.announcedAt(operation) != null
-        ? 'by a Review whose credit this conversation does not have yet' : 'by somebody else'} is taken as ${next.tag}; it is in use from the next window on`);
+        ? 'by a Review whose credit this conversation does not have yet' : 'by somebody else'} is taken as ${next.tag}; it is in use from ${opening ? 'this' : 'the next'} window on`);
+  }
+
+  /** What was last told of a DNA that is not taken, and of one that is not committed, so that no look says the same again. */
+  private dnaFaultTold: string | null = null;
+  private dnaDraftTold: string | null = null;
+
+  /** The agent's context limit, which says how large a DNA may be. */
+  private dnaRoom(): number | null {
+    return this.coordinator.getConfiguredContextLimitTokens() ?? this.coordinator.recipeContextTokens ?? null;
+  }
+
+  /** What the last look read of a commit's core and DNA, by their trees: a look mostly finds the same ones. */
+  private coreSeen: { tree: string; sha256: string | null } | null = null;
+  private dnaSeen: { tree: string; known: string; room: number | null; found: CommittedDna } | null = null;
+
+  /** The DNA committed at `head` where it is another one than `known` and can be used. Where it can't, the last good one stays and its person is told. */
+  private committedDna(head: string, tree: string, known: DnaInUse, opening: boolean): DnaInUse | null {
+    const store = this.coordinator.store;
+    const room = this.dnaRoom();
+    if (this.dnaSeen?.tree !== tree || this.dnaSeen.known !== known.sha256 || this.dnaSeen.room !== room) {
+      try {
+        this.dnaSeen = { tree, known: known.sha256, room, found: committedDna(store, head, room, known) };
+      } catch {
+        return null; // unreadable now: the next look
+      }
+    }
+    const { found } = this.dnaSeen;
+    if (!opening) this.tellDnaDraft(found);
+    const faults = found.faults.length > 0 ? found.faults.slice(0, 5).join('; ') : null;
+    if (faults !== this.dnaFaultTold) {
+      this.dnaFaultTold = faults;
+      if (faults === null) this.coordinator.notice(`${DNA_UNUSABLE_KIND}-clear`, 'The committed DNA can be used again');
+      else this.coordinator.tell(DNA_UNUSABLE_KIND, `The DNA committed at ${head.slice(0, 12)} is not taken: ${faults}. The agent goes on with the DNA ` +
+        'that it has. Correct the file and commit it, and the next window takes it', { commit: head, faults: found.faults.slice(0, 5) });
+    }
+    return found.dna !== null && found.dna.sha256 !== known.sha256 ? found.dna : null;
+  }
+
+  /** Says once that dna/ has changes nobody committed: they are in no window. */
+  private tellDnaDraft(found: CommittedDna): void {
+    let draft: string | null;
+    try {
+      draft = dnaDraft(this.coordinator.store, found);
+    } catch {
+      draft = null; // a link, in the commit (told as its fault) or beside it
+    }
+    if (draft === this.dnaDraftTold) return;
+    this.dnaDraftTold = draft;
+    if (draft === null) this.coordinator.notice(`${DNA_UNCOMMITTED_KIND}-clear`, 'The DNA on disk is the committed one');
+    else this.coordinator.notice(DNA_UNCOMMITTED_KIND, `The DNA on disk is not the committed one (${draft}). The agent does not read it until it is committed; ` +
+      'then the next window takes it', { file: draft });
+  }
+
+  /**
+   * gitPublication: the DNA that the window of the stored state runs with. A first start, and a state that an earlier Host
+   * wrote, have none on record: then it is the committed one, or that on disk where that is the one the state is bound to.
+   */
+  private windowDna(stored: PersistedBundleStrategyState | null | undefined): DnaInUse {
+    const own = stored?.activeDna;
+    if (own !== undefined && validDnaInUse(own) && own.generation === stored?.activeGeneration?.tag) {
+      const { generation: _generation, ...dna } = own;
+      return dna;
+    }
+    const bound = typeof stored?.dnaSha256 === 'string' ? stored.dnaSha256 : null;
+    if (bound === NO_DNA.sha256) return NO_DNA;
+    const store = this.coordinator.store;
+    let found: CommittedDna | null = null;
+    let head = '';
+    try {
+      head = store.gitHead();
+      const whole = bound === null ? null : committedDna(store, head, null, null).dna;
+      if (whole?.sha256 === bound) return whole;
+      found = committedDna(store, head, this.dnaRoom(), null);
+    } catch { /* as if nothing were committed */ }
+    const disk = bound === null && found !== null ? null : diskDna(store);
+    if (disk !== null && (bound === null || disk.sha256 === bound)) return disk;
+    const dna = found?.dna ?? found?.usable ?? NO_DNA;
+    if (found === null) {
+      this.coordinator.tell(DNA_UNUSABLE_KIND, 'The DNA can\'t be read from the last commit of the memory. The agent goes on without it, and the next window takes it');
+    } else if (found.dna === null) {
+      this.dnaFaultTold = found.faults.slice(0, 5).join('; ');
+      this.coordinator.tell(DNA_UNUSABLE_KIND, `Of the DNA committed at ${head.slice(0, 12)} the agent has only what can be used: ${this.dnaFaultTold}. ` +
+        'Correct the file and commit it, and the next window takes it', { commit: head, faults: found.faults.slice(0, 5) });
+    } else if (bound !== null) {
+      this.coordinator.tell(DNA_TAKEN_KIND, `The DNA committed at ${head.slice(0, 12)} is in use; the one that this conversation ran with before is not in the memory any more`);
+    }
+    return dna;
   }
 
   /**
@@ -6852,7 +6968,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // While somebody looks at an old commit (no branch is checked out) main has lost nothing, and nothing can be published.
     if (this.onBranch()) {
       this.reopenLostRows();
-      this.adoptCommittedCore();
+      this.adoptCommitted();
       this.creditProvenRows();
     }
     this.gitLocks = [];
@@ -6892,7 +7008,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       if (gone()) return null;
       if (!ledger) return 'ledger-unknown';
       // The look has waited for OKFy: a core that somebody committed meanwhile is taken now, or the version is refused over it.
-      this.adoptCommittedCore();
+      this.adoptCommitted();
       const result = this.validateMain(this.checkedOutBranch(), store.gitHead(), this.state, ledger, true, this.state.confirmedMain !== undefined);
       if (result.status !== 'accepted') throw new Error(`${result.status}:${result.code}`);
       const { branch, commit, tree } = result.baseline;
@@ -9851,6 +9967,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     const generations = [...this.state.generations];
 
     const core = this.coordinator.windowCore();
+    const before = this.state.activeDna;
+    let dna = before;
     if (pending) {
       // gatherContext precedes select: do not move the frontier on a turn
       // prepared with the old pack (including the first turn after reopen).
@@ -9869,6 +9987,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         provenanceCount: pending.provenance.length,
       };
       generations.push(nextActive);
+      if (before) dna = { ...(pending.dna ?? before), generation: nextActive.tag };
     }
 
     this.state = {
@@ -9876,11 +9995,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
       ...withoutPassedV1WindowMove(this.state, nextAnchorSequence, handoff),
       anchor: nextAnchorSequence,
       activeFiles: core.files,
+      ...(dna ? { activeDna: dna, dnaSha256: dna.sha256 } : {}),
       activeGeneration: nextActive,
       pendingGeneration: null,
       generations,
     };
     this.persistState();
+    if (dna) this.coordinator.installDna(dna);
     this.coordinator.installActiveCore(core, this.state.dnaSha256);
     this.coordinator.setActiveGeneration(nextActive);
     this.coordinator.setPendingGeneration(null);
@@ -9898,6 +10019,18 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.resumeOrdinaryTurns(
       `Real rollover activated ${nextActive.tag} (anchor=${nextAnchorSequence}); ordinary turns resumed`,
     );
+    if (before && dna && dna.sha256 !== before.sha256) this.tellDnaTaken(before, dna);
+  }
+
+  /** One line for the person: an agent that has a shell can commit to its own DNA, and so can anybody with the folder. */
+  private tellDnaTaken(from: DnaInUse, to: DnaInUse): void {
+    let text = 'New DNA is in use';
+    let taken: DnaTaken | undefined;
+    try {
+      taken = dnaTaken(this.coordinator.store, from, to);
+      text = dnaTakenText(taken);
+    } catch { /* Git does not say whose it is */ }
+    this.coordinator.tell(DNA_TAKEN_KIND, text, taken ? { ...taken, files: taken.files.slice(0, 20) } : undefined);
   }
 
   private toEntries(messages: readonly StoredMessage[]): ContextEntry[] {
@@ -9926,9 +10059,13 @@ export class BundleMemoryStrategy implements ContextStrategy {
     if (lost !== null) throw new Error(lost);
   }
 
-  private loadState(dna: Extract<DnaVerificationResult, {ok: true}>): void {
+  /** `pinned`: the DNA on disk as the recipe pins it; null under gitPublication (windowDna). */
+  private loadState(pinned: Extract<DnaVerificationResult, {ok: true}> | null): void {
     if (!this.store) return;
     const stored = this.withReadableFrontier(this.store.getStateJson(this.stateId) as PersistedBundleStrategyState | null);
+    const inUse = pinned ? null : this.windowDna(stored);
+    const dna = pinned ?? verifiedDna(inUse!);
+    if (inUse) this.coordinator.installDna(inUse);
     if (stored === null || stored === undefined) {
       // Registered and never written: a first start that was cut in between. It is begun again here. Only what a written
       // state leaves behind it (an entry of the timeline, a publication) says that one is lost.
@@ -9936,7 +10073,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
         throw this.coordinator.packError('Missing stored memory state');
       this.refuseLostConversation();
       const core = this.coordinator.loadDiskCore(dna.text);
-      this.state = defaultState(core, dna.sha256);
+      this.state = defaultState(core, dna.sha256, inUse);
       this.state = this.afterEarlierHistory(this.state);
       this.persistState();
       this.coordinator.installActiveCore(core, dna.sha256);
@@ -9946,7 +10083,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     }
     if (stored.version !== 3 || !Array.isArray(stored.activeFiles))
       throw this.coordinator.packError('Incompatible stored generation or DNA binding');
-    if (stored.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(stored, dna);
+    if (pinned && stored.dnaSha256 !== dna.sha256 && !this.config.ownerAdoption?.dna) throw this.unadoptedDnaError(stored, dna);
     // A side field at fault costs what it saved, never the conversation: the faults that are left are of what binds it.
     // An owner's adoption is granted for one exact settled state, so with one in the recipe nothing is rebuilt.
     let raw = stored;
@@ -9963,6 +10100,11 @@ export class BundleMemoryStrategy implements ContextStrategy {
         'the conversation, the active core and the reviewed frontier are as they were';
       console.warn(`[bundle-memory] ${text}`);
       this.coordinator.notice('bundle-state-rebuilt', text);
+    }
+    if (inUse) {
+      // With a write on record the binding stays as it was written beside it, for the operator's tool.
+      const dnaSha256 = raw.reviewWriteJournal ? raw.dnaSha256 : (raw.pendingGeneration?.dna ?? inUse).sha256;
+      raw = { ...raw, dnaSha256, activeDna: { ...inUse, generation: raw.activeGeneration.tag } };
     }
     const active = snapshot(raw.activeFiles);
     const journal: unknown = raw.reviewWriteJournal;
@@ -10009,6 +10151,10 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.coordinator.notice('bundle-owner-edit-adopted', text);
     } else {
       this.state = state;
+      // Once, over the state of an earlier Host: a start after this one finds the DNA of the window again, whatever is committed by then.
+      if (inUse && !isDeepStrictEqual(state.activeDna, stored.activeDna)) {
+        try { this.persistState(); } catch { /* the next write of the state has it */ }
+      }
     }
     this.coordinator.installActiveCore(active, dna.sha256);
     this.coordinator.setActiveGeneration(state.activeGeneration);
@@ -10155,7 +10301,9 @@ export class BundleMemoryStrategy implements ContextStrategy {
     hasJournal: boolean,
   ): { state: PersistedBundleStrategyState; records: OwnerAdoptionRecord[]; revalidate: () => void } | null {
     const grant = this.config.ownerAdoption;
-    const dnaChanged = raw.dnaSha256 !== dna.sha256;
+    // Under gitPublication a DNA needs no adoption.
+    const dnaPinned = this.coordinator.store.dnaSha256 !== undefined;
+    const dnaChanged = dnaPinned && raw.dnaSha256 !== dna.sha256;
     const active = raw.activeGeneration;
     const pending = raw.pendingGeneration;
     const confirmedSha = (pending ?? active).coreSha256;
@@ -10243,7 +10391,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     // Everything the save depends on that can change outside the immutable
     // commit, read again in full on each call.
     const prove = (): void => {
-      const now = store.loadVerifiedDna();
+      const now = dnaPinned ? store.loadVerifiedDna() : dna;
       if (!now.ok || now.sha256 !== dna.sha256 || now.text !== dna.text) {
         throw refuse('the DNA changed during the start; hold the bundle still while the Host starts');
       }
@@ -10282,7 +10430,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
     };
     prove();
 
-    let state: PersistedBundleStrategyState = { ...raw, dnaSha256: dna.sha256 };
+    let state: PersistedBundleStrategyState = { ...raw, ...(dnaPinned ? { dnaSha256: dna.sha256 } : {}) };
     if (want) {
       const next: PendingGeneration = {
         // The active generation's note reference, as every staged generation carries it.

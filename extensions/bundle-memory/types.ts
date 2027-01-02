@@ -848,8 +848,11 @@ const MAX_V1_HOLD_TIMEOUT_MS = 2_147_483_647;
 export interface BundleMemoryConfig {
   /** Absolute or recipe-resolved path to the agent's bundle root directory. */
   bundlePath: string;
-  /** Required SHA-256 hex digest of the versioned dna/ manifest. */
-  dnaSha256: string;
+  /**
+   * SHA-256 hex digest of the versioned dna/ manifest. Required without `gitPublication`. With it the DNA is what the
+   * bundle has committed, a later commit is taken up in the next window, and a digest here is ignored.
+   */
+  dnaSha256?: string;
   /** Optional maxMessageTokens forwarded to ContextStrategy.maxMessageTokens. */
   maxMessageTokens?: number;
   /** Ops alert kind emitted when verified DNA cannot be loaded/injected. */
@@ -944,7 +947,8 @@ export interface OwnerAdoptionConfig {
 
 export interface ResolvedBundleMemoryConfig {
   bundlePath: string;
-  dnaSha256: string;
+  /** Absent under gitPublication: nothing pins the DNA there (dna-in-use.ts). */
+  dnaSha256?: string;
   maxMessageTokens?: number;
   dnaAlertKind: string;
   readBeforeWrite: ResolvedReadBeforeWriteConfig;
@@ -1628,15 +1632,18 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   }
   if (raw.audiencePolicy !== undefined)
     throw new Error('Remove audiencePolicy: this pilot does not isolate review input by audience');
-  if (typeof raw.dnaSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.dnaSha256))
+  // gitPublication: the DNA is what the bundle has committed. A digest, and an adoption of a DNA edit, are of an older recipe.
+  const pinned = raw.gitPublication !== true;
+  if (pinned && (typeof raw.dnaSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(raw.dnaSha256)))
     throw new Error('bundle-memory requires a 64-hex dnaSha256 manifest pin');
+  const dnaPin = pinned ? (raw.dnaSha256 as string).toLowerCase() : null;
   refuseRetiredTopLevelOptions(raw);
   const readBeforeWrite = resolveReadBeforeWriteConfig(raw.readBeforeWrite);
   const reviewInstructions = resolveReviewInstructions(raw.reviewInstructions, readBeforeWrite);
   const prompts = resolveReviewPrompts(raw.prompts);
   const nativeReview = resolveNativeReviewConfig(raw.nativeReview, readBeforeWrite);
   const ordinaryConnectors = resolveOrdinaryConnectors(raw.ordinaryConnectors);
-  const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, raw.dnaSha256.toLowerCase());
+  const ownerAdoption = resolveOwnerAdoption(raw.ownerAdoption, dnaPin);
   if (raw.gitPublication !== undefined && typeof raw.gitPublication !== 'boolean') {
     throw new Error('bundle-memory gitPublication must be true or false');
   }
@@ -1659,7 +1666,7 @@ export function resolveBundleMemoryConfig(raw: Record<string, unknown>): Resolve
   }
   return {
     bundlePath,
-    dnaSha256: raw.dnaSha256.toLowerCase(),
+    ...(dnaPin !== null ? { dnaSha256: dnaPin } : {}),
     ...(typeof raw.maxMessageTokens === 'number' && Number.isFinite(raw.maxMessageTokens) && raw.maxMessageTokens > 0
       ? { maxMessageTokens: raw.maxMessageTokens }
       : {}),
@@ -1700,11 +1707,16 @@ function lowerHex(value: unknown, name: string, re: RegExp, what: string): strin
 /**
  * Validates a recipe's ownerAdoption. Every digest is exact lowercase hex;
  * `from` and `to` differ; a DNA part's `to` is the recipe's own pin, so an
- * adoption can never name DNA the Host would not load.
+ * adoption can never name DNA the Host would not load. `dnaPin` null (gitPublication): a DNA part is left out, since a
+ * committed DNA needs no adoption.
  */
-function resolveOwnerAdoption(raw: unknown, dnaPin: string): OwnerAdoptionConfig | undefined {
-  if (raw === undefined) return undefined;
-  const top = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+function resolveOwnerAdoption(given: unknown, dnaPin: string | null): OwnerAdoptionConfig | undefined {
+  if (given === undefined) return undefined;
+  const top = given && typeof given === 'object' && !Array.isArray(given) ? { ...given as Record<string, unknown> } : null;
+  if (top && dnaPin === null && top.dna !== undefined) {
+    delete top.dna;
+    if (top.core === undefined) return undefined;
+  }
   if (!top || Object.keys(top).some(k => k !== 'generation' && k !== 'dna' && k !== 'core') ||
       (top.dna === undefined && top.core === undefined)) {
     throw new Error('bundle-memory ownerAdoption must be an object with generation and dna and/or core');
@@ -1772,6 +1784,17 @@ export interface DnaManifest {
   files: Array<{ path: string; body: string }>;
 }
 
+/**
+ * gitPublication: the DNA a window runs with, with its text, so that it stays the same until the next window whatever
+ * happens to the files, over a restart too. `commit`: what it was read at; null where no commit has it.
+ */
+export interface DnaInUse {
+  sha256: string;
+  commit: string | null;
+  /** `sha256`: of the file's bytes. */
+  files: Array<{ path: string; sha256: string; body: string }>;
+}
+
 export type DnaVerificationResult =
   | ({ ok: true } & DnaManifest)
   | {
@@ -1821,11 +1844,19 @@ export interface PendingGeneration {
   reviewedThroughSequence: Sequence;
   createdAt: number;
   provenance: ReviewProvenanceEntry[];
+  /** gitPublication: the DNA that comes into use with this generation. Absent: the one in use stays. */
+  dna?: DnaInUse;
 }
 
 export interface PersistedBundleStrategyState {
   version: 3;
+  /**
+   * The DNA this state is bound to. Under gitPublication nothing is compared with it: it is the digest of the newest DNA
+   * taken up or waiting, which an earlier Host that is started again on this store compares with the files.
+   */
   dnaSha256: string;
+  /** gitPublication: the DNA of the window, noted with the generation it runs with. A Host that does not know the field keeps it, and the generation then says that it is stale. */
+  activeDna?: DnaInUse & { generation: `gen.${number}` };
   activeFiles: CoreSnapshot['files'];
   anchor: Sequence;
   reviewedThroughSequence: Sequence;

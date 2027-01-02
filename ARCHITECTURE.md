@@ -603,7 +603,7 @@ removed gets no row either, while the store still shows that there were some.
 An extension's state is known only if the extension is loaded and vouches for
 it (`registerStoreCheck` in `src/extensions.ts`). Bundle-memory does
 (`extensions/bundle-memory/settled-state.ts`) for a state that is sound, that
-matches the recipe's DNA and the bundle's `core/` on disk, and that owes
+matches the DNA that the recipe pins (if it does) and the bundle's `core/` on disk, and that owes
 nothing: no Review write in doubt, generation waiting to become active, turn
 held back, window move, wake or timeline entry, and no `ownerAdoption` in the
 recipe.

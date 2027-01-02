@@ -7,7 +7,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { BundleMemoryCoordinator } from '../../extensions/bundle-memory/coordinator.js';
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
 import { digest, openReviewMemory } from '../../extensions/bundle-memory/okfy.js';
 import type { PublicationAttempt } from '../../extensions/bundle-memory/publication-journal.js';
 import {
@@ -60,9 +59,10 @@ export function provision(root: string): World {
   return w;
 }
 
-export async function startHost(w: World, over: { env?: Record<string, string>; timeoutMs?: number } = {}) {
+export async function startHost(w: World, over: { env?: Record<string, string>; timeoutMs?: number; config?: Record<string, unknown>; contextTokens?: number } = {}) {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
-    bundlePath: w.bundle, dnaSha256: readDnaManifest(w.bundle).sha256, gitPublication: true }));
+    bundlePath: w.bundle, gitPublication: true, ...over.config }));
+  if (over.contextTokens) coordinator.recipeContextTokens = over.contextTokens;
   const notices: string[] = [];
   coordinator.bindRuntime('Synthetic', (kind, _agent, message) => { notices.push(`${kind}: ${message}`); });
   const strategy = new BundleMemoryStrategy(coordinator, 'synthetic-model');

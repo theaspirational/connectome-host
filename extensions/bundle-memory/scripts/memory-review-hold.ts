@@ -15,7 +15,7 @@
  *   WEBUI_URL=... WEBUI_USER=... WEBUI_PASS=... \
  *     bun extensions/bundle-memory/scripts/memory-review-hold.ts reconcile \
  *       --agent <exact agent name> \
- *       --bundle-dna-sha256 <the recipe's pinned DNA manifest digest> \
+ *       --bundle-dna-sha256 <the recipe's pinned DNA manifest digest; with gitPublication, which pins none, scripts/dna-digest.ts says it> \
  *       --operation <operation ID from the bundle-review-write-uncertain notice>
  *
  * `reconcile` first lists the holds and sends the action only when the Host
@@ -249,7 +249,7 @@ export async function runMemoryReviewHoldCli(
       return 3;
     }
     if (hold.bundleDnaSha256 !== bundleDnaSha256) {
-      out('NOT SENT: the agent\'s bundle DNA digest is not the one given. Check the recipe\'s pinned digest; do not copy the listed one to make it fit.');
+      out('NOT SENT: the agent\'s bundle DNA digest is not the one given. Check the recipe\'s pinned digest, or what scripts/dna-digest.ts says of the bundle where the recipe pins none; do not copy the listed one to make it fit.');
       return 3;
     }
     if (hold.openOperationId !== operationId) {

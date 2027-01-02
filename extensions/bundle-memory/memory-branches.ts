@@ -15,7 +15,7 @@
  *    suppression and a repair of the record leave the memory on `main`.
  *  - Going back to a branch of the conversation checks out its Git branch as it was left.
  *  - What is no memory (dna/, protocols/, the bundle's purpose and settings) belongs to the agent, not to a conversation. It is
- *    carried along in a commit of its own where the two differ: with an older DNA the agent would not start.
+ *    carried along in a commit of its own where the two differ: the next window of either has the agent's DNA as it is now.
  *
  * What is kept is plain records of Chronicle (`appendJson`), as in publication-journal.ts: they are read over all of its branches,
  * and no cut of the conversation takes them back. Three rules make them safe to be wrong or old:

@@ -2674,6 +2674,7 @@ export async function applyConfirmedReviewWrites(params: {
     reviewedThroughSequence: maxSafeSequence,
     createdAt: Date.now(),
     provenance: [...(pending?.provenance ?? []), ...provenance],
+    ...(pending?.dna ? { dna: pending.dna } : {}),
   };
 
   return {
@@ -2871,6 +2872,7 @@ async function publishReviewPlan(params: Parameters<typeof applyConfirmedReviewW
       reviewedThroughSequence: maxSafeSequence,
       createdAt: Date.now(),
       provenance: [...(params.pending?.provenance ?? []), ...provenance],
+      ...(params.pending?.dna ? { dna: params.pending.dna } : {}),
     },
     gitCommit: commit,
     confirmedWrites: { notesCreated: count('create', 'notes/'), notesUpdated: count('update', 'notes/'),
@@ -5161,7 +5163,9 @@ async function runReadBeforeWriteReview(params: {
       return scopeRefused('path-outside-scope', 'A late Memory Review writes notes/ only',
         { code: 'plan-scope-refused', key: 'plan-notes-only', vars: { page: outside.path } });
     }
-    const scope = nativePlanScopeRefusal(updates, dnaText, late ? undefined : confirmedCore, planLimit,
+    // Where no pin has the core snapshot drop a copy of the DNA, a DNA of a few words may stand in a page by chance.
+    const copied = coordinator.store.dnaSha256 === undefined && dnaText.trim().length < 80 ? '' : dnaText;
+    const scope = nativePlanScopeRefusal(updates, copied, late ? undefined : confirmedCore, planLimit,
       (step.deletes?.length ?? 0) + (step.moves?.length ?? 0));
     if (scope) return scopeRefused(scope.detail, scope.reason, { code: 'plan-scope-refused', ...scope.refusal });
     // A page already over the limit may shrink: its size is that of the whole page, as this pass read it or a patch found it.

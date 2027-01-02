@@ -8,6 +8,7 @@ import { resolveBundleMemoryConfig } from '../types.js';
 //                           while the bundle is at its confirmed state);
 //   <bundle-root> <commit>  the core committed at <commit> (ownerAdoption.core.to: the value
 //                           the Host derives from that commit's tree, not from the working tree).
+// A recipe with gitPublication needs neither: it takes a committed core by itself, and leaves no copy of the DNA out of it.
 const args = process.argv.slice(2);
 if (args.length !== 1 && args.length !== 2) {
   console.error('Usage: bun extensions/bundle-memory/scripts/core-digest.ts <bundle-root> [<full commit ID>]');

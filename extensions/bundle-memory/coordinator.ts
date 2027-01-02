@@ -17,6 +17,7 @@ import type { ReviewWriteTrigger } from './write-origin.js';
 import type { PrivateTailCompactor } from './review-compaction.js';
 import type { PublicationJournal } from './publication-journal.js';
 import type {
+  DnaInUse,
   BundleGenerationRecord,
   CoreSnapshot,
   DnaVerificationResult,
@@ -28,6 +29,7 @@ import type {
 import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeReviewFailureCode } from './review-runner.js';
 import { BundleStore, coreTextBytes, withoutCorePage } from './bundle-store.js';
+import { verifiedDna } from './dna-in-use.js';
 import { GUIDE_CORE } from './guides.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
@@ -360,6 +362,13 @@ export class BundleMemoryCoordinator {
   private lastDnaAlertReason: string | null = null;
 
   private generationDnaSha?: string;
+  /** gitPublication: the DNA of the window, as the strategy installed it, and the text of each that this process had in use (assertDna). */
+  private dnaInUse: DnaInUse | null = null;
+  private readonly dnaTexts = new Map<string, string>();
+  /** gitPublication, as a window is about to open: takes up what was committed since the last look (bound by the strategy). */
+  takeCommitted: (() => void) | null = null;
+  /** What was to be said before a sink was bound. */
+  private early: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
   private gatheredPending: PendingGeneration | null = null;
   /**
    * The native Review request assembly an asynchronous call chain belongs to
@@ -452,6 +461,7 @@ export class BundleMemoryCoordinator {
     if (hooks !== undefined) {
       this.runtimeHooks = hooks;
     }
+    if (notifyOps) for (const { kind, message, data } of this.early.splice(0)) this.notify(kind, agentName, message, data);
     if (notifyOps && this.unreconciledNoticeDue && this.unreconciledWrite) {
       this.announceUnreconciledWrite(this.unreconciledWrite);
     }
@@ -659,6 +669,13 @@ export class BundleMemoryCoordinator {
     this.notify(kind, this.agentName, message, data);
   }
 
+  /** As `notice`, also on the Host's log, and kept for the sink where none is bound yet (a start reads the memory before that). */
+  tell(kind: string, message: string, data?: Record<string, unknown>): void {
+    console.warn(`[bundle-memory] ${message}`);
+    if (this.notifyOpsFn) this.notify(kind, this.agentName, message, data);
+    else this.early.push({ kind, message, ...(data ? { data } : {}) });
+  }
+
   /**
    * The settled outcome of one native pass. Optional stderr log
    * (CONNECTOME_NATIVE_REVIEW_OUTCOME=1) of every code; otherwise only a
@@ -863,8 +880,10 @@ export class BundleMemoryCoordinator {
   /**
    * Reload and verify protected DNA from disk. Emits ops alert on failure
    * (deduplicated per reason) and emits `-clear` on recovery.
+   * Under gitPublication nothing is read and nothing fails: it is the DNA of the window, from the memory state.
    */
   refreshAndVerifyDna(agentName?: string): DnaVerificationResult {
+    if (this.config.gitPublication) return this.dnaResult;
     const targetAgent = agentName ?? this.agentName;
     const result = this.store.loadVerifiedDna();
     this.dnaResult = result;
@@ -903,12 +922,13 @@ export class BundleMemoryCoordinator {
   }
 
   pack(pending = false): string {
-    const dna = this.dnaResult;
+    const next = pending && this.config.gitPublication ? this.pendingGeneration?.dna : undefined;
+    const dna = next ? verifiedDna(next) : this.dnaResult;
     if (!dna.ok) throw new Error('No verified DNA');
     const generation = pending ? this.pendingGeneration : this.activeGeneration;
     if (!generation) throw new Error('No pending generation');
     const core = pending ? this.windowCore() : this.activeCore;
-    if (dna.sha256 !== this.generationDnaSha ||
+    if ((!next && dna.sha256 !== this.generationDnaSha) ||
         core.sha256 !== generation.coreSha256)
       throw this.packError('Snapshot differs from memory generation');
     return renderPack(dna.text, generation.tag, this.shownCore(core).text, this.reviewPrompts);
@@ -951,16 +971,14 @@ export class BundleMemoryCoordinator {
     // an ordinary provider attempt for nothing.
     if (this.currentReviewAssembly()) return this.pack();
     this.gatheredPending = null;
-    const pending =
-      this.pendingGeneration &&
-      !this.hasUnreconciledWrite() &&
-      !this.isReviewInFlight() &&
-      (this.isOrdinaryTurnsPaused()
-        ? (this.pausedPackDecisionFn?.() ?? true)
-        : this.config.nativeReview.v1Window === true &&
-          this.willRolloverFn?.() === true)
-        ? this.pendingGeneration
-        : null;
+    /** Whether the select that follows opens a window. Null: paused, with no start due that could be judged. */
+    const opens = (): boolean | null => this.isOrdinaryTurnsPaused()
+      ? (this.pausedPackDecisionFn?.() ?? null)
+      : this.config.nativeReview.v1Window === true && this.willRolloverFn?.() === true;
+    const free = !this.hasUnreconciledWrite() && !this.isReviewInFlight();
+    // A commit made after the last look is in the window too. Before the decision, which then is about what is pending now.
+    if (free && this.takeCommitted && opens() === true) this.takeCommitted();
+    const pending = this.pendingGeneration && free && (opens() ?? true) ? this.pendingGeneration : null;
     const text = this.pack(!!pending);
     this.gatheredPending = pending;
     return text;
@@ -972,7 +990,7 @@ export class BundleMemoryCoordinator {
 
   /** The active pack for a fork of the agent, or null while there is none that is verified. Raises and settles no notice. */
   packForFork(): string | null {
-    const dna = this.store.loadVerifiedDna();
+    const dna = this.config.gitPublication ? this.dnaResult : this.store.loadVerifiedDna();
     if (!dna.ok || dna.sha256 !== this.generationDnaSha || !this.activeGeneration || this.activeCore.sha256 !== this.activeGeneration.coreSha256) return null;
     return renderPack(dna.text, this.activeGeneration.tag, this.shownCore(this.activeCore).text, this.reviewPrompts);
   }
@@ -1000,8 +1018,11 @@ export class BundleMemoryCoordinator {
   }
 
   private assertDna(raw: unknown): void {
-    const dna = this.store.loadVerifiedDna();
-    if (!dna.ok || !packMarks(dna.text, this.reviewPrompts).every(part => systemTextOf(raw).includes(part))) {
+    const text = systemTextOf(raw);
+    const holds = (dna: string) => packMarks(dna, this.reviewPrompts).every(part => text.includes(part));
+    const dna = this.config.gitPublication ? null : this.store.loadVerifiedDna();
+    // A request put together before the last window opened has the DNA of that window.
+    if (dna === null ? ![...this.dnaTexts.values()].some(holds) : !dna.ok || !holds(dna.text)) {
       throw new Error('Verified memory pack missing from the formatted request of a fork or of a summary');
     }
   }
@@ -1055,6 +1076,21 @@ export class BundleMemoryCoordinator {
     this.gatheredPending = null;
     this.activeCore = core;
     this.generationDnaSha = dnaSha;
+  }
+
+  /** gitPublication: the DNA of the window, ahead of its core (installActiveCore). */
+  installDna(dna: DnaInUse): void {
+    this.dnaInUse = dna;
+    this.dnaResult = verifiedDna(dna);
+    // The newest last. Nobody goes on for so many changes with a request put together before them.
+    this.dnaTexts.delete(dna.sha256);
+    this.dnaTexts.set(dna.sha256, this.dnaResult.text);
+    for (const [sha] of this.dnaTexts) if (this.dnaTexts.size > 8) this.dnaTexts.delete(sha);
+  }
+
+  /** gitPublication: the DNA of the window, or null before the memory state is read. */
+  getDnaInUse(): DnaInUse | null {
+    return this.dnaInUse;
   }
 
   loadDiskCore(verifiedDnaText: string): CoreSnapshot {

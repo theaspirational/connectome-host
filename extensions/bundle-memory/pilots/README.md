@@ -29,7 +29,51 @@ itself holds (Linux `/proc`), before dialling anything; it then runs one
 command that writes a work file and stops the daemon. It contacts no other
 listener.
 
-## Seed and pin DNA (fresh pilot only)
+## DNA that is taken up by itself (`gitPublication`)
+
+With `gitPublication` the DNA is what the bundle has committed, and the recipe
+pins none: a `dnaSha256` of an older recipe is ignored, and so is
+`ownerAdoption.dna`. A commit that changes `dna/` (a first file, another text,
+a file taken away, all of them) is in the agent's next window, as one that
+changes `core/` is. No restart, command or edit of the recipe is needed.
+
+- **When.** The window that is open keeps the DNA it began with, whose text is
+  in the memory state, so the cached prefix stays as it is, over a restart too.
+  The next window is the one after a credited Review, whatever started it
+  (Pressure, Idle or a manual one), or after `/newtopic`. Its first turn takes
+  what is committed by then. A Gap Review opens no window, so nothing changes with it.
+  With `bundle-memory-autobiographical` the window that counts is the memory's
+  own. A fork has the DNA of the window that it goes on from.
+- **Told.** One notice, `bundle-dna-taken`, names the commit, who wrote it and
+  the files. Whoever can commit in the bundle can change the DNA, an agent with
+  a shell included; a Memory Review can't.
+- **Not committed.** It is not read. The notice `bundle-dna-uncommitted` says
+  so once, and Reviews go on.
+- **Broken.** A file with another name than `NN-slug.md` or a number twice, one
+  that is no UTF-8, empty, a link, or has other frontmatter than below, a
+  `dna.md`, or more bytes in all than the context limit has tokens (about a
+  quarter of it): then the last good DNA stays whole, and
+  `bundle-dna-unusable` says which file and why. At a first start, which has no
+  last good one, the agent has the files that can be used. Names that begin
+  with a dot are left out, as in `core/`.
+- **Files and notes beside it.** A page of `core/` that repeats the DNA stays in
+  the core here; the pinned form leaves such a page out.
+
+An agent that an earlier Host ran goes on with the DNA it had. If that Host
+refused to start over an edit of `dna/`, the committed DNA is in use at once.
+`dnaSha256` in the memory state stays the digest of the newest DNA that was
+taken or waits, so an earlier Host, whose recipe pins it, can be started again
+on the same store.
+
+What an edit that nobody committed does, for each kind of memory:
+
+| | committed | not committed |
+|---|---|---|
+| `dna/` | next window | not read; nothing is held |
+| `core/` | next window | not read; no Review writes until it is committed or undone, since OKFy publishes only over the committed core |
+| `notes/`, facts, rules | the next read, in the same window | not read; a Review leaves that page alone, or its plan is refused |
+
+## Seed and pin DNA (fresh pilot only, without `gitPublication`)
 
 Use the pinned OKFy `okfy-memory-profile.sample.json` as **provisioning input**,
 not as an `okfy-mcp --profile` file. In the bundle's `meta/purpose.md`, use
@@ -82,7 +126,7 @@ newlines, before the active core; the recipe prompt stays empty.
 
 Only the operator seeds DNA. There is no post-start rotation in this slice,
 and re-pinning the recipe alone is refused: existing strategy state binds the
-original digest. A deliberate owner edit is adopted only at a start, through
+original digest (without `gitPublication`). A deliberate owner edit is adopted only at a start, through
 [`ownerAdoption`](#owner-edit-of-dna-or-core-explicit-adoption). To recover
 from a file incident, restore the exact pinned layout and bytes; do not
 override the pin or reset Chronicle state.
@@ -110,8 +154,7 @@ bundle in use:
 It is a repository of its own with one commit and the local Git settings of
 the old one, without its remotes: nothing can push it over the old backup, and
 it has no backup until you set one up. Reviews, notes, timeline and ledger of
-the old one are not in it. If it cannot be made (the committed `dna/` is not
-the pinned one, no room), the command says why and the session goes on.
+the old one are not in it. If it cannot be made (no room, for one), the command says why and the session goes on.
 
 The old conversation and bundle are not changed. A Memory Review that runs when
 you give the command ends with the old session and is settled when that session
@@ -154,8 +197,7 @@ conversation was moved in another way all the same, or the change came in betwee
 notice `bundle-publication-held` with the reason), and the memory follows by itself once nothing stands against it.
 Until then searches show the memory of the branch before.
 
-A point before an [owner edit of DNA](#owner-edit-of-dna-or-core-explicit-adoption) can't be gone back to: the memory state
-of that time is bound to the DNA of that time, so the rollback fails and the conversation stays where it is.
+A point before a change of the DNA can be gone back to: its window has the DNA of that time, and the next one has the newest.
 
 Which Git branch belongs to which branch of the conversation is recorded in Chronicle, over all of its
 branches. A move is recorded before Git is touched, and one that was cut off is ended at the next start.
@@ -166,6 +208,9 @@ Branches of the conversation from before this version go on from the memory they
 A backup has to push the `memory-` branches beside `main`; the schedule of `kitchen remote` does from rc.7 on. `git branch` in the folder shows them.
 
 ## Owner edit of DNA or core (explicit adoption)
+
+For a recipe without `gitPublication`. With it both are taken up by themselves ([above](#dna-that-is-taken-up-by-itself-gitpublication));
+an `ownerAdoption.core` still works there, and while it stands no other core is taken.
 
 An owner who deliberately edits `dna/` or `core/` names the edit, exactly,
 in the trusted recipe's `bundle-memory` config. It is a one-time grant for
@@ -317,11 +362,11 @@ confirmed generation, restoring its exact core files before retrying. Do not
 reset Chronicle state. Changed disk contents become a new base only as an
 owner edit named in `ownerAdoption`, never on their own.
 
-With `gitPublication` this holds for `dna/` and for files that are not
-committed. A `core/` that somebody else committed on top of the confirmed
+With `gitPublication` this holds for files of `core/` that are not
+committed (for `dna/` see [above](#dna-that-is-taken-up-by-itself-gitpublication)). A `core/` that somebody else committed on top of the confirmed
 version, or that an older copy of the bundle holds, is taken by itself, as the next generation, with the notice
-`bundle-core-commit-adopted`: at the look before a Review or at a start, once
-the files are as committed. Meanwhile, and while a file in `core/` is only
+`bundle-core-commit-adopted`: at the look before a Review, at a start, or as
+the next window opens. Meanwhile, and while a file in `core/` is only
 edited, the agent goes on with the confirmed core, which it reads from the
 commit where it needs it anew, and no Review writes.
 
@@ -525,7 +570,7 @@ export WEBUI_URL=http://127.0.0.1:7340 WEBUI_USER=... WEBUI_PASS=...
 bun extensions/bundle-memory/scripts/memory-review-hold.ts list
 bun extensions/bundle-memory/scripts/memory-review-hold.ts reconcile \
   --agent <exact agent name> \
-  --bundle-dna-sha256 <the pinned DNA manifest digest from your recipe> \
+  --bundle-dna-sha256 <the pinned DNA manifest digest from your recipe, or what dna-digest.ts says of the bundle where it pins none> \
   --operation <operation ID from the notice>
 ```
 
@@ -612,7 +657,7 @@ copies of the memory. Before each plan, and again before it is published, the Ho
 settle a ledger row that a killed client left incomplete.
 
 Before a session's first publication, at the start with this option and again if that did not finish,
-the Host validates the branch that `HEAD` names as it finds it: the commit and its tree, the DNA pin,
+the Host validates the branch that `HEAD` names as it finds it: the commit and its tree,
 `core/` and the ledger on disk, and every stored generation against the branch's history. It then notes that
 version in the stored memory state (`confirmedMain`: branch, commit, tree) and changes nothing else; an
 active and a different pending core, credit and gaps stay as they are, and no Review is run or repeated for
@@ -623,8 +668,7 @@ of the noted one are allowed. Where the owner then takes another branch, or rewr
 now is validated and noted in its place, and its core is the next one.
 An uncommitted file under `core/` that the memory never reads, such as `core/.DS_Store`, does not stand in
 the way: the Host names it on stderr and leaves it. That is a dot-named ordinary file in no dot-named
-directory that is neither Markdown nor one of Git's own (`.gitattributes`). Any other file counts, and `dna/`
-takes none.
+directory that is neither Markdown nor one of Git's own (`.gitattributes`). Any other file counts. What is in `dna/` is not asked.
 
 OKFy keeps `refs/okfy/epoch` from the first publication on. A Host that finds it, and has no session or only a
 Chronicle without any memory state, refuses to start instead of beginning an empty conversation: check that the
@@ -1290,7 +1334,7 @@ refused with a fixed code, never followed or repaired:
   stopped. This check opens a Chronicle, but only a private copy, made in the
   CLI's own directory under `TMPDIR` (which needs room for the store) and
   removed with it. The memory must be settled: a state that is sound, matches
-  the recipe's DNA and the bundle's `core/`, and has no Review write in doubt,
+  the DNA that the recipe pins (if it does) and the bundle's `core/`, and has no Review write in doubt,
   publication never settled, generation waiting to become active, held turn, window move, wake or
   timeline entry owed. Otherwise restore `sessions.json`.
 

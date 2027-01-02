@@ -4,7 +4,7 @@
  * choice of a session is the choice of its bundle, in one step. A session with no name there uses the recipe's bundle.
  *
  * What a new bundle holds is what the agent started with, taken from the Git history of the bundle in use (startCommit).
- * What the owner pins or configures is taken as it is committed now: dna/, protocols/, .gitignore, and of meta/ the purpose
+ * What the owner writes or configures is taken as it is committed now: dna/, protocols/, .gitignore, and of meta/ the purpose
  * and the extraction plan. Nothing a Review or a person wrote since is in it, its history begins anew, and so do its ledger
  * and its bundle_uid.
  *
@@ -61,8 +61,9 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
   try {
     fs.chmodSync(stage, 0o700);
     fill(current, stage, guides);
-    const { sha256 } = readDnaManifest(fs.realpathSync(stage));
-    if (sha256 !== current.dnaSha256) throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
+    if (current.dnaSha256 !== undefined && readDnaManifest(fs.realpathSync(stage)).sha256 !== current.dnaSha256) {
+      throw new Error(`the dna/ that ${current.rootPath} has committed is not the one the recipe pins`);
+    }
     syncTree(stage);
     renamePath(stage, final, fs.renameSync);
     syncFile(parent);
@@ -74,12 +75,13 @@ export function makeSessionBundle(recipePath: string, current: BundleStore, id: 
 }
 
 /**
- * Why the bundle in `path` would not open as the one in use does, with what to do, or null. The recipe pins one dna/ for all.
+ * Why the bundle in `path` would not open as the one in use does, with what to do, or null. A recipe that pins the DNA pins one for
+ * all; under gitPublication each has the dna/ that it has committed.
  * `types`: those of the Host's pages by the options that are on, which the bundle has to declare (FactsTypeUndeclaredError).
  */
 export function sessionBundleRefusal(path: string, current: BundleStore, types: readonly string[] = []): string | null {
   const store = new BundleStore({ bundlePath: path, dnaSha256: current.dnaSha256 });
-  const dna = store.loadVerifiedDna();
+  const dna = current.dnaSha256 === undefined ? ownBundle(store) : store.loadVerifiedDna();
   if (dna.ok) {
     // As at a start: the options were turned on while another conversation was in use.
     try {
@@ -97,6 +99,17 @@ export function sessionBundleRefusal(path: string, current: BundleStore, types: 
   return `the memory in ${path} can't be opened (${dna.reason}). Put the folder itself there, not a link, with the dna/ that ${current.rootPath} has, committed, and switch again.`;
 }
 
+/** Whether the folder is a bundle with a history of its own, which is all that is asked of one whose DNA is not pinned. */
+function ownBundle(store: BundleStore): { ok: true } | { ok: false; code: 'unreadable'; reason: string } {
+  try {
+    if (fs.realpathSync(store.rootPath) !== store.rootPath) throw new Error('it is reached through a link');
+    store.gitHead();
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, code: 'unreadable', reason: (error as Error).message };
+  }
+}
+
 /** `guides`: the pages on facts and rules, with that option on. As they are shipped, since what a Review wrote on them is of the old conversation; one that is gone from the bundle in use is not put into the new one. */
 function fill(current: BundleStore, stage: string, guides?: typeof guidePages): void {
   const ask = (args: string[]): string => {
@@ -110,6 +123,8 @@ function fill(current: BundleStore, stage: string, guides?: typeof guidePages): 
   const take = (commit: string, ...paths: string[]) => {
     for (const row of ask(['ls-tree', '-r', '-z', '--full-tree', commit, '--', ...paths]).split('\0').filter(Boolean)) {
       const [, mode, blob, path] = /^(\d+) blob ([0-9a-f]+)\t([^]+)$/.exec(row) ?? [];
+      // What is no file of a DNA stops no agent (dna-in-use.ts), and so no new session.
+      if (current.dnaSha256 === undefined && path?.startsWith('dna/') && !mode!.startsWith('100')) continue;
       if (!path || (mode !== '100644' && mode !== '100755')) throw new Error(`${current.rootPath} has a link in its start set`);
       files.set(path, { mode: mode!, blob: blob! });
     }

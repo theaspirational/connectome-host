@@ -102,7 +102,8 @@ export interface InitialBaseline {
   branch: string;
   commit: string;
   tree: string;
-  dnaSha256: string;
+  /** Null: the recipe pins none. */
+  dnaSha256: string | null;
   /** The core `main` holds, and its complete committed file list (sha256 of the raw bytes). */
   core: { sha256: string; files: ReadonlyArray<{ relativePath: string; sha256: string }> };
   /** Files on disk under core/ that are not committed and no part of the memory (strayCoreFiles). They stay where they are. */
@@ -182,7 +183,7 @@ const isMissing = (path: string): boolean => lstatSync(path, { throwIfNoEntry: f
  */
 export function acceptInitialBaseline(request: {
   prior: ConfirmedMainPrior;
-  /** Bound to the recipe's DNA pin. */
+  /** Bound to the recipe's DNA pin, or to none (gitPublication): then nothing is asked of dna/, which no Review writes. */
   bundle: BundleStore;
   state: InitialBaselineState;
   /**
@@ -213,9 +214,9 @@ export function acceptInitialBaseline(request: {
     const before = readMutable(bundle, repo, state);
     const history = repo.confirm(before.main, commit, tree);
 
-    const dna = bundle.loadVerifiedDna();
-    if (!dna.ok) return dna.code === 'unreadable' ? stop('unavailable', 'bundle-unavailable') : stop('refused', 'dna-invalid', dna.code);
-    const dnaDiffers = inventoryDifference(bundle.committedFiles(commit, 'dna'), before.dna);
+    const dna = bundle.dnaSha256 === undefined ? null : bundle.loadVerifiedDna();
+    if (dna && !dna.ok) return dna.code === 'unreadable' ? stop('unavailable', 'bundle-unavailable') : stop('refused', 'dna-invalid', dna.code);
+    const dnaDiffers = dna && inventoryDifference(bundle.committedFiles(commit, 'dna'), before.dna);
     if (dnaDiffers) stop('refused', 'dna-mismatch', dnaDiffers);
 
     const files = bundle.committedCoreFiles(commit);
@@ -223,19 +224,19 @@ export function acceptInitialBaseline(request: {
     const coreDiffers = inventoryDifference(files, new Map([...before.core].filter(([path]) => !stray.includes(path))));
     if (coreDiffers) stop('refused', 'core-mismatch', coreDiffers);
     const coreAt = (at: string): string =>
-      bundle.coreSnapshotOfFiles(at === commit ? files : repo.coreFiles(at), dna.text).sha256;
+      bundle.coreSnapshotOfFiles(at === commit ? files : repo.coreFiles(at), dna?.text).sha256;
     const core = coreAt(commit);
     if (request.ledgerAnswered ? !request.ledgerAnswered(commit)
       : before.ledger !== bundle.committedFileDigest(commit, MEMORY_LEDGER)) stop('refused', 'ledger-uncommitted');
 
     const stored = before.state;
-    const generations = stored === null ? null : acceptState(stored, before.currentSequence, dna.sha256, core, history, repo, coreAt, request.rewritten === true);
+    const generations = stored === null ? null : acceptState(stored, before.currentSequence, dna?.sha256 ?? null, core, history, repo, coreAt, request.rewritten === true);
 
     const after = readMutable(bundle, repo, state);
-    const dnaAfter = bundle.loadVerifiedDna();
+    const dnaAfter = dna && bundle.loadVerifiedDna();
     // Unrelated history may be stored meanwhile; the memory state itself may not change.
     if (!isDeepStrictEqual({ ...after, currentSequence: 0 }, { ...before, currentSequence: 0 }) ||
-        !dnaAfter.ok || dnaAfter.sha256 !== dna.sha256) stop('refused', 'changed');
+        (dnaAfter && (!dnaAfter.ok || dnaAfter.sha256 !== dna!.sha256))) stop('refused', 'changed');
 
     const gaps = stored?.v1Gaps ?? [];
     const unconfirmedGaps = gaps.filter(g => g.reason === 'write-unconfirmed');
@@ -246,7 +247,7 @@ export function acceptInitialBaseline(request: {
         branch,
         commit,
         tree,
-        dnaSha256: dna.sha256,
+        dnaSha256: dna?.sha256 ?? null,
         core: { sha256: core, files: files.map(f => ({ relativePath: f.relativePath, sha256: digest(f.bytes) })) },
         stray,
         origin: stored ? 'existing' : 'fresh',
@@ -288,7 +289,7 @@ function readMutable(bundle: BundleStore, repo: MainHistory, source: InitialBase
   try {
     // Listed first: `existsSync`, which the bundle reads use, calls an unreadable directory absent.
     // A bundle or .git that is not there at all may be an unmounted one, so it is not called lost.
-    for (const dir of ['', '.git', 'core', 'dna', 'meta']) {
+    for (const dir of ['', '.git', 'core', ...(bundle.dnaSha256 === undefined ? [] : ['dna']), 'meta']) {
       const path = join(root, dir);
       const entry = lstatSync(path, { throwIfNoEntry: dir === '' || dir === '.git' });
       if (!entry?.isDirectory()) continue;
@@ -299,7 +300,7 @@ function readMutable(bundle: BundleStore, repo: MainHistory, source: InitialBase
     stop('unavailable', 'bundle-unavailable');
   }
   const main = repo.readMain();
-  const disk = { core: bundle.rawInventory('core'), dna: bundle.rawInventory('dna'), ledger: bundle.worktreeFileDigest(MEMORY_LEDGER) };
+  const disk = { core: bundle.rawInventory('core'), dna: bundle.dnaSha256 === undefined ? new Map<string, string>() : bundle.rawInventory('dna'), ledger: bundle.worktreeFileDigest(MEMORY_LEDGER) };
 
   let read: ReturnType<InitialBaselineState['read']>;
   try {
@@ -321,7 +322,7 @@ function readMutable(bundle: BundleStore, repo: MainHistory, source: InitialBase
 function acceptState(
   state: PersistedBundleStrategyState,
   currentSequence: number,
-  dnaSha256: string,
+  dnaSha256: string | null,
   mainCore: string,
   history: readonly string[],
   repo: MainHistory,
@@ -331,7 +332,7 @@ function acceptState(
   if (!isObject(state) || state.version !== 3 || !Array.isArray(state.activeFiles)) stop('refused', 'state-invalid');
   // Before anything is compared: with a journal, main may hold a landed write no generation confirms.
   if (state.reviewWriteJournal !== undefined && state.reviewWriteJournal !== null) stop('refused', 'unresolved-write');
-  if (state.dnaSha256 !== dnaSha256) stop('refused', 'dna-mismatch', 'the state is bound to other DNA');
+  if (dnaSha256 !== null && state.dnaSha256 !== dnaSha256) stop('refused', 'dna-mismatch', 'the state is bound to other DNA');
   let fault: string | null;
   try {
     fault = storedStateFault(state, currentSequence);

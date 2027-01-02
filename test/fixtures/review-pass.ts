@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import type { StoredMessage } from '@animalabs/context-manager';
 import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../../extensions/bundle-memory/coordinator.js';
+import { committedDna } from '../../extensions/bundle-memory/dna-in-use.js';
 import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
 import { resolveBundleMemoryConfig } from '../../extensions/bundle-memory/index.js';
 import { nativeOpeningFingerprint, type PrivateRoundSend } from '../../extensions/bundle-memory/native-review.js';
@@ -59,6 +60,8 @@ export function scene(input: Scene = {}) {
       v1IdleReview: { fold: true }, ...input.nativeReview },
     ...input.config,
   }));
+  // As the strategy does when it reads the memory state.
+  if (coordinator.config.gitPublication) coordinator.installDna(committedDna(coordinator.store, coordinator.store.gitHead(), null, null).dna!);
   const dna = coordinator.refreshAndVerifyDna();
   if (!dna.ok) throw new Error('fixture DNA unverified');
   const core = coordinator.loadDiskCore(dna.text);

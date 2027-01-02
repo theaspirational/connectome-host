@@ -14,6 +14,7 @@ import {
   BUNDLE_MEMORY_GUIDANCE_ENV_REFUSAL, bundleMemoryRecipeFault, isBundleMemoryExtensionEntry, refuseGuidanceEnvReferences, WITH_SUMMARIES,
 } from '../recipe-checks.js';
 import { hostModule } from './host.js';
+import { committedDna } from '../dna-in-use.js';
 import { readDnaManifest } from '../dna-manifest.js';
 import { BundleStore, parseDeclaredConceptTypes } from '../bundle-store.js';
 import { turnOnFault } from '../facts-turn-on.js';
@@ -789,7 +790,7 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
 
   let reviewServer: McplServerConfig | undefined;
   let bundleRoot: string;
-  let expectedDnaSha: string;
+  let expectedDnaSha: string | undefined;
   let timelineFiles = false;
   let admission: AdmissionContext | undefined;
   try {
@@ -898,13 +899,20 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
 
   let dnaSha256: string | undefined;
   try {
-    let manifest: ReturnType<typeof readDnaManifest>;
+    let manifest: { sha256: string; files: readonly unknown[] };
+    let faults: readonly string[] = [];
     try {
-      manifest = readDnaManifest(bundleRoot);
+      if (expectedDnaSha === undefined) {
+        // gitPublication: as the start takes it. What is wrong with a file stops no agent, which then goes on with the DNA that it has.
+        const store = new BundleStore({ bundlePath: bundleRoot });
+        const found = committedDna(store, store.gitHead(), null, null);
+        manifest = found.dna ?? found.usable;
+        faults = found.faults;
+      } else manifest = readDnaManifest(bundleRoot);
     } catch (err) {
       throw new Refusal('dna-manifest-unreadable', messageOf(err));
     }
-    if (manifest.sha256 !== expectedDnaSha) {
+    if (expectedDnaSha !== undefined && manifest.sha256 !== expectedDnaSha) {
       throw new Refusal('dna-mismatch', `DNA digest mismatch: disk=${manifest.sha256}, recipe=${expectedDnaSha}`);
     }
     dnaSha256 = manifest.sha256;
@@ -913,7 +921,8 @@ async function runPreflight(options: PreflightOptions): Promise<PreflightResult>
       ok: true,
       code: 'ok',
       facts: { files: manifest.files.length },
-      detail: `${manifest.files.length} file(s) match dnaSha256 ${dnaSha256}`,
+      detail: expectedDnaSha !== undefined ? `${manifest.files.length} file(s) match dnaSha256 ${dnaSha256}`
+        : `${manifest.files.length} committed file(s) can be used${faults.length ? `; not taken: ${faults.join('; ')}` : ''}`,
     });
   } catch (err) {
     const refusal = err instanceof Refusal ? err : new Refusal('dna-manifest-unreadable', messageOf(err));

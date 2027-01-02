@@ -137,7 +137,7 @@ async function start(clock: { now: number }, from?: string, seed: ReadonlyArray<
       v1IdleReview: { fold: true, maxPlanUpdates: 6, instructions: 'Keep one page per harbor topic.' }, v1PressureMaxAttempts: 2, ...native,
     },
   // The store here is a synthetic one, without Git.
-  }), gitPublication: undefined };
+  }), gitPublication: undefined, dnaSha256: readDnaManifest(bundlePath).sha256 };
   const coordinator = new BundleMemoryCoordinator(config);
   coordinator.provider = 'anthropic';
   const strategy = new BundleMemoryStrategy(coordinator, 'claude-haiku-5-5', () => clock.now);

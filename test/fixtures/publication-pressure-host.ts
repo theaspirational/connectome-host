@@ -12,9 +12,9 @@ import { join, resolve } from 'node:path';
 import { AgentFramework, type Module, type ProcessEvent } from '@animalabs/agent-framework';
 import { Membrane, type ProviderAdapter, type ProviderRequest, type ProviderResponse } from '@animalabs/membrane';
 import { BundleMemoryCoordinator } from '../../extensions/bundle-memory/coordinator.js';
-import { readDnaManifest } from '../../extensions/bundle-memory/dna-manifest.js';
 import { BundleMemoryModule } from '../../extensions/bundle-memory/module.js';
 import { openReviewMemory } from '../../extensions/bundle-memory/okfy.js';
+import { BundleMemoryWithSummariesStrategy } from '../../extensions/bundle-memory/with-summaries.js';
 import { BundleMemoryStrategy } from '../../extensions/bundle-memory/strategy.js';
 import { resolveBundleMemoryConfig, type ReviewWriteJournal, type V1TimelineCredited } from '../../extensions/bundle-memory/types.js';
 import { readV1Timeline } from '../../extensions/bundle-memory/timeline-read.js';
@@ -127,12 +127,14 @@ export async function until(done: () => boolean, what: string, each: () => void 
 }
 
 /** A whole Host over the same store and bundle. Its ordinary requests hold 70,000 tokens: 80% of the limit. */
-export async function boot(nativeReview: Record<string, unknown> = {}) {
+/** `summaries`: the agent's older messages are folded into summaries (with-summaries.ts), and `strategy` is the memory beside them. */
+export async function boot(nativeReview: Record<string, unknown> = {}, { summaries = false } = {}) {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
-    bundlePath: bundle, dnaSha256: readDnaManifest(bundle).sha256, gitPublication: true, readBeforeWrite: { enabled: true },
+    bundlePath: bundle, gitPublication: true, readBeforeWrite: { enabled: true },
     nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0,
       reviewCeilingTokens: 100_000, ...nativeReview } }));
-  const strategy = new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
+  const folding = summaries ? new BundleMemoryWithSummariesStrategy(coordinator, 'gpt-5.4', {}, false, () => Date.now() + clock) : null;
+  const strategy = folding?.memory ?? new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
   const module = new BundleMemoryModule(coordinator, async () => reviewClient(coordinator));
   const inbox: Module = {
     name: 'inbox', start: async () => {}, stop: async () => {}, getTools: () => [],
@@ -148,7 +150,7 @@ export async function boot(nativeReview: Record<string, unknown> = {}) {
   adapter.estimate = request => (strategy as unknown as { nativeRequestEstimator: (r: never) => number }).nativeRequestEstimator(request);
   // As the extension sets it at tool isolation from the recipe's provider.
   coordinator.provider = 'anthropic';
-  const guards = extensionRequestHooks({ requestGuards: [(raw, normalized) => coordinator.assertProviderPack(raw, normalized)] }) as
+  const guards = extensionRequestHooks({ requestGuards: [(raw, normalized) => summaries ? coordinator.guardRequest(raw, normalized) : coordinator.assertProviderPack(raw, normalized)] }) as
     { hooks: { beforeRequest(normalized: unknown, formatted: unknown): void } };
   const membrane = new Membrane(new LoggingProviderAdapter(adapter, join(root, 'calls.jsonl')), {
     hooks: { beforeRequest(normalized: unknown, formatted: unknown) { adapter.normalized = normalized; return guards.hooks.beforeRequest(normalized, formatted); } } as never,
@@ -158,7 +160,7 @@ export async function boot(nativeReview: Record<string, unknown> = {}) {
   const fw = await AgentFramework.create({
     storePath: join(root, 'store'), membrane, maintenanceIntervalMs: 10, modules: [module, inbox],
     errorPolicy: { maxRetries: 0, onInferenceError: (e: Error) => { errors.push(e.message); return { retry: false as const }; } },
-    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', strategy), contextBudgetTokens: 87_500, maxTokens: 13_125 }] });
+    agents: [{ ...buildFrameworkAgentConfig(recipe, AGENT, 'gpt-5.4', (folding ?? strategy) as never), contextBudgetTokens: 87_500, maxTokens: 13_125 }] });
   const notices: Array<{ kind: string; message: string; data?: Record<string, unknown> }> = [];
   const sink = fw.notifyOps.bind(fw);
   fw.notifyOps = (kind, agent, message, data) => { notices.push({ kind, message, ...(data ? { data } : {}) }); sink(kind, agent, message, data); };

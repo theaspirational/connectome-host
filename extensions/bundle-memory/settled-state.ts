@@ -20,7 +20,7 @@ import { storedStateFault } from './strategy.js';
  * Publications by Git refs (gitPublication) are records and no state, and can
  * be held with no journal beside them, so they are asked for by themselves.
  *
- * Reads the bundle's dna/ and core/, and changes nothing.
+ * Reads the bundle's dna/ (where the recipe pins it) and core/, and changes nothing.
  */
 export function bundleMemoryStoreCheck(config: ResolvedBundleMemoryConfig): StoreCheck {
   return stored => {
@@ -40,10 +40,10 @@ function unsettled(stored: StoredStates, config: ResolvedBundleMemoryConfig, mem
   const why: string[] = [];
   if (config.ownerAdoption) why.push('the recipe has an ownerAdoption, which only an ordinary start may carry out');
   const bundle = new BundleStore(config);
-  const dna = bundle.loadVerifiedDna();
-  if (!dna.ok) why.push(`the bundle's DNA isn't what the recipe names (${dna.code})`);
-  else if (state.dnaSha256 !== dna.sha256) why.push("the memory state belongs to another bundle's DNA");
-  else if (bundle.loadCoreSnapshot(dna.text).sha256 !== (state.pendingGeneration ?? state.activeGeneration).coreSha256) {
+  const dna = config.gitPublication ? null : bundle.loadVerifiedDna();
+  if (dna && !dna.ok) why.push(`the bundle's DNA isn't what the recipe names (${dna.code})`);
+  else if (dna && state.dnaSha256 !== dna.sha256) why.push("the memory state belongs to another bundle's DNA");
+  else if (bundle.loadCoreSnapshot(dna?.text).sha256 !== (state.pendingGeneration ?? state.activeGeneration).coreSha256) {
     why.push(`the bundle's core/ isn't what the memory state last confirmed`);
   }
 
