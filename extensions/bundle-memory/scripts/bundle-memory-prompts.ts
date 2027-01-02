@@ -13,14 +13,15 @@
  *
  * With a recipe it reads the file only: it starts nothing, substitutes no
  * environment variables and checks the recipe's texts as the Host would. The
- * keys the recipe overrides are listed on stderr.
+ * keys the recipe overrides are listed on stderr. To write the Host's texts into a
+ * recipe, or to check those of one: scripts/recipe-texts.ts of the Host.
  *
  * Exit status: 0 printed; 2 usage; 3 the recipe's prompts are refused.
  */
 import { readFileSync } from 'node:fs';
-import { isBundleMemoryExtensionEntry } from '../recipe-checks.js';
+import { isBundleMemoryExtensionEntry, WITH_SUMMARIES } from '../recipe-checks.js';
 import {
-  REVIEW_PROMPT_SPECS,
+  hostTexts,
   nestedReviewPrompts,
   resolveReviewPrompts,
 } from '../review-prompts.js';
@@ -44,19 +45,17 @@ if (args.length > 1 || args[0] === '--help' || args[0] === '-h') {
   process.exit(2);
 }
 
-let overrides: Readonly<Record<string, string>> = {};
+let overrides: Readonly<Record<string, string>> = {}, summaries = false;
 if (args[0]) {
   try {
+    summaries = JSON.parse(readFileSync(args[0], 'utf8'))?.agent?.strategy?.type === WITH_SUMMARIES;
     overrides = resolveReviewPrompts(recipePrompts(args[0])) ?? {};
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(3);
   }
-  const keys = Object.keys(overrides).sort();
+  const host = hostTexts(summaries), keys = Object.keys(overrides).filter(key => overrides[key] !== host[key]).sort();
   console.error(keys.length > 0 ? `recipe overrides: ${keys.join(', ')}` : 'recipe overrides no Review text');
 }
 
-const texts = Object.fromEntries(
-  Object.entries(REVIEW_PROMPT_SPECS).map(([key, spec]) => [key, overrides[key] ?? spec.text]),
-);
-console.log(JSON.stringify({ prompts: nestedReviewPrompts(texts) }, null, 2));
+console.log(JSON.stringify({ prompts: nestedReviewPrompts({ ...hostTexts(summaries), ...overrides }) }, null, 2));

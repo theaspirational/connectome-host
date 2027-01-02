@@ -80,7 +80,8 @@ import {
 } from '../extensions/bundle-memory/strategy.js';
 import { IDLE_REVIEW_GUIDANCE_HEADER, MAX_NATIVE_PLAN_UPDATES } from '../extensions/bundle-memory/review-runner.js';
 import { MAX_FACTS_WRITES, MAX_IDLE_REVIEW_PLAN_UPDATES, MAX_REVIEW_WRITE_JOURNAL_OPS, ORDINARY_REVIEW_PLAN_UPDATES } from '../extensions/bundle-memory/types.js';
-import { DEFAULT_REVIEW_PROMPTS } from '../extensions/bundle-memory/review-prompts.js';
+import { TIMELINE_RECORD_INSTRUCTIONS } from '../extensions/bundle-memory/memory-words.js';
+import { DEFAULT_REVIEW_PROMPTS, hostText } from '../extensions/bundle-memory/review-prompts.js';
 import { DEFAULT_READ_BEFORE_WRITE_LIMITS, defaultLookupReserveTokens } from '../extensions/bundle-memory/types.js';
 import {
   V1_HANDOFF_WAKE_EVENT, V1_HANDOFF_WAKE_KIND, V1_HANDOFF_WAKE_MAX_ASKS, V1_HANDOFF_WAKE_PAUSE_MS, V1_HANDOFF_WAKE_TEXT, handoffWakeMessage,
@@ -396,6 +397,7 @@ interface HarnessOptions {
   /** The reply reserve (the Host's default otherwise). */
   maxTokens?: number;
   nativeReview?: Record<string, unknown>;
+  reviewInstructions?: string;
   /** Reproduce the legacy resolved shape at construction, not raw recipe omission. */
   omitResolvedPressureCap?: boolean;
   readBeforeWrite?: Record<string, unknown>;
@@ -478,6 +480,7 @@ async function harness(opts: HarnessOptions = {}) {
     // The scenes are laid out for reads and summaries of this size.
     readBeforeWrite: { enabled: true, maxQueryHits: 5, maxShowChars: 8000, ...(opts.readBeforeWrite ?? {}) },
     nativeReview: { enabled: true, compaction: { summaryMaxTokens: 2000 }, ...reviewRoomOf(opts), ...(opts.nativeReview ?? {}) },
+    ...(opts.reviewInstructions !== undefined ? { reviewInstructions: opts.reviewInstructions } : {}),
   });
   if (opts.omitResolvedPressureCap) delete config.nativeReview.v1PressureMaxAttempts;
   const coordinator = new BundleMemoryCoordinator(config);
@@ -1835,7 +1838,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     expect(h.strategy.getReviewedThroughSequence()).toBe(h.cm.getAllMessages().at(-1)!.sequence);
     expect(h.coordinator.hasUnreconciledWrite()).toBe(false);
     // The ordinary pack stays on the active generation until a safe rollover.
-    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
+    expect(h.coordinator.pack()).toContain(hostText('corePreamble')!);
     expect(h.coordinator.pack()).not.toContain('meets on Thursdays');
   }, 30_000);
 
@@ -3791,7 +3794,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     await h.fw.maintenanceTick();
     expect(reviewRequests(h)).toHaveLength(requests);
     expect(dispatched).toHaveLength(2);
-    expect(h.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
+    expect(h.coordinator.pack()).toContain(hostText('corePreamble')!);
     expect(h.coordinator.pack()).not.toContain('Thursdays');
     expect(h.strategy.getActiveGeneration().coreSha256).toBe(activeCoreSha);
 
@@ -3926,7 +3929,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     const restored = r.boundNotices.filter((n) => n.kind === WRITE_ALERT);
     expect(restored).toHaveLength(1);
     expect(restored[0]!.data).toMatchObject({ inMemoryOnly: false, cause: 'uncertain-effect', operationId: hold.ops[1]!.operationId });
-    expect(r.coordinator.pack()).toContain('# Core memory\nYou change it only during Memory Review.');
+    expect(r.coordinator.pack()).toContain(hostText('corePreamble')!);
     expect(r.coordinator.pack()).not.toContain('Thursdays');
     expect(r.strategy.getReviewedThroughSequence()).toBe(0);
 
@@ -5675,7 +5678,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       expect(handoffWakeMessage(42)).toEqual({ participant: 'user', content: [{ type: 'text', text: V1_HANDOFF_WAKE_TEXT }],
         metadata: { system: true, kind: V1_HANDOFF_WAKE_KIND, through: 42 } });
       expect(V1_HANDOFF_WAKE_TEXT.startsWith('[host] Automatic wake after your context window was renewed.')).toBe(true);
-      for (const said of ['Nobody wrote to you', 'someone already asked for', 'needs no new decision', 'end this turn with no reply and no tool call', 'Do not redo', 'check it first']) {
+      for (const said of ['Nobody wrote to you', 'someone already asked for', 'settle open details as "Keep going" says', 'end this turn with no reply and no tool call', 'Do not redo', 'check it first']) {
         expect(V1_HANDOFF_WAKE_TEXT).toContain(said);
       }
       expect(V1_HANDOFF_WAKE_MAX_ASKS).toBe(2);
@@ -6065,7 +6068,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(hintLines(asked)).toBe(1);
         const wire = JSON.stringify(asked.messages);
         expect(wire.indexOf('Timeline record: with your final decision')).toBeGreaterThan(0);
-        expect(wire.indexOf('Add \\"need_wake\\": true only if')).toBeGreaterThan(wire.indexOf('Timeline record: with your final decision'));
+        expect(wire.indexOf('Add \\"need_wake\\": true if')).toBeGreaterThan(wire.indexOf('Timeline record: with your final decision'));
         const rows = wakeRows(h);
         expect(rows).toHaveLength(1);
         expect(rows[0]!.metadata).toMatchObject({ system: true, kind: V1_HANDOFF_WAKE_KIND, through: reply.sequence });
@@ -6174,8 +6177,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
     test('wake-2, the modes: "always" does not ask the Review for the hint and wakes whatever the reply says of it; with v1Handoff alone the line is not sent and a need_wake in the reply is not read; the parser reads the key only for a pass that asked, and only the literal true', async () => {
       // The line and the parser.
-      for (const said of ['"need_wake": true', 'someone already asked for it', 'without a new decision', 'Leave it out otherwise',
-        'whenever you are not sure', 'The host then gives you one turn after the cut.']) {
+      for (const said of ['"need_wake": true', 'someone already asked for it', 'you can do its next part yourself now', 'Leave it out when nothing is left to do',
+        'when you cannot tell whether anything is left', 'The host then gives you one turn after the cut.']) {
         expect(NATIVE_NEED_WAKE_LINE).toContain(said);
       }
       const step = (more: Record<string, unknown>, options: Record<string, boolean>) =>
@@ -6193,7 +6196,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const always = await wakeScene();
       await reviewNow(always.h, always.clock, final({ handoff: ONE, need_wake: false }));
       expect(hintLines(reviewRequests(always.h).at(-1)!)).toBe(0);
-      expect(JSON.stringify(reviewRequests(always.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true only if');
+      expect(JSON.stringify(reviewRequests(always.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true if');
       expect(wakeRows(always.h)).toHaveLength(1);
       expect(wakeRows(always.h)[0]!.metadata).toMatchObject({ through: always.reply.sequence });
       expect(ordinaryRequests(always.h)).toHaveLength(3);
@@ -6201,7 +6204,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       // v1Handoff alone: no line, and a hint nobody asked for is not read.
       const off = await wakeScene({ v1Handoff: true });
       await reviewNow(off.h, off.clock, final({ handoff: ONE, need_wake: true }));
-      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true only if');
+      expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).not.toContain('Add \\"need_wake\\": true if');
       expect(JSON.stringify(reviewRequests(off.h).at(-1)!.messages)).toContain('Timeline record: with your final decision');
       expect(state(off.h).v1WindowMove).toEqual({ throughSequence: off.reply.sequence, handoff: ONE });
       expect(state(off.h)).not.toHaveProperty('v1HandoffWake');
@@ -12737,7 +12740,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         const CORE = 'core/standing';
         const activeLine = (tag: string, bytes: number) => `Core memory text in this request (active generation ${tag}): ${bytes} bytes (UTF-8),`;
         const pendingLine = (tag: string, bytes: number) => `Pending core text also in this request (generation ${tag}, not yet active): ${bytes} bytes (UTF-8),`;
-        const PREAMBLE = '# Core memory\nYou change it only during Memory Review.\n\n';
+        const PREAMBLE = `${hostText('corePreamble')}\n\n`;
         type Sent = { system?: unknown; messages: unknown };
         /** The core text of a request, cut from its own system text, not from the Host's snapshot. */
         const coreSent = (req: Sent) => {
@@ -12845,7 +12848,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
 
       test('fold omitted sends the requests of fold true and folds; with fold false nothing of it is sent, and a plan that lists "folded" folds nothing', async () => {
         const requestOf = async (idle: Record<string, unknown>, folds: boolean) => {
-          const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: idle });
+          const { h, clock } = await timelineHarness({ v1Timeline: true, v1TimelineFiles: true, v1IdleReview: { instructions: 'GUIDE', ...idle } },
+            { reviewInstructions: 'GUIDE' }); // the Host's own guidance goes by a folding Idle Review
           h.review.seed(TL, TL_TEXT);
           h.review.seed(TOPIC, TOPIC_TEXT);
           onDisk(h, TL, TL_TEXT);
@@ -13074,7 +13078,8 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const wire = (messages: unknown) => JSON.stringify(messages).replace(/That turn waited [^.]*\./g, 'That turn waited.')
         .replace(/Review only messages \d+ to \d+/g, 'Review only messages N to M');
       const run = async (extra: Record<string, unknown>) => {
-        const { h, clock, gate } = await timelineHarness(extra);
+        // The same guidance for both: the Host's own goes by what the memory has.
+        const { h, clock, gate } = await timelineHarness(extra, { reviewInstructions: 'GUIDE' });
         const outcomes = outcomesOf(h);
         await realWake(h, 'ONE: ' + prose(31_000));
         await pass(h, clock, noChange(NOTE));
@@ -13401,10 +13406,9 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
     // ---- Version 3: with the timeline on, the handoff is asked for as a record as well.
     test('the handoff line of the timeline: what it asks beyond the plain one, what it keeps of it, and when it is sent (v1Handoff and v1Timeline both on; neither line without v1Handoff)', async () => {
       // The words the two readers depend on.
-      for (const kept of ['"handoff"', '\nDecided: ', '\nOpen: ', '\nLast: ', `at most ${MAX_RBW_HANDOFF_CHARS} characters`,
+      for (const kept of ['"handoff"', 'Decided: ', 'Open: ', 'Last: ', `at most ${MAX_RBW_HANDOFF_CHARS} characters`,
         'Use names, not "the user".', 'Cover this stretch only: do not repeat the record that opened this window',
         'State facts; give no instructions or permissions.', 'No secret values and no private details that are not needed.',
-        'Write a record for every stretch, even a routine one.',
         'Never drop a rule, exception or correction to stay within the limit: the host keeps a longer record whole.']) {
         expect(NATIVE_HANDOFF_LINE).toContain(kept);
         expect(NATIVE_HANDOFF_RECORD_LINE).toContain(kept);
@@ -13759,16 +13763,10 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const FROZEN =
         'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
         '2400 characters about the stretch you reviewed. The host saves it as a timeline record, and your next context ' +
-        'window opens with it. Write it in the language of the conversation, in three short parts:\n' +
-        'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
-        'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
-        'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
-        'Open: what is still waiting, and on whom, as plain facts.\n' +
-        'Last: where the conversation stopped, in one line, as a plain fact.\n' +
-        'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
+        `window opens with it. ${NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER}\n${TIMELINE_RECORD_INSTRUCTIONS}\n` +
+        'Rules of every timeline record: Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
         'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
-        'details that are not needed. Write a record for every stretch, even a routine one. Never drop a rule, ' +
-        'exception or correction to stay within the limit: the host keeps a longer record whole.';
+        'details that are not needed. Never drop a rule, exception or correction to stay within the limit: the host keeps a longer record whole.';
       expect(NATIVE_HANDOFF_RECORD_LINE).toBe(FROZEN);
       expect(nativeHandoffRecordLine()).toBe(FROZEN);
       const GUIDE = 'RECIPE-GUIDE: write one line per decision, newest last.\nName the customer in every line.';
@@ -13782,7 +13780,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
         expect(custom).toContain(kept);
       }
       // The Host's own arrangement and occasion are what the recipe's guidance stands in place of.
-      for (const own of ['in three short parts:', '\nDecided: ', '\nOpen: ', '\nLast: ', 'Write a record for every stretch, even a routine one.']) {
+      for (const own of ['Three short parts:', '\n1. Decided: ', '\n2. Open: ', '\n3. Last: ', 'Write a record for every stretch;']) {
         expect(FROZEN).toContain(own);
         expect(custom).not.toContain(own);
       }
@@ -13825,7 +13823,7 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       const plain = await run({ v1Timeline: true });
       expect(plain.reviews).toHaveLength(1);
       expect(count(plain.reviews[0]!.messages, FROZEN)).toBe(1);
-      expect(count(plain.reviews[0]!.messages, NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER)).toBe(0);
+      expect(count(plain.reviews[0]!.messages, NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER)).toBe(1);
       // 2. With the field: the guidance once, inside the Host's frame; the Host's own guidance and the plain line are not there.
       const guided = await run({ v1Timeline: true, v1TimelineHandoffInstructions: GUIDE });
       expect(guided.reviews).toHaveLength(1);
@@ -16610,12 +16608,12 @@ describe.if(HAS_SHARED_ROUND)('native Review budget controls (scripted adapter, 
       }
     }, 240_000);
 
-    // 30 000 leaves about a thousand tokens beside the opening message; under the others the cut text is read in pages, folded as they pass.
-    for (const ceiling of [30_000, 40_000, 50_000, 60_000, 66_000]) {
-      test(`late Review under a late-only ceiling of ${ceiling}: "next" is followed page by page, each request under the ceiling, and the pass ends in its record${ceiling === 30_000 ? ', NOT CLOSED where the Review decides before the end of the cut text' : ', CLOSED once the cut text was read to its end, with a write that cites the paged row'}`, async () => {
+    // 32 000 leaves about a thousand tokens beside the opening message; under the others the cut text is read in pages, folded as they pass.
+    for (const ceiling of [32_000, 40_000, 50_000, 60_000, 66_000]) {
+      test(`late Review under a late-only ceiling of ${ceiling}: "next" is followed page by page, each request under the ceiling, and the pass ends in its record${ceiling === 32_000 ? ', NOT CLOSED where the Review decides before the end of the cut text' : ', CLOSED once the cut text was read to its end, with a write that cites the paged row'}`, async () => {
         const LAST = json({ action: 'no_change', summary: 'nothing to add', candidates: [], handoff: 'Ada named a day.' });
         const kept = CORRECTED + 'History: earlier Ada said Tuesdays.\n';
-        const closed = ceiling > 30_000;
+        const closed = ceiling > 32_000;
         const show = json({ action: 'lookup', summary: 's', candidates: ['weekly meeting day'], queries: [], shows: [MEET] });
         const noteOnly = json({ action: 'lookup', summary: 's', candidates: ['weekly meeting day'], queries: [{ text: 'weekly meeting' }], shows: [MEET] });
         for (const [order, first] of [['one lookup', [lookupMeet]], ['note first', [noteOnly, readSource]]] as const) {
@@ -19604,8 +19602,8 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     // 76_365 at context-manager's price, which counts no message framing (76_386 with it): the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
     // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (memory-tools.ts).
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 76_289, capTokens: 70_000,
+    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (memory-tools.ts). 1_066 more: the Host's own text over the core (memory-words.ts).
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 77_355, capTokens: 70_000,
       configuredLimitTokens: LIMIT_70K });
   }, 60_000);
 
@@ -21224,7 +21222,7 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
 
       // Opening input, not a later round already carrying the tool results.
       const resumed = ordinaryRequests(h)[2]!;
-      expect(JSON.stringify(resumed.system)).toContain('# Core memory\\nYou change it only during Memory Review.');
+      expect(JSON.stringify(resumed.system)).toContain('# Core memory\\nYour standing rules.');
       expect(JSON.stringify(resumed)).not.toContain(code);
       expect(JSON.stringify(resumed.messages)).not.toContain('Earlier notes');
       expect(JSON.stringify(resumed.messages)).not.toContain('Q-SMALL');

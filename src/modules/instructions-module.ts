@@ -42,6 +42,9 @@ export interface InstructionsModuleConfig {
 export const DEFAULT_INSTRUCTIONS_PATH = 'instructions/AGENTS.md';
 export const DEFAULT_INSTRUCTIONS_HEADER =
   '# Shared operating instructions (live document)';
+/** What stands over the file where the recipe has no heading: one in the agent's own folder `files` is no shared document. */
+export const instructionsHeader = (path: string): string =>
+  path.startsWith('files/') ? `# Instructions from the file ${path.slice('files/'.length)} in your folder of files` : DEFAULT_INSTRUCTIONS_HEADER;
 export const DEFAULT_INSTRUCTIONS_MAX_BYTES = 32768;
 
 export class InstructionsModule implements Module {
@@ -71,7 +74,7 @@ export class InstructionsModule implements Module {
 
   constructor(config: InstructionsModuleConfig) {
     this.path = config.path ?? DEFAULT_INSTRUCTIONS_PATH;
-    this.header = config.header ?? DEFAULT_INSTRUCTIONS_HEADER;
+    this.header = config.header ?? instructionsHeader(this.path);
     this.maxBytes = config.maxBytes ?? DEFAULT_INSTRUCTIONS_MAX_BYTES;
     this.position = config.position ?? 'system';
     this.agentName = config.agentName;

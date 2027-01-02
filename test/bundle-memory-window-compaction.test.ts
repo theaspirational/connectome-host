@@ -377,7 +377,7 @@ describe('every start of a Review', () => {
     writeFileSync(join(dir, 'bundle/core/standing.md'), '---\ntype: Memory\ntitle: Standing context\ndescription: Synthetic core.\n---\nSynthetic core.\n');
     writeFileSync(join(dir, 'bundle/meta/extraction-plan.md'), '---\ntype: ExtractionPlan\ntypes: [Memory, timeline]\n---\nSynthetic plan.\n');
     const { h, clock } = await scene(48_000, { reuseDir: dir, nativeReview: { v1IdleReview: { fold: true, quietAfterMs: 7_200_000 }, v1TimelineFiles: true } });
-    await fill(h, 5, 9_500);
+    await fill(h, 5, 8_500);
     h.scripted.reviews.push(says('SUMMARY-ONE'), noChange(RECORD));
     clock.now += 7_300_000;
     await h.fw.maintenanceTick();

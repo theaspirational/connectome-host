@@ -9,6 +9,7 @@
  */
 import { describe, test, expect } from 'bun:test';
 import { validateRecipe, type Recipe } from '../src/recipe.js';
+import { readerVoice } from '../src/agent-words.js';
 import { buildSubconsciousConfig, dendriteCreateOptions } from '../src/framework-strategy.js';
 
 function baseRecipe(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -87,13 +88,13 @@ describe('validateRecipe — subconscious schema', () => {
       .not.toThrow();
   });
 
-  test('reader "forks": model and voice are required; its keys are its own', () => {
+  test('reader "forks": model is required, and a voice left out is the Host\'s own; its keys are its own', () => {
     const forks = { enabled: true, reader: 'forks', model: 'claude-sonnet-4-5', voice: 'You are reading for sherlock.' };
     expect(validateRecipe(baseRecipe({ subconscious: forks })).subconscious).toEqual(forks);
     expect(() => validateRecipe(baseRecipe({ subconscious: { enabled: true, reader: 'forks', voice: 'v' } })))
       .toThrow(/subconscious\.model must be a non-empty string for reader "forks": say whose weights run the fork/);
-    expect(() => validateRecipe(baseRecipe({ subconscious: { enabled: true, reader: 'forks', model: 'm' } })))
-      .toThrow(/subconscious\.voice must be a non-empty string/);
+    const { voice: _, ...silent } = forks;
+    expect(buildSubconsciousConfig(validateRecipe(baseRecipe({ subconscious: silent })), 'sherlock', 'UTC')).toMatchObject({ voice: readerVoice(undefined) });
     expect(() => validateRecipe(baseRecipe({ subconscious: { ...forks, systemPrompt: MODE } })))
       .toThrow('Recipe subconscious.systemPrompt is for reader "persistent", and this recipe\'s reader is "forks". Remove systemPrompt, or set subconscious.reader to "persistent" and remove voice, which only reader "forks" takes.');
     expect(() => validateRecipe(baseRecipe({ subconscious: { enabled: true, reader: 'elsewhere', systemPrompt: MODE } })))
@@ -160,7 +161,7 @@ describe('validateRecipe — subconscious schema', () => {
     expect(() => validateRecipe(baseRecipe({ subconscious: { enabled: true, reader: 'persistent', voice: 'v', model: 'm' } })))
       .toThrow('Recipe subconscious.voice is for reader "forks", and this recipe\'s reader is "persistent". Remove voice, or set subconscious.reader to "forks".');
     expect(() => validateRecipe(baseRecipe({ subconscious: { enabled: true, systemPrompt: MODE, forkIdleTimeoutMs: 1000 } })))
-      .toThrow('Recipe subconscious.forkIdleTimeoutMs is for reader "forks", and this recipe\'s reader is "persistent". Remove forkIdleTimeoutMs, or set subconscious.reader to "forks" and give model and voice, which reader "forks" needs, and remove systemPrompt, which only reader "persistent" takes.');
+      .toThrow('Recipe subconscious.forkIdleTimeoutMs is for reader "forks", and this recipe\'s reader is "persistent". Remove forkIdleTimeoutMs, or set subconscious.reader to "forks" and give model, which reader "forks" needs, and remove systemPrompt, which only reader "persistent" takes.');
   });
 
   test('reader "persistent", stated: the value rules are the same as when it is implied', () => {

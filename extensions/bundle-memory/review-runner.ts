@@ -2,6 +2,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { TIMELINE_RECORD_INSTRUCTIONS } from './memory-words.js';
 import {
   digest,
   OkfyDeleteRefusedError,
@@ -1254,26 +1255,20 @@ export const NATIVE_HANDOFF_RECORD_RULES = DEFAULT_REVIEW_PROMPTS.text('handoffR
 /** The record line's closing: a longer Timeline record is kept whole. */
 export const NATIVE_HANDOFF_RECORD_CLOSING = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.closing');
 /**
- * What stands before a recipe's guidance in the record line (nativeReview.v1TimelineHandoffInstructions).
+ * What stands before the guidance in the record line (nativeReview.v1TimelineHandoffInstructions).
  * The guidance is trusted operator text on what is worth noting and how to arrange it.
  * It is below the Host's protocol, as REVIEW_GUIDANCE_HEADER's is; the Host does not interpret it.
  */
 export const NATIVE_HANDOFF_RECORD_GUIDANCE_HEADER = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.guidanceHeader');
-/** What stands after a recipe's guidance, before the Host's rules. */
+/** What stands after that guidance, before the Host's rules. */
 export const NATIVE_HANDOFF_RECORD_RULES_HEADER = DEFAULT_REVIEW_PROMPTS.text('handoffRecord.rulesHeader');
 
 /**
- * The record line a Review is sent. Without recipe guidance: the opening, the arrangement, the rules, the
- * occasion and the closing. With it, the opening, the guidance in place of the arrangement and the occasion,
- * then the rules and the closing.
+ * The record line a Review is sent: the opening, the guidance on what to note and how to arrange it (the recipe's, or the
+ * Host's own), the rules and the closing.
  */
-export function nativeHandoffRecordLine(instructions?: string, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
-  const opening = p.text('handoffRecord.opening', { maxChars: MAX_RBW_HANDOFF_CHARS });
-  if (instructions === undefined) {
-    return opening + p.text('handoffRecord.arrangement') + p.text('handoffRecord.rules') +
-      p.text('handoffRecord.occasion') + p.text('handoffRecord.closing');
-  }
-  return `${opening}${p.text('handoffRecord.guidanceHeader')}\n${instructions}\n` +
+export function nativeHandoffRecordLine(instructions: string = TIMELINE_RECORD_INSTRUCTIONS, p: ReviewPrompts = DEFAULT_REVIEW_PROMPTS): string {
+  return `${p.text('handoffRecord.opening', { maxChars: MAX_RBW_HANDOFF_CHARS })}${p.text('handoffRecord.guidanceHeader')}\n${instructions}\n` +
     p.text('handoffRecord.rulesHeader') + p.text('handoffRecord.rules') + p.text('handoffRecord.closing');
 }
 export const NATIVE_HANDOFF_RECORD_LINE = nativeHandoffRecordLine();
@@ -3962,8 +3957,8 @@ async function runReadBeforeWriteReview(params: {
     ? p.paragraphs('pilot')
     // gap-review-5: a late pass has the Host's own lines only. The recipe's Review instructions are written
     // for an ordinary Review. Only the late protocol describes its source and later-decision check.
-    : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.config.reviewInstructions,
-        native || late ? planLimit : 1, native !== undefined, native?.idleReview?.instructions, p,
+    : readBeforeWriteProtocolLines(currentGen.tag, rbw, late ? undefined : coordinator.guidance.review,
+        native || late ? planLimit : 1, native !== undefined, native?.idleReview ? coordinator.guidance.idle : undefined, p,
         pressureRecord ? 'pressure' : gapRecord ? 'gap' : native?.recordOnly ? 'idle' : undefined);
 
   const initialPrompt = native

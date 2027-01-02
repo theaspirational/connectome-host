@@ -1,4 +1,5 @@
 import './bundle-memory-host.js';
+import { hostText } from '../extensions/bundle-memory/review-prompts.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   chmodSync,
@@ -429,7 +430,7 @@ describe('Bundle Memory Pilot — Connectome-host worktree slice', () => {
     expect(completedTurns).toBe(1);
     expect(spy.streamRequests.length).toBe(1);
     const sysPrompt = systemTextOf(spy.streamRequests[0]!);
-    expect(sysPrompt.trimStart()).toStartWith('# DNA\n\n' + FIRST_BODY + '\n\n' + SECOND_BODY + '\n# Core memory\nYou change it only during Memory Review.');
+    expect(sysPrompt.trimStart()).toStartWith(hostText('dnaPreamble') + '\n\n' + FIRST_BODY + '\n\n' + SECOND_BODY + '\n' + hostText('corePreamble'));
     expect(sysPrompt).not.toContain('description: Synthetic rules for the pilot.');
     expect(sysPrompt.split('# Pilot Disclosure')).toHaveLength(2);
     expect(sysPrompt).toContain('Initial gen.0 operator baseline.');

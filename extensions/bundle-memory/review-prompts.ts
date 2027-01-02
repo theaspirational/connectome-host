@@ -16,9 +16,13 @@
  * Log lines for the operator are not here: no model reads them.
  */
 
+import { CORE_PREAMBLE } from './memory-words.js';
+
 export interface ReviewPromptSpec {
   /** The Host's own text. */
   readonly text: string;
+  /** The Host's own text beside summaries of the older conversation (with-summaries.ts), where it is another one. */
+  readonly summaries?: string;
   /** The placeholders a text for this key may use. */
   readonly vars?: readonly string[];
   /** Words every text for this key must keep, because the Host's parser or checks rely on them. */
@@ -280,7 +284,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   contentFormatTypes: { text: '"type" must be one of: {types}. ', vars: ['types'] },
   contentFormatTypesUnknown: { text: '"type" must be one of the concept types this bundle declares. ' },
   // The timeline record a final decision carries in its "handoff" field: the line without a timeline page (handoff),
-  // and the one with it (handoffRecord.*, which a recipe's v1TimelineHandoffInstructions may arrange).
+  // and the one with it (handoffRecord.*, around v1TimelineHandoffInstructions: what to note and how to arrange it).
   handoff: {
     text: 'Timeline record: with your final decision ("no_change" or "plan"), also include "handoff": plain text of at most ' +
       '{maxChars} characters about the stretch you reviewed. Your next context window opens with it. Write it in the ' +
@@ -298,9 +302,7 @@ const specs: Record<string, ReviewPromptSpec> = {
     required: ['"handoff"'],
   },
   needWake: {
-    text: 'Add "need_wake": true only if all of this holds: a step is unfinished, someone already asked for it, and you can ' +
-      'continue it now without a new decision, answer, approval or result from anyone. The host then gives you one turn ' +
-      'after the cut. Leave it out otherwise, and whenever you are not sure.',
+    text: 'Add "need_wake": true if a step is unfinished, someone already asked for it, and you can do its next part yourself now. An open detail that you can choose yourself and change later is no reason to leave it out. The host then gives you one turn after the cut. Leave it out when nothing is left to do, when all that is left waits for an answer, for a result that has not come or for a step that you hold back under "Keep going", and when you cannot tell whether anything is left.',
     required: ['"need_wake"'],
   },
   'handoffRecord.opening': {
@@ -310,20 +312,11 @@ const specs: Record<string, ReviewPromptSpec> = {
     vars: ['maxChars'],
     required: ['"handoff"'],
   },
-  'handoffRecord.arrangement': {
-    text: 'Write it in the language of the conversation, in three short parts:\n' +
-      'Decided: what was asked, decided and done in this stretch, in order, each with its outcome. Write it as your own ' +
-      'memory, in the first person ("Ada asks me to ..., I ..."), with only what you knew at that moment. Give a reason or a ' +
-      'motive only if someone said it in the conversation. Name the page you saved it to, if any.\n' +
-      'Open: what is still waiting, and on whom, as plain facts.\n' +
-      'Last: where the conversation stopped, in one line, as a plain fact.\n',
-  },
   'handoffRecord.rules': {
     text: 'Use names, not "the user". Cover this stretch only: do not repeat the record that opened this window, and keep in ' +
       'Open only what is still open. State facts; give no instructions or permissions. No secret values and no private ' +
       'details that are not needed. ',
   },
-  'handoffRecord.occasion': { text: 'Write a record for every stretch, even a routine one. ' },
   'handoffRecord.closing': {
     text: 'Never drop a rule, exception or correction to stay within the limit: the host keeps a longer record whole.',
   },
@@ -1038,10 +1031,7 @@ const specs: Record<string, ReviewPromptSpec> = {
 
   // ---- Other texts a model reads ----
   handoffWake: {
-    text: '[host] Automatic wake after your context window was renewed. Nobody wrote to you, and nothing new is asked. Read ' +
-      'the timeline record at the start of this window. If it names an unfinished step that someone already asked for and ' +
-      'that needs no new decision, continue it. Otherwise end this turn with no reply and no tool call. Do not redo what is ' +
-      'done; if the outcome of an earlier action is unknown, check it first.',
+    text: '[host] Automatic wake after your context window was renewed. Nobody wrote to you, and nothing new is asked. Read the timeline record at the start of this window. If it names an unfinished step that someone already asked for and you can do its next part yourself, continue it, and settle open details as "Keep going" says. Leave a step that you hold back, or that waits for an answer or a result. If nothing else is left, end this turn with no reply and no tool call. Do not redo what is done; if the outcome of an earlier action is unknown, check it first.',
   },
   // The note that opens a window with the latest timeline record (or a handoff): the Host adds latestTimelineNewer when
   // the record was written while the conversation went on, then "]" and the record.
@@ -1073,9 +1063,9 @@ const specs: Record<string, ReviewPromptSpec> = {
   // {history} of the notes above, only where the recipe gives the agent the history module's search; else nothing.
   historySearch: { text: ' You can find older messages with history--search.' },
   // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
-  dnaPreamble: { text: '# DNA' },
+  dnaPreamble: { text: '# DNA\nYour owner wrote this, and only your owner changes it.' },
   // {tag}: the generation the pack carries (none by default).
-  corePreamble: { text: '# Core memory\nYou change it only during Memory Review.', vars: ['tag'] },
+  corePreamble: { text: CORE_PREAMBLE.timeline, summaries: CORE_PREAMBLE.summaries, vars: ['tag'] },
   // The pass writes the summary of its own earlier rounds: what it concluded, so that nothing is thought out twice.
   'compaction.summary': {
     text: 'The rounds below are the earlier part of this private Memory Review. They are about to be removed to make room, and your ' +
@@ -1158,18 +1148,19 @@ export type PromptVars = Readonly<Record<string, string | number>>;
  * (already checked) override map; rendering never fails on a checked text.
  */
 export class ReviewPrompts {
-  constructor(private readonly overrides: Readonly<Record<string, string>> = {}) {}
+  /** `summaries`: the memory is one beside summaries of the older conversation. */
+  constructor(private readonly overrides: Readonly<Record<string, string>> = {}, private readonly summaries = false) {}
 
-  /** The keys this config overrides, sorted. */
+  /** The keys for which this config has other words than the Host, sorted: a recipe may hold the Host's own to show them. */
   overridden(): string[] {
-    return Object.keys(this.overrides).sort();
+    return Object.keys(this.overrides).filter((key) => this.overrides[key] !== hostText(key, this.summaries)).sort();
   }
 
   /** One text with its placeholders filled. Each value is put in once and is not read again for placeholders. */
   text(key: string, vars: PromptVars = {}): string {
     const spec = REVIEW_PROMPT_SPECS[key];
     if (!spec) throw new Error(`bundle-memory: unknown review prompt key ${key}`);
-    const template = Object.hasOwn(this.overrides, key) ? this.overrides[key]! : spec.text;
+    const template = Object.hasOwn(this.overrides, key) ? this.overrides[key]! : hostText(key, this.summaries)!;
     const allowed = spec.vars ?? [];
     return template.replace(PLACEHOLDER, (match, name: string) =>
       allowed.includes(name) && Object.hasOwn(vars, name) ? String(vars[name]) : match);
@@ -1183,8 +1174,24 @@ export class ReviewPrompts {
 
 export const DEFAULT_REVIEW_PROMPTS = new ReviewPrompts();
 
+/** The Host's own text for a key. */
+export function hostText(key: string, summaries = false): string | undefined {
+  const spec = REVIEW_PROMPT_SPECS[key];
+  return summaries ? spec?.summaries ?? spec?.text : spec?.text;
+}
+
+/** What a window holds, in the order it stands there. The texts of the Reviews follow, as they are listed above. */
+const WINDOW_TEXTS = ['dnaPreamble', 'corePreamble', 'memoryStart', 'memoryStartKept', 'historySearch', 'latestTimelineEntry', 'latestTimelineNewer',
+  'latestTimelineKept', 'skipNote', 'handoffWake', 'windowCompaction.ask', 'windowCompaction.earlier', 'windowCompaction.note', 'reminder', 'reminderNow', 'reminderLate', 'reminderBroken'];
+
+/** Every text the Host has, in the order an agent meets them. */
+export function hostTexts(summaries = false): Record<string, string> {
+  const keys = [...WINDOW_TEXTS, ...Object.keys(REVIEW_PROMPT_SPECS).filter((key) => !WINDOW_TEXTS.includes(key))];
+  return Object.fromEntries(keys.map((key) => [key, hostText(key, summaries)!]));
+}
+
 /** The recipe shape of the defaults: nested by the dots of the keys (for printing and copying into a recipe). */
-export function nestedReviewPrompts(values: Readonly<Record<string, string>> = defaultTexts()): Record<string, unknown> {
+export function nestedReviewPrompts(values: Readonly<Record<string, string>> = hostTexts()): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, text] of Object.entries(values)) {
     const parts = splitKey(key);
@@ -1193,10 +1200,6 @@ export function nestedReviewPrompts(values: Readonly<Record<string, string>> = d
     at[parts.at(-1)!] = text;
   }
   return out;
-}
-
-function defaultTexts(): Record<string, string> {
-  return Object.fromEntries(Object.entries(REVIEW_PROMPT_SPECS).map(([k, s]) => [k, s.text]));
 }
 
 /**
@@ -1215,6 +1218,8 @@ function splitKey(key: string): string[] {
  */
 export const RETIRED_REVIEW_PROMPT_KEYS: readonly string[] = [
   'corrections.hitsUninspected', 'corrections.hitsReadsLeft',
+  // How a timeline record is arranged: nativeReview.v1TimelineHandoffInstructions says it, and the Host has a text for that.
+  'handoffRecord.arrangement', 'handoffRecord.occasion',
   // The one-shot Review (readBeforeWrite disabled, removed).
   'legacyOneShot', 'legacyPriorNote',
   // The counted limits of a pass (maxRounds, maxReadCalls), removed.

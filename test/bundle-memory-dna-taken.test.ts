@@ -1,5 +1,6 @@
 // Under gitPublication a committed change of dna/ is in the agent's next window, and until then the window keeps the DNA it began
 // with. Nothing that stands in dna/ stops the agent. A real Chronicle store and Git bundle, a scripted OKFy, no provider.
+import { hostText } from '../extensions/bundle-memory/review-prompts.js';
 import './bundle-memory-host.js';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -308,7 +309,7 @@ test('a core page that has the words of the DNA stays in the core', async () => 
   commit();
   const text = newWindow(h);
   expect(text).toContain('A fictional team.');
-  expect(text).toStartWith('# DNA\n\nteam\n');
+  expect(text).toStartWith(`${hostText('dnaPreamble')}\n\nteam\n`);
 }, 60_000);
 
 test('the service home tells each of them from its own values; what is not of the form goes into no post', async () => {

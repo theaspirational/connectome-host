@@ -4078,7 +4078,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       const idle = trigger === 'early' || trigger === 'cache-ttl' || trigger === 'quiet';
       const idleReview = idle ? this.config.nativeReview.v1IdleReview : undefined;
       // Step 2 works from the record of step 1, so that one is asked for whether or not v1Handoff opens a window with it.
-      const instructions = this.config.nativeReview.v1TimelineHandoffInstructions;
+      const instructions = this.coordinator.guidance.record;
       const pass: NativeReviewPassOptions = topic ? this.v1EndsTopic(native.pass, topic) : !idleReview ? native.pass : !this.v1Tidies ? { ...native.pass, idleReview }
         : { ...native.pass, recordOnly: true, handoff: true, handoffRecord: true, ...(instructions !== undefined ? { handoffInstructions: instructions } : {}) };
       const started = this.executeReviewPass('native', ctx, native.backlogKey, pass, native.source,
@@ -4694,8 +4694,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
                   ...(cfg.v1Timeline && !this.v1TimelineOff
                     ? {
                         handoffRecord: true,
-                        ...(cfg.v1TimelineHandoffInstructions !== undefined
-                          ? { handoffInstructions: cfg.v1TimelineHandoffInstructions }
+                        ...(this.coordinator.guidance.record !== undefined
+                          ? { handoffInstructions: this.coordinator.guidance.record }
                           : {}),
                       }
                     : {}),
@@ -9522,7 +9522,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       effectiveNativeOutputReserveTokens(cfg.outputReserveTokens, V1_LATE_MAX_TOKENS);
     const fits = (request: Parameters<RequestTokenEstimator>[0]): boolean => this.nativeRequestEstimator(request) <= most;
     const system = this.coordinator.pack();
-    const instructions = cfg.v1Timeline ? cfg.v1TimelineHandoffInstructions : undefined;
+    const instructions = cfg.v1Timeline ? this.coordinator.guidance.record : undefined;
     const promptOver = (transcript: string): string => recordOnlyPrompt({ transcript, prompts: p,
       ...(recovery.done ? { done: recovery.done } : {}), ...(instructions !== undefined ? { instructions } : {}) });
     const input: LateTranscriptInput = {

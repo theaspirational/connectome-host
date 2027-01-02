@@ -71,7 +71,7 @@ describe('one message for every fault that one parse can judge', () => {
     expect(forks).toContain('Recipe subconscious has unknown key "voise" (did you mean "voice"?); it takes ');
     const persistent = refusal(() => validateRecipe(base({ subconscious: { enabled: true, systemPrompt: 'p', forkIdleTimeoutMs: 1000 } })));
     expect(persistent).toBe('Recipe subconscious.forkIdleTimeoutMs is for reader "forks", and this recipe\'s reader is "persistent". ' +
-      'Remove forkIdleTimeoutMs, or set subconscious.reader to "forks" and give model and voice, which reader "forks" needs, ' +
+      'Remove forkIdleTimeoutMs, or set subconscious.reader to "forks" and give model, which reader "forks" needs, ' +
       'and remove systemPrompt, which only reader "persistent" takes. ' +
       'Reader "persistent" takes enabled, reader, name, model, systemPrompt, allowChannelSpeech and reAnchorFraction.');
   });

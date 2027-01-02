@@ -42,7 +42,8 @@ import {
 import { REVIEW_EVIDENCE_INCOMPLETE_KIND, reviewEvidenceText } from './notices/review-evidence-notice.js';
 import { LATE_BUDGET_UNKNOWN, LATE_ROUTE_FAILED } from './late-budget.js';
 import { currentPrivateProviderAttempt } from './host-private-attempts.js';
-import { DEFAULT_REVIEW_PROMPTS, ReviewPrompts } from './review-prompts.js';
+import { DEFAULT_REVIEW_PROMPTS, hostText, ReviewPrompts } from './review-prompts.js';
+import { IDLE_REVIEW_INSTRUCTIONS, REVIEW_INSTRUCTIONS, TIMELINE_RECORD_INSTRUCTIONS } from './memory-words.js';
 
 export const DEFAULT_REVIEW_WRITE_ALERT_KIND = 'bundle-review-write-uncertain';
 /** A fixed lowercase stage token (a native pass's failure detail or correction code). */
@@ -416,10 +417,11 @@ export class BundleMemoryCoordinator {
     this.config = config;
     this.store = new BundleStore(config);
     // Keys only: the recipe's texts themselves stay out of the log.
-    if (config.prompts) console.log(`[bundle-memory] Review texts from the recipe: ${Object.keys(config.prompts).sort().join(', ')}`);
+    const own = Object.entries(config.prompts ?? {}).filter(([key, text]) => text !== hostText(key) && text !== hostText(key, true)).map(([key]) => key).sort();
+    if (own.length > 0) console.log(`[bundle-memory] Texts that the recipe words in its own way: ${own.join(', ')}`);
   }
 
-  private reviewPromptsCache: ReviewPrompts | null = null;
+  private reviewPromptsCache: { summaries: boolean; texts: ReviewPrompts } | undefined;
 
   /** The Review texts: the recipe's prompts over the Host's defaults. */
   /** The `facts` option as it runs, or undefined when it is off. */
@@ -449,10 +451,25 @@ export class BundleMemoryCoordinator {
   }
 
   get reviewPrompts(): ReviewPrompts {
-    if (!this.reviewPromptsCache) {
-      this.reviewPromptsCache = this.config.prompts ? new ReviewPrompts(this.config.prompts) : DEFAULT_REVIEW_PROMPTS;
+    if (this.reviewPromptsCache?.summaries !== this.foldsIntoSummaries) {
+      const own = this.config.prompts ?? {};
+      this.reviewPromptsCache = { summaries: this.foldsIntoSummaries,
+        texts: this.config.prompts || this.foldsIntoSummaries ? new ReviewPrompts(own, this.foldsIntoSummaries) : DEFAULT_REVIEW_PROMPTS };
     }
-    return this.reviewPromptsCache;
+    return this.reviewPromptsCache!.texts;
+  }
+
+  /** The guidance of the Reviews (memory-words.ts): the recipe's, and where it has none the Host's own, for what this memory does at all.
+   *  A memory with neither a timeline nor summaries has none of the Host's: both wordings send the agent to one of the two. */
+  get guidance(): { review?: string; record?: string; idle?: string } {
+    const { readBeforeWrite, reviewInstructions, nativeReview: { pilotItinerary, v1Timeline, v1IdleReview, v1TimelineHandoffInstructions } } = this.config;
+    const way = this.foldsIntoSummaries ? 'summaries' : v1Timeline ? 'timeline' : undefined;
+    const review = reviewInstructions ?? (way && readBeforeWrite.enabled && !pilotItinerary ? REVIEW_INSTRUCTIONS[way] : undefined);
+    const record = v1TimelineHandoffInstructions ?? (way === 'timeline' ? TIMELINE_RECORD_INSTRUCTIONS : undefined);
+    const idle = v1IdleReview && (v1IdleReview.instructions ?? (way && IDLE_REVIEW_INSTRUCTIONS[way]));
+    return {
+      ...(review !== undefined ? { review } : {}), ...(record !== undefined ? { record } : {}), ...(idle !== undefined ? { idle } : {}),
+    };
   }
 
   bindRuntime(agentName: string, notifyOps: OpsNotifier | null, hooks?: BundleRuntimeHooks): void {

@@ -127,13 +127,14 @@ export async function until(done: () => boolean, what: string, each: () => void 
 }
 
 /** A whole Host over the same store and bundle. Its ordinary requests hold 70,000 tokens: 80% of the limit. */
-/** `summaries`: the agent's older messages are folded into summaries (with-summaries.ts), and `strategy` is the memory beside them. */
-export async function boot(nativeReview: Record<string, unknown> = {}, { summaries = false } = {}) {
+/** `config`: more of the extension's settings. `summaries`: the agent's older messages are folded into summaries (with-summaries.ts), and `strategy` is the memory beside them. */
+export async function boot(nativeReview: Record<string, unknown> = {}, { summaries = false, config = {} as Record<string, unknown> } = {}) {
   const coordinator = new BundleMemoryCoordinator(resolveBundleMemoryConfig({
-    bundlePath: bundle, gitPublication: true, readBeforeWrite: { enabled: true },
+    bundlePath: bundle, gitPublication: true, readBeforeWrite: { enabled: true }, ...config,
     nativeReview: { enabled: true, v1Window: true, v1AutoStart: true, v1Timeline: true, lookupReserveTokens: 0,
       reviewCeilingTokens: 100_000, ...nativeReview } }));
   const folding = summaries ? new BundleMemoryWithSummariesStrategy(coordinator, 'gpt-5.4', {}, false, () => Date.now() + clock) : null;
+  coordinator.foldsIntoSummaries = summaries; // as the extension sets it from the recipe's strategy
   const strategy = folding?.memory ?? new BundleMemoryStrategy(coordinator, 'gpt-5.4', () => Date.now() + clock);
   const module = new BundleMemoryModule(coordinator, async () => reviewClient(coordinator));
   const inbox: Module = {

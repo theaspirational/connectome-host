@@ -419,7 +419,7 @@ export interface NativeReviewConfig {
   /**
    * Recipe guidance on what to note in the handoff when it is also the
    * record of the stretch: what is worth noting, how to arrange it, when
-   * to leave it out. It stands in place of the Host's own guidance inside
+   * to leave it out. It stands in place of the Host's own (memory-words.ts) inside
    * the record line (NATIVE_HANDOFF_RECORD_LINE), between the Host's
    * opening and its rules. The field, the 2400-character limit and the
    * rules (facts only, no instructions, no permissions, not memory) stay

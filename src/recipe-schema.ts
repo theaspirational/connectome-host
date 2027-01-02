@@ -2665,7 +2665,7 @@ const forkReaderShape = {
   reader: z.literal('forks'),
   model: nonBlankText('a non-empty string for reader "forks": say whose weights run the fork ' +
     '(the agent\'s own model for a copy of the resident, or another by name)'),
-  voice: nonBlankText('a non-empty string for reader "forks"'),
+  voice: nonBlankText('a non-empty string for reader "forks"').optional(),
   allowChannelSpeech: trueOrFalse().optional(),
   forkIdleTimeoutMs: aboveZero('a positive finite number of milliseconds').optional(),
 };
@@ -2708,7 +2708,7 @@ function otherReadersKeys(reader: 'persistent' | 'forks'): (issue: z.core.$ZodRa
  *   The fork shares the resident's provider prefix. `model` says whose
  *   weights run the fork and is never defaulted — the resident's own model
  *   for a copy of the resident, or another by name. `voice` is the reader's
- *   voice block, delivered to each fork after the fork point with the held
+ *   voice block, the host's own where it is left out (src/agent-words.ts), delivered to each fork after the fork point with the held
  *   traffic, never a system prompt. Two of the framework's fields are
  *   function-valued, so a recipe cannot state them: the host supplies
  *   `strategyFactory`, a fresh instance of the recipe's strategy per fork
@@ -3112,7 +3112,7 @@ export function parseToolLifecycle(value: unknown, where: string): RecipeToolLif
 }
 
 type PersistentArm = Extract<z.output<typeof subconscious>, { systemPrompt: string }>;
-type ForkArm = Extract<z.output<typeof subconscious>, { voice: string }>;
+type ForkArm = Extract<z.output<typeof subconscious>, { reader: 'forks' }>;
 
 /** The recipe as the load gives it. */
 export type Recipe = z.output<typeof recipeSchema>;

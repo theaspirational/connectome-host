@@ -1,3 +1,4 @@
+import { readerVoice } from './agent-words.js';
 import {
   AutobiographicalStrategy,
   PassthroughStrategy,
@@ -243,7 +244,7 @@ export function buildSubconsciousConfig(
   if (sub.reader !== 'forks') return sub;
   // A strategy that makes its fork's own compaction makes it for the reader's model; any other is the agent's, whose folds it reuses.
   const compacts = extensions?.compactingSubagents.has(recipe.agent.strategy?.type ?? '') === true;
-  return { ...sub, strategyFactory: () => buildFrameworkStrategy(recipe, compacts ? sub.model ?? model : model, timeZone, extensions, undefined, true) };
+  return { ...sub, voice: sub.voice ?? readerVoice(recipe.agent.strategy?.type), strategyFactory: () => buildFrameworkStrategy(recipe, compacts ? sub.model ?? model : model, timeZone, extensions, undefined, true) };
 }
 
 /**

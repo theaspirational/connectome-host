@@ -10,6 +10,7 @@
  * cannot be avoided is laid out first exactly as its rounds would send it (`leastConversation`): where that does not fit,
  * or cannot reach the end of the cut parts, not even the first request is sent.
  */
+import { TIMELINE_RECORD_INSTRUCTIONS } from './memory-words.js';
 import type { ContentBlock, Membrane, NormalizedMessage, NormalizedRequest } from '@animalabs/membrane';
 import type { LateSourceReader } from './late-transcript.js';
 import type { ReviewPrompts } from './review-prompts.js';
@@ -35,7 +36,7 @@ export function recordOnlyPrompt(input: {
   transcript: string; done?: { summary: string; writes: readonly string[] }; instructions?: string; prompts: ReviewPrompts;
 }): string {
   const p = input.prompts;
-  const { done, instructions } = input;
+  const { done, instructions = TIMELINE_RECORD_INSTRUCTIONS } = input;
   return [
     p.text('recordOnly.intro'),
     ...(done ? [p.text('recordOnly.done', {
@@ -43,8 +44,7 @@ export function recordOnlyPrompt(input: {
       writes: done.writes.length > 0 ? p.text('recordOnly.wrote', { pages: done.writes.join(', ') }) : '',
     })] : []),
     p.text('recordOnly.reply', { maxChars: MAX_RBW_HANDOFF_CHARS }),
-    instructions === undefined ? p.text('handoffRecord.arrangement').trim()
-      : `${p.text('handoffRecord.guidanceHeader')}\n${instructions}`,
+    `${p.text('handoffRecord.guidanceHeader')}\n${instructions}`,
     p.text('handoffRecord.rules').trim(),
     p.text('handoffRecord.closing'),
     p.text('recordOnly.end'),

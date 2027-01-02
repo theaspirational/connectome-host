@@ -314,8 +314,11 @@ to update an existing note versus return `no_change`. Put it next to
 "reviewInstructions": "Retain standing decisions, schedules and stated preferences; skip greetings and one-off chatter. When a statement contradicts an existing note, update that note and keep who said it and when. Return no_change when the notes already say the same thing."
 ```
 
-- **Omitted (the default):** Review requests are byte-for-byte what they were
-  before this option existed.
+- **Omitted (the default):** the Host's own guidance (`memory-words.ts`), in the
+  wording for a memory with a timeline (`v1Timeline`) or for one beside summaries.
+  A memory with neither has none. So with the guidance of an Idle Review
+  (`v1IdleReview.instructions`) and of a timeline record
+  (`v1TimelineHandoffInstructions`).
 - **What it is:** one plain string of trusted operator guidance, trimmed, at
   most 2000 UTF-16 code units after trimming (characters as JavaScript counts
   them, not tokens). Among ASCII control characters (C0 U+0000-U+001F and DEL
@@ -378,6 +381,17 @@ recipe may give its own wording for any of them under
 ```sh
 bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts                # the Host's texts
 bun extensions/bundle-memory/scripts/bundle-memory-prompts.ts recipe.json    # what this recipe's Review gets
+```
+
+A recipe that ships with a release can show them all. This writes every text of the
+Host into it, in the order of the context, with the guidance of section 7, the
+`voice` of the reader and the heading over AGENTS.md; `--check` changes nothing and
+fails where the recipe has others. A recipe with the Host's own words counts as one
+that words nothing itself:
+
+```sh
+bun scripts/recipe-texts.ts recipe.json
+bun scripts/recipe-texts.ts --check recipe.json
 ```
 
 ```json

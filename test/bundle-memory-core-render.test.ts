@@ -4,6 +4,7 @@
  * (type, title, description, identity, generated, evidence.ref) stays in the
  * file bytes and in the snapshot digest, unchanged. Offline.
  */
+import { hostText } from '../extensions/bundle-memory/review-prompts.js';
 import './bundle-memory-host.js';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
@@ -66,7 +67,7 @@ describe('core snapshot prompt render: Markdown body only, digest over the full 
     const core = coordinator.loadDiskCore(dna.text);
     coordinator.installActiveCore(core, dna.sha256);
     coordinator.setActiveGeneration({ ...coordinator.getActiveGeneration(), coreSha256: core.sha256 });
-    expect(coordinator.pack()).toBe('# DNA\n\nSynthetic DNA.\n\n# Core memory\nYou change it only during Memory Review.\n\n' +
+    expect(coordinator.pack()).toBe(`${hostText('dnaPreamble')}\n\nSynthetic DNA.\n\n${hostText('corePreamble')}\n\n` +
       '## core/meeting-venue.md\nThe team meets at Pier Seven (User, this conversation).\n\n' +
       '## core/standing.md\nSynthetic core: a fictional test team.');
     expect(core.sha256).toBe(digestOf([['core/meeting-venue.md', OKFY_CORE], ['core/standing.md', STANDING]]));
