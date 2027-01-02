@@ -62,8 +62,10 @@ changes `core/` is. No restart, command or edit of the recipe is needed.
 An agent that an earlier Host ran goes on with the DNA it had. If that Host
 refused to start over an edit of `dna/`, the committed DNA is in use at once.
 `dnaSha256` in the memory state stays the digest of the newest DNA that was
-taken or waits, so an earlier Host, whose recipe pins it, can be started again
-on the same store.
+taken or waits, and `going-back.ts` writes it into the recipe of an earlier
+release when the agent goes back to one, so that Host starts on the same store.
+Where the DNA isn't committed or can't be used, that release couldn't start, so
+nothing goes back, and the reason says what to put right.
 
 What an edit that nobody committed does, for each kind of memory:
 

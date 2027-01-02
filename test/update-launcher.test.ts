@@ -1205,6 +1205,43 @@ describe('a Go back', () => {
     expect(readJournal(root).at(-2)).toMatchObject({ step: 'go-back', outcome: 'ok', keptData: true });
   });
 
+  test("the older release's own recipe gets what an extension of the newer one says of the data as it is now", async () => {
+    await committedSwitch();
+    const recipes = installPaths(root).recipes, own = join(recipes, '0.10.2.json');
+    const extension = (text: string, name = 'notes') => {
+      const at = join(root, 'releases', '0.11.0', 'node_modules', '@animalabs', 'connectome-host', 'extensions', name);
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, 'going-back.ts'), text);
+    };
+    mkdirSync(recipes);
+    writeFileSync(own, JSON.stringify({ name: 'a', extensions: { notes: { config: { pin: 'old' } }, other: {} } }), { mode: 0o600 });
+    extension(`import { readFileSync } from 'node:fs';
+      export default (recipe, data) => { recipe.extensions.notes.config.pin = readFileSync(data + '/sessions/store.txt', 'utf-8'); return true; };`);
+    mark({ id: 'g1', to: '0.10.2', why: 'go-back', keepData: true });
+    expect(await decide(root, ops())).toEqual({ release: '0.10.2', trial: true });
+    expect(JSON.parse(read(own))).toEqual({ name: 'a', extensions: { notes: { config: { pin: 'B wrote this' } }, other: {} } });
+    expect(statSync(own).mode & 0o777).toBe(0o600);
+    expect(reports.join('\n')).toContain('The recipe of 0.10.2 names the data as it is now.');
+  });
+
+  test('an extension that says what has to be done first stops the Go back: the newer release starts on its data', async () => {
+    await committedSwitch();
+    const recipes = installPaths(root).recipes, own = join(recipes, '0.10.2.json');
+    const at = join(root, 'releases', '0.11.0', 'node_modules', '@animalabs', 'connectome-host', 'extensions', 'notes');
+    mkdirSync(at, { recursive: true });
+    writeFileSync(join(at, 'going-back.ts'), `import { readFileSync } from 'node:fs';
+      export default (recipe, data) => { throw new Error('commit this first: ' + readFileSync(data + '/sessions/store.txt', 'utf-8')); };`);
+    mkdirSync(recipes);
+    writeFileSync(own, '{"extensions":{"notes":{}}}');
+    for (const [id, keepData, seen] of [['g1', true, 'B wrote this'], ['g2', false, 'A wrote this']] as const) {
+      mark({ id, to: '0.10.2', why: 'go-back', keepData });
+      expect(await decide(root, ops())).toEqual({ release: '0.11.0', trial: false });
+      expect(store()).toBe('B wrote this');
+      expect(readJournal(root).at(-1)).toMatchObject({ step: 'fallback', outcome: 'ok', reason: `0.10.2 couldn't start: commit this first: ${seen}` });
+    }
+    expect(read(own)).toBe('{"extensions":{"notes":{}}}');
+  });
+
   test('keeping the newer data, whose trial ends before its commit: the next start puts the newer data back as it was and starts the newer release', async () => {
     await committedSwitch();
     const kid = join(dir, 'kid');

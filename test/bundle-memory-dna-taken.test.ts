@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { markRequestOrigin, type RequestOrigin } from '@animalabs/agent-framework';
 import { readDnaManifest } from '../extensions/bundle-memory/dna-manifest.js';
+import goingBack from '../extensions/bundle-memory/going-back.js';
 import { resolveBundleMemoryConfig, type PersistedBundleStrategyState } from '../extensions/bundle-memory/types.js';
 import { create, page, provision, startHost, update, type PlanHost, type World } from './fixtures/publication-plan-host.js';
 
@@ -260,6 +261,31 @@ describe('an agent of an earlier Host', () => {
     expect(h.coordinator.pack()).toContain('Synthetic DNA.');
     expect(() => resolveBundleMemoryConfig({ bundlePath: w.bundle })).toThrow('requires a 64-hex dnaSha256 manifest pin');
   }, 60_000);
+});
+
+test('the way back to a Host that pins the DNA: its recipe gets the digest that the files and the state have, or the way back says what to do first', async () => {
+  const data = join(w.root, 'data');
+  mkdirSync(data);
+  const recipe = (config: object = {}) => ({ extensions: { 'bundle-memory': { config: { bundlePath: w.bundle, gitPublication: true, dnaSha256: NONE, ...config } } } });
+  const pin = (of: ReturnType<typeof recipe>) => of.extensions['bundle-memory'].config.dnaSha256;
+  put('dna/20-more.md', 'More.\n');
+  const h = await start();
+  const draft = recipe();
+  expect(() => goingBack(draft, data)).toThrow('dna/20-more.md is not committed');
+  expect(pin(draft)).toBe(NONE);
+  commit();
+  await h.look();
+  await h.stop();
+  const ready = recipe();
+  expect(goingBack(ready, data)).toBe(true);
+  expect(pin(ready)).toBe(readDnaManifest(w.bundle).sha256);
+  expect((h.strategy as unknown as { state: PersistedBundleStrategyState }).state.dnaSha256).toBe(pin(ready));
+  expect(goingBack(ready, data)).toBe(false);
+  // Of no use to it: a release that pins nothing, or that keeps its memory in another way.
+  for (const other of [{ extensions: {} }, null, recipe({ dnaSha256: undefined }), recipe({ gitPublication: false })]) expect(goingBack(other, data)).toBe(false);
+  put('dna/30-empty.md', ' \n');
+  commit();
+  expect(() => goingBack(recipe(), data)).toThrow('dna/30-empty.md');
 });
 
 test('a fork and a summary that began before the change go out with the DNA that they began with; one with neither does not', async () => {

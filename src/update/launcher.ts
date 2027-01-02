@@ -976,6 +976,7 @@ async function finishGoBack(root: string, record: Recovery, goBackLine: JournalL
       for (const place of readGoBackList(root, markId)) restorePlace(root, copy, place, place.target, markId, ops, record);
     }
     await checkRelease(root, goBackLine.to, ops);
+    await readyToGoBack(root, goBackLine.to, current, ops);
   } catch (error) {
     if (error instanceof GuardRefusal) throw error;
     record.lockDataIfPresent();
@@ -991,6 +992,25 @@ async function finishGoBack(root: string, record: Recovery, goBackLine: JournalL
       : ` with its own data restored, and the newer data kept aside under mark ${markId}`) +
     `. If it ends before it commits, the next start puts ${current}'s data back and starts it.`);
   return { release: goBackLine.to, trial: true };
+}
+
+/** The older release's own recipe, where an installer gave it one (releaseRecipe), may name something of the data as it was then,
+ *  and that Host won't start on what the data is now. An extension of the release that the agent leaves knows what: its
+ *  `going-back.ts` puts that right in the recipe, or throws with what has to be done first, and then nothing goes back. */
+async function readyToGoBack(root: string, to: string, from: string, ops: LauncherOps): Promise<void> {
+  const path = join(installPaths(root).recipes, `${to}.json`);
+  if (!existsSync(path)) return;
+  const recipe = JSON.parse(readFileSync(path, 'utf-8')) as { extensions?: Record<string, unknown> } | null;
+  let changed = false;
+  for (const name of Object.keys(recipe?.extensions ?? {})) {
+    const script = join(releaseHostDir(root, from), 'extensions', name, 'going-back.ts');
+    if (!/^[a-z0-9-]+$/.test(name) || !existsSync(script)) continue;
+    const { default: goingBack } = await ops.importModule(script) as { default(recipe: unknown, dataDir: string): boolean };
+    changed = goingBack(recipe, ops.dataDir()) || changed;
+  }
+  if (!changed) return;
+  writeJsonAtomic(path, recipe, statSync(path).mode & 0o777);
+  ops.report(`[update] The recipe of ${to} names the data as it is now.`);
 }
 
 function fallBackGoBack(root: string, goBackLine: JournalLine, current: string, why: string, ops: LauncherOps): Start {
