@@ -2688,17 +2688,17 @@ export class SubagentModule implements Module {
     };
   }
 
-  private deliverAsyncResult(name: string, result: SubagentResult, launcher: string | undefined, launcherShown = launcher): void {
+  private deliverAsyncResult(name: string, result: SubagentResult, launcher: string | undefined, launcherShown = launcher, copyFor = launcher): void {
     this.asyncHandles.delete(name);
     if (!this.ctx) return;
-    this.deliverOutcome(name, 'returned', result.summary, result.frameworkAgentName, launcher, launcherShown);
+    this.deliverOutcome(name, 'returned', result.summary, result.frameworkAgentName, launcher, launcherShown, copyFor);
   }
 
-  private deliverAsyncError(name: string, err: unknown, launcher: string | undefined, launcherShown = launcher): void {
+  private deliverAsyncError(name: string, err: unknown, launcher: string | undefined, launcherShown = launcher, copyFor = launcher): void {
     this.asyncHandles.delete(name);
     if (!this.ctx) return;
     const message = err instanceof Error ? err.message : String(err);
-    this.deliverOutcome(name, 'failed', `Error: ${message}`, err instanceof RunFailed ? err.frameworkAgentName : undefined, launcher, launcherShown);
+    this.deliverOutcome(name, 'failed', `Error: ${message}`, err instanceof RunFailed ? err.frameworkAgentName : undefined, launcher, launcherShown, copyFor);
   }
 
   private deliverOutcome(
@@ -2708,6 +2708,7 @@ export class SubagentModule implements Module {
     from: string | undefined,
     launcher: string | undefined,
     launcherShown: string | undefined,
+    copyFor: string | undefined,
   ): void {
     const ctx = this.ctx!;
     const reason = `subagent-${outcome === 'returned' ? 'completed' : 'failed'}:${name}`;
@@ -2725,12 +2726,12 @@ export class SubagentModule implements Module {
         if (route?.as === 'message') {
           const delivered = fw.deliverAgentResult(record.name, content);
           if (!delivered.delivered) this.noteHeld(name, outcome, delivered.to);
-          this.copyToRunningAttempt(fw, name, outcome, body, launcher, to);
+          this.copyToRunningAttempt(fw, name, outcome, body, copyFor, to);
           return;
         }
         if (toRecord) {
           if (!fw.sendAgentMessage(record.name, to, content, { wake: true }).delivered) this.noteHeld(name, outcome, to);
-          this.copyToRunningAttempt(fw, name, outcome, body, launcher, to);
+          this.copyToRunningAttempt(fw, name, outcome, body, copyFor, to);
           return;
         }
       } catch (err) {
@@ -2745,8 +2746,8 @@ export class SubagentModule implements Module {
   }
 
   /**
-   * Where the attempt that launched a run has ended and a later attempt of
-   * the same launcher is running, that one is given a copy of the result
+   * Where the attempt that launched or resumed a subagent has ended and a later
+   * attempt of the same run is running, that one is given a copy of the result
    * (#902). Only added: the result stays where it was sent or is held. The
    * copy is a row in the attempt's own context, which its next request after
    * a tool call normally carries. It's neither mail nor a module's write, so
@@ -2756,14 +2757,14 @@ export class SubagentModule implements Module {
   private copyToRunningAttempt(fw: AgentFramework, name: string, outcome: 'returned' | 'failed', body: string, launcher: string | undefined, to: string): void {
     const run = launcher === undefined ? undefined : this.runOfAttempt.get(launcher);
     const current = run === undefined ? undefined : this.liveSubagents.get(run)?.frameworkAgentName;
-    // The launching attempt itself may have been told that the result goes elsewhere (handleResume); `to` has the result.
+    // No copy while the launching attempt itself runs, nor for `to`, which has the result.
     if (current === undefined || current === launcher || current === to) return;
     try {
       const agent = fw.getAgent(current);
       if (!agent) return;
       // Held back from the window until its next presentation point: its turn may be alive.
       storeOwnRow(agent, 'user', [
-        { type: 'text', text: `[A copy, since '${name}' was launched by an earlier attempt at your task. The original was sent to another agent, or is held.]` },
+        { type: 'text', text: `[A copy, since an earlier attempt at your task launched or resumed '${name}'. The original was sent to another agent, or is held.]` },
         { type: 'text', text: `[Subagent '${name}' ${outcome}]\n\n${body}` },
       ], hostNoteMetadata('result-copy'), undefined, false);
     } catch (err) {
@@ -3282,8 +3283,9 @@ export class SubagentModule implements Module {
     this.asyncHandles.set(name, { name, type: launch.kind, promise, parentAgentName });
     promise
       .then(
-        (result) => this.deliverAsyncResult(name, result, launcher, launcherShown),
-        (err) => this.deliverAsyncError(name, err, launcher, launcherShown),
+        // A copy for a later attempt (#902) is for the run the result goes to, as the receipt below says.
+        (result) => this.deliverAsyncResult(name, result, launcher, launcherShown, elsewhere ?? launcher),
+        (err) => this.deliverAsyncError(name, err, launcher, launcherShown, elsewhere ?? launcher),
       )
       .catch((err) => console.error(`[subagent] delivering ${name}'s resumed result: ${err instanceof Error ? err.message : String(err)}`));
     return {
