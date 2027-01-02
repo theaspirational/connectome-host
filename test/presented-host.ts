@@ -126,6 +126,8 @@ export interface PresentedHost {
   adapter: ScriptedAdapter;
   gates: GateModule;
   traces: TraceEvent[];
+  /** Where its store is, for a test that stops it and boots another on it before `cleanup`. */
+  storePath: string;
   /** The agent's stored row whose text starts with `prefix`, the newest such. */
   rowWith(agent: string, prefix: string): StoredMessage | undefined;
   /** Whether the row is in the agent's window. */
@@ -146,10 +148,11 @@ export async function bootPresentedHost(opts: {
   prefix?: string;
 }): Promise<PresentedHost> {
   const dir = mkdtempSync(join(tmpdir(), opts.prefix ?? 'presented-host-'));
+  const storePath = join(dir, 'store');
   const adapter = new ScriptedAdapter();
   const gates = new GateModule();
   const framework = await AgentFramework.create({
-    storePath: join(dir, 'store'),
+    storePath,
     membrane: new Membrane(adapter, { formatter: new NativeFormatter() }),
     agents: opts.agents.map((name) => ({
       name,
@@ -180,6 +183,7 @@ export async function bootPresentedHost(opts: {
     adapter,
     gates,
     traces,
+    storePath,
     rowWith: (agent, prefix) => framework.getAgent(agent)!.getContextManager().getAllMessages()
       .filter((m) => textOf(m).startsWith(prefix)).at(-1),
     inWindow: (agent, id) => framework.getAgent(agent)!.getContextManager().ordinalOf(id) !== undefined,

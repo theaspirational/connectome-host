@@ -581,25 +581,37 @@ describe('an async run\'s result', () => {
     expect(d.woken).toEqual(['fork-y', 'fork-y', 'resident']);
   });
 
-  test('whose launching attempt has ended while its run goes on goes to the run\'s current attempt, or between attempts to the primary', () => {
+  test('whose launching attempt has ended while its run goes on goes to the run\'s current attempt, and to each later one, once it is listed', () => {
     const d = delivering(['resident', 'lead-d1-retry1-2']);
-    const mod = d.mod as unknown as { runOfAttempt: Map<string, string>; liveSubagents: Map<string, unknown> };
+    const mod = d.mod as unknown as { runOfAttempt: Map<string, string>; liveSubagents: Map<string, unknown>; giveKept: (run: string) => void };
     mod.runOfAttempt.set('lead-d1-1', 'lead');
     mod.runOfAttempt.set('lead-d1-retry1-2', 'lead');
     mod.liveSubagents.set('lead', { frameworkAgentName: 'lead-d1-retry1-2', activeCallIds: new Set() });
     d.deliver.deliverAsyncResult('kid', { summary: 'done' }, 'lead-d1-1', 'lead');
     d.deliver.deliverAsyncError('kit', new Error('broke'), 'lead-d1-1', 'lead');
+    const current = [
+      { text: "[Subagent 'kid' returned, for 'lead': launched by an earlier attempt]\n\ndone", forAgent: 'lead-d1-retry1-2' },
+      { text: "[Subagent 'kit' failed, for 'lead': launched by an earlier attempt]\n\nError: broke", forAgent: 'lead-d1-retry1-2' },
+    ];
+    expect(d.written).toEqual(current);
     d.registered.splice(d.registered.indexOf('lead-d1-retry1-2'), 1);
     d.deliver.deliverAsyncResult('kip', { summary: 'done too' }, 'lead-d1-1', 'lead');
     mod.liveSubagents.delete('lead');
     d.deliver.deliverAsyncError('kin', new Error('broke'), 'lead-d1-1', 'lead');
-    expect(d.written).toEqual([
-      { text: "[Subagent 'kid' returned, for 'lead': launched by an earlier attempt]\n\ndone", forAgent: 'lead-d1-retry1-2' },
-      { text: "[Subagent 'kit' failed, for 'lead': launched by an earlier attempt]\n\nError: broke", forAgent: 'lead-d1-retry1-2' },
-      { text: "[Subagent 'kip' returned, for 'lead': launched by an attempt that has ended]\n\ndone too", forAgent: 'resident' },
-      { text: "[Subagent 'kin' failed, for 'lead': launched by an attempt that has ended]\n\nError: broke", forAgent: 'resident' },
-    ]);
+    mod.runOfAttempt.set('lead-d1-retry2-3', 'lead');
+    mod.liveSubagents.set('lead', { frameworkAgentName: 'lead-d1-retry2-3', activeCallIds: new Set() });
+    mod.giveKept('lead');
+    expect(d.written).toEqual(current);
     expect(d.woken).toEqual(['lead-d1-retry1-2', 'lead-d1-retry1-2']);
+    d.registered.push('lead-d1-retry2-3');
+    mod.giveKept('lead');
+    expect(d.written).toEqual([
+      ...current,
+      ...current.map((row) => ({ ...row, forAgent: 'lead-d1-retry2-3' })),
+      { text: "[Subagent 'kip' returned, for 'lead': launched by an earlier attempt]\n\ndone too", forAgent: 'lead-d1-retry2-3' },
+      { text: "[Subagent 'kin' failed, for 'lead': launched by an earlier attempt]\n\nError: broke", forAgent: 'lead-d1-retry2-3' },
+    ]);
+    expect(d.woken).toEqual(['lead-d1-retry1-2', 'lead-d1-retry1-2', ...Array(4).fill('lead-d1-retry2-3')]);
   });
 
   // Written for no agent, a row is stamped for every resident (agent-framework
@@ -656,14 +668,19 @@ describe('an async run\'s result', () => {
     expect(d.woken).toEqual([]);
   });
 
-  test('whose launching attempt has ended between attempts goes to the nearest agent above its run that is listed', () => {
+  test('that waited for a next attempt when its run ended goes to the nearest agent above that is listed, and wakes nobody', () => {
     const d = delivering(['resident', 'fork-y']);
-    const mod = d.mod as unknown as { runOfAttempt: Map<string, string>; parentMap: Map<string, string> };
+    const mod = d.mod as unknown as { framework: unknown; runOfAttempt: Map<string, string>; forgetAttempts: (run: string, completed: boolean) => void };
+    mod.framework = {
+      getAgentRecord: (name: string) => (name === 'lead-d2-1' ? { relationships: { spawnedBy: 'fork-y' }, ended: {} } : null),
+      getPrimaryAgentName: () => 'resident',
+    };
     mod.runOfAttempt.set('lead-d2-1', 'lead');
-    mod.parentMap.set('lead', 'fork-y');
     d.deliver.deliverAsyncResult('kid', { summary: 'done' }, 'lead-d2-1', 'lead');
+    expect(d.written).toEqual([]);
+    mod.forgetAttempts('lead', false);
     expect(d.written).toEqual([
-      { text: "[Subagent 'kid' returned, for 'lead': launched by an attempt that has ended]\n\ndone", forAgent: 'fork-y' },
+      { text: "[Subagent 'kid' returned, for 'lead', which has ended]\n\ndone", forAgent: 'fork-y' },
     ]);
     expect(d.woken).toEqual([]);
   });
