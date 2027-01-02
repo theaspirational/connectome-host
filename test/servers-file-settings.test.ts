@@ -181,6 +181,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     expect(run.stderr.split('\n').filter((line) => line.includes('ignored settings'))).toEqual([
       expect.stringContaining('in mcpl-servers.json: "s" allowHostCommands.'),
     ]);
+    // The line is a warning: the start goes on, to the end of its empty input.
+    expect(run.status).toBe(0);
   }, 60_000);
 });
 
