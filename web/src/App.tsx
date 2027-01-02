@@ -1475,7 +1475,11 @@ export function App() {
                 toolClasses={mcplToolClasses()}
                 readOnly={panelScope() !== 'local'}
                 onRefresh={refreshMcpl}
-                onAdd={(input) => wire.send({ type: 'mcpl-add', ...input })}
+                onAdd={(input) => {
+                  // An update is reported in the host's chat, so show it.
+                  if (mcplServers().some((s) => s.id === input.id)) batch(() => { openChat(null); setMobilePane('main'); });
+                  wire.send({ type: 'mcpl-add', ...input });
+                }}
                 onRemove={(id) => wire.send({ type: 'mcpl-remove', id })}
                 onSetEnv={(id, env) => wire.send({ type: 'mcpl-set-env', id, env })}
               />

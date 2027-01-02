@@ -1058,9 +1058,12 @@ export interface RequestBranchesMessage {
   type: 'request-branches';
 }
 
-/** Add or overwrite an MCPL server entry in mcpl-servers.json. Restart is
- *  required for the host to pick up the change; the response is a fresh
- *  `mcpl-list` so the SPA reflects the new state. */
+/** Add an MCPL server entry to mcpl-servers.json, or update the one with
+ *  this id, as `/mcp add` does: `command` and `args` are replaced, `env` and
+ *  `toolPrefix` only when given, and other settings stay (a `url` server's
+ *  url settings are removed). Restart is required for the host to pick up the
+ *  change; the response is a fresh `mcpl-list` so the SPA reflects the new
+ *  state, after a `command-result` that says so when an entry was updated. */
 export interface McplAddMessage {
   type: 'mcpl-add';
   id: string;

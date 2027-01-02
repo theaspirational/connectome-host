@@ -81,6 +81,7 @@ import {
 import {
   readMcplServersFile,
   saveMcplServers,
+  addCommandServer,
   DEFAULT_CONFIG_PATH,
 } from '../mcpl-config.js';
 import {
@@ -2111,14 +2112,12 @@ export class WebUiModule implements Module {
 
       case 'mcpl-add': {
         try {
-          const servers = readMcplServersFile(DEFAULT_CONFIG_PATH);
-          servers[parsed.id] = {
-            command: parsed.command,
-            ...(parsed.args && parsed.args.length > 0 ? { args: parsed.args } : {}),
-            ...(parsed.env && Object.keys(parsed.env).length > 0 ? { env: parsed.env } : {}),
-            ...(parsed.toolPrefix ? { toolPrefix: parsed.toolPrefix } : {}),
-          };
-          saveMcplServers(DEFAULT_CONFIG_PATH, servers);
+          const { updated, messages } = addCommandServer(DEFAULT_CONFIG_PATH, parsed.id, parsed);
+          // The list that follows looks much the same after an update, so say
+          // that the id was there already.
+          if (updated) {
+            this.send(client, { type: 'command-result', lines: messages.map((text) => ({ text, style: 'system' as const })) });
+          }
         } catch (err) {
           this.send(client, { type: 'error', message: `mcpl-add failed: ${err instanceof Error ? err.message : String(err)}` });
           return;

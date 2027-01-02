@@ -1349,7 +1349,7 @@ host's session-switch and release-switch refusals.
 | `/history [n]` | Show the last n messages (20 by default, at most 500; `/find` for older) |
 | `/find <text>` | Search messages for text |
 | `/mcp list` | List servers in `mcpl-servers.json` |
-| `/mcp add <id> <cmd> [args...]` | Add or overwrite a registry server (keeps its env) |
+| `/mcp add <id> <cmd> [args...]` | Add a registry server, or give one a new command line (its other settings stay; a `url` server loses its url settings). The Web UI's **+ add** does the same, and replaces `env` or `toolPrefix` only when you fill them in |
 | `/mcp remove <id>` | Remove a registry server |
 | `/mcp env <id> KEY=VALUE [...]` | Set env vars on a registry server |
 | `/tools [agent]` | Each tool's effective MCPL class and where it came from (recipe override, host table, server `_meta`, or unclassed) |

@@ -905,6 +905,49 @@ export function saveMcplServers(configPath: string, servers: Record<string, Serv
   writeServersFile(configPath, servers);
 }
 
+/** Settings only a server reached by its url uses. */
+const NETWORK_SERVER_FIELDS = ['url', 'transport', 'token', 'tokenTransport', 'credentialRequired', 'access'] as const;
+
+/**
+ * Writes a server that runs a command to the file, for `/mcp add` and the Web
+ * UI's "+ add". Over an existing id it replaces `command` and `args`, which
+ * travel as one unit, and `env` and `toolPrefix` where they're given. The
+ * entry's other settings stay, but for those of a `url` server, which the
+ * command takes the place of. Returns what to tell whoever added it.
+ */
+export function addCommandServer(
+  configPath: string,
+  id: string,
+  given: { command: string; args?: string[]; env?: Record<string, string>; toolPrefix?: string },
+): { updated: boolean; messages: string[] } {
+  const servers = readMcplServersFile(configPath);
+  const prev = servers[id];
+  const entry: ServerFileEntry = { ...prev, command: given.command };
+  if (given.args && given.args.length > 0) entry.args = given.args;
+  else delete entry.args;
+  const newEnv = given.env && Object.keys(given.env).length > 0 ? given.env : undefined;
+  if (newEnv) entry.env = newEnv;
+  if (given.toolPrefix) entry.toolPrefix = given.toolPrefix;
+  // Left beside the command, these would have the entry refused, or its old url dialled.
+  const dropped = prev?.url === undefined ? [] : NETWORK_SERVER_FIELDS.filter((field) => prev[field] !== undefined);
+  for (const field of dropped) delete entry[field];
+  servers[id] = entry;
+  saveMcplServers(configPath, servers);
+
+  const oldEnv = Object.keys(prev?.env ?? {});
+  const keptEnv = newEnv ? [] : oldEnv;
+  const removedEnv = newEnv ? oldEnv.filter((name) => !Object.hasOwn(newEnv, name)) : [];
+  return {
+    updated: Boolean(prev),
+    messages: [
+      `${prev ? 'Updated' : 'Added'} server "${id}". Restart to apply.`,
+      ...(keptEnv.length > 0 ? [`  (kept env: ${keptEnv.join(', ')})`] : []),
+      ...(removedEnv.length > 0 ? [`  (removed env, which the new env replaces: ${removedEnv.join(', ')})`] : []),
+      ...(dropped.length > 0 ? [`  (removed, since the server now runs a command: ${dropped.join(', ')})`] : []),
+    ],
+  };
+}
+
 /**
  * AgentFramework supplies DISCORD_SUPPRESSED_REACTIONS_BASELINE later,
  * where it knows its awareness marker and retained recovery outbox emojis.
