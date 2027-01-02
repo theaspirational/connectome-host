@@ -1,10 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { cpSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { AgentFramework, type Module, type ToolCall } from '@animalabs/agent-framework';
-import { Membrane, NativeFormatter } from '@animalabs/membrane';
-import { bootPresentedHost, modelOf, ScriptedAdapter, until, type PresentedHost } from './presented-host.js';
+import type { Module, ToolCall } from '@animalabs/agent-framework';
+import { bootPresentedHost, modelOf, until, type PresentedHost } from './presented-host.js';
 import { SubagentModule } from '../src/modules/subagent-module.js';
 
 /**
@@ -57,9 +53,20 @@ async function boot(lead: 'spawn' | 'fork' = 'spawn', parentRows = 0) {
   const first = records('lead')[0]!.name;
   return {
     h, subagent, call, launch, records, retry, fail, first,
-    spawnKid: async (name = 'kid', says = 'kid done', kind: 'spawn' | 'fork' = 'spawn') => {
+    spawnKid: async (name = 'kid', says = 'kid done') => {
       h.adapter.script(name, { wait: name }, { text: says });
-      expect((await launch(kind, name, first)).success).toBe(true);
+      expect((await launch('spawn', name, first)).success).toBe(true);
+    },
+    /** `by`'s attempt launches the run, whose first attempt waits on its name and its second on '<name>-2'. */
+    launchRetried: async (name: string, by = first, kind: 'spawn' | 'fork' = 'spawn') => {
+      h.adapter.script(name, { wait: name }, { wait: `${name}-2` }, { text: `${name} done` });
+      expect((await launch(kind, name, by)).success).toBe(true);
+      await until(() => h.gates.entered.has(name), `${name}'s run`);
+    },
+    /** Start the run's second attempt, which waits on '<name>-2'. */
+    second: async (name: string) => {
+      retry();
+      await until(() => h.gates.entered.has(`${name}-2`), `${name}'s second attempt`);
     },
     failLead: () => fail('lead', 1, 'lead-1'),
     kidEnds: async (name = 'kid') => {
@@ -131,7 +138,7 @@ describe("a result held for an attempt that has ended, while its run goes on", (
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  test('that came while a later attempt ran is given to it, and to the attempt after that one', async () => {
+  test('that came while a later attempt ran is copied to it, stays held, and is given to the attempt after that one', async () => {
     const t = await boot();
     try {
       await t.spawnKid();
@@ -191,181 +198,179 @@ describe("a result held for an attempt that has ended, while its run goes on", (
       expect(heldFor(t.h, t.first)).toHaveLength(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
-
-  test('is given once to the next attempt, where the copy for the one before it never landed', async () => {
-    const t = await boot();
-    try {
-      await t.spawnKid();
-      await t.failLead();
-      t.h.adapter.script('lead', { wait: 'lead-2' });
-      t.retry();
-      await until(() => t.h.gates.entered.has('lead-2'), "lead's second attempt");
-      const second = t.records('lead')[1]!.name;
-      // As agent-framework keeps a write in memory while the window is being changed.
-      const fw = t.h.framework as unknown as { addMessage(...args: unknown[]): unknown };
-      const addMessage = fw.addMessage.bind(fw);
-      fw.addMessage = (...args) => (args[3] as { forAgent?: string } | undefined)?.forAgent === second ? 'held:test' : addMessage(...args);
-      await t.kidEnds();
-      await until(() => heldFor(t.h, second).length === 1, 'the copy to be held');
-      await t.fail('lead', 2, 'lead-2');
-      t.h.adapter.script('lead', { text: 'lead done' });
-      t.retry();
-      await t.leadReturns();
-      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
-      const adopted = await t.call('adopt', { name: 'kid' });
-      expect((adopted.data as { collected: number }).collected).toBe(1);
-      await until(() => parentWas(t.h).includes('kid done'), 'the adopted result');
-      expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
-    } finally { await t.h.cleanup(); }
-  }, 20_000);
 });
 
-describe("a result for a run whose launching attempt has ended", () => {
-  /** Lead's second attempt has the result in its next request, once, and the agent above it has none. */
-  const reachesLead = async (t: Awaited<ReturnType<typeof boot>>, says = "[Subagent 'kid' returned, for 'lead': launched by an earlier attempt]") => {
-    const second = t.h.framework.getAgent(t.records('lead')[1]!.name)!.getContextManager();
-    await until(() => JSON.stringify(second.getAllMessages()).includes('kid done'), "kid's result to reach lead's second attempt");
+describe("a result that comes while the launcher's run has a later attempt running", () => {
+  const COPY = "[A copy, since 'kid' was started for your task. The original was sent to another agent, or is held.]";
+  type Booted = Awaited<ReturnType<typeof boot>>;
+  const rowsOf = (t: Booted, name: string) =>
+    JSON.stringify(t.h.framework.getAgent(t.records(name).at(-1)!.name)!.getContextManager().getAllMessages());
+  const copied = (t: Booted) => until(() => rowsOf(t, 'lead').includes(COPY), "lead's copy");
+  const leadEnds = async (t: Booted) => {
     t.h.adapter.script('lead', { text: 'lead done' });
     t.h.gates.release('lead-2');
     await t.leadReturns();
-    const request = t.h.adapter.wireOf('lead').at(-1);
-    expect(timesIn(request, says)).toBe(1);
-    expect(timesIn(request, 'kid done')).toBe(1);
-    expect(t.records('lead')).toHaveLength(2);
-    expect(parentWas(t.h)).not.toContain('kid done');
   };
-  const secondAttempt = async (t: Awaited<ReturnType<typeof boot>>) => {
+  /** Lead has failed, and then kid, whose second attempt reports to the parent; both second attempts run. */
+  const bothRetried = async (t: Booted, kind: 'spawn' | 'fork' = 'spawn', between = async () => {}) => {
+    await t.launchRetried('kid', t.first, kind);
+    await t.failLead();
+    await between();
+    await t.fail('kid', 1, 'kid');
     t.h.adapter.script('lead', { wait: 'lead-2' });
-    t.retry();
-    await until(() => t.h.gates.entered.has('lead-2'), "lead's second attempt");
+    await t.second('lead');
+    await t.second('kid');
+  };
+  const expectOneCopyRead = (t: Booted) => {
+    const request = t.h.adapter.wireOf('lead').at(-1);
+    expect(timesIn(request, COPY)).toBe(1);
+    expect(timesIn(request, 'kid done')).toBe(1);
   };
 
   for (const kind of ['spawn', 'fork'] as const) {
-    test(`reaches the running attempt of a ${kind}`, async () => {
+    test(`is copied to the running attempt of a ${kind}, and stays held`, async () => {
       const t = await boot(kind);
       try {
         await t.spawnKid();
         await t.failLead();
-        await secondAttempt(t);
+        t.h.adapter.script('lead', { wait: 'lead-2' });
+        await t.second('lead');
         await t.kidEnds();
-        await reachesLead(t, `${HEAD}"},{"type":"text","text":"[Subagent 'kid' returned]`);
-        expect(heldFor(t.h, t.first)).toHaveLength(1);
+        await copied(t);
+        await leadEnds(t);
+        expectOneCopyRead(t);
+        expect(t.h.framework.listHeldMail().map((m) => m.to)).toEqual([t.first]);
+        expect(((await t.call('adopt', { name: 'kid' })).data as { collected: number }).collected).toBe(1);
+        await until(() => parentWas(t.h).includes('kid done'), 'the adopted result');
+        expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
       } finally { await t.h.cleanup(); }
     }, 20_000);
 
-    test(`reaches the running attempt when the ${kind} that returns it was retried twice since its launcher failed`, async () => {
+    test(`from a retried ${kind} is copied to the running attempt, and reaches the agent above as before`, async () => {
       const t = await boot();
       try {
-        await t.spawnKid('kid', 'kid done', kind);
-        await until(() => t.h.gates.entered.has('kid'), "kid's run");
-        await t.failLead();
-        await t.fail('kid', 1, 'kid');
-        await secondAttempt(t);
-        await t.fail('kid', 2);
-        t.retry();
-        await until(() => t.records('kid')[2]?.ended !== undefined, "kid's third attempt");
-        await reachesLead(t);
-        expect((t.subagent as unknown as { passedOver: Map<string, unknown> }).passedOver.size).toBe(0);
-        // The record names the agent above, which a restart's notice goes to.
-        expect(t.records('kid')[2]!.relationships).toMatchObject({ spawnedBy: 'parent', resultTo: { to: 'parent', as: 'message' } });
+        await bothRetried(t, kind);
+        expect(t.records('kid')[1]!.relationships).toMatchObject({ spawnedBy: 'parent', resultTo: { to: 'parent', as: 'message' } });
+        t.h.gates.release('kid-2');
+        await copied(t);
+        await leadEnds(t);
+        expectOneCopyRead(t);
+        expect(timesIn(parentWas(t.h), "[Subagent 'kid' returned, for 'lead', which has ended]\\n\\nkid done")).toBe(1);
+        expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
       } finally { await t.h.cleanup(); }
     }, 20_000);
   }
 
-  /** Both have failed, and kid's second attempt waits on 'kid-2'. */
-  const bothRetried = async (t: Awaited<ReturnType<typeof boot>>, between = async () => {}) => {
-    t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' }, { text: 'kid done' });
-    expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
-    await until(() => t.h.gates.entered.has('kid'), "kid's run");
-    await t.failLead();
-    await between();
-    await t.fail('kid', 1, 'kid');
-    await secondAttempt(t);
-    t.retry();
-    await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
-  };
-
-  test("goes to the agent that adopted the run, though the launcher's run goes on", async () => {
+  test('of a sync launch is copied too', async () => {
     const t = await boot();
     try {
-      await bothRetried(t, async () => { expect((await t.call('adopt', { name: 'kid' })).success).toBe(true); });
-      t.h.gates.release('kid-2');
-      await until(() => parentWas(t.h).includes('kid done'), "the adopter's result");
-      t.h.adapter.script('lead', { text: 'lead done' });
-      t.h.gates.release('lead-2');
-      await t.leadReturns();
-      expect(t.h.adapter.wireOf('lead').at(-1)).not.toContain('kid done');
+      t.h.adapter.script('kid', { wait: 'kid' }, { text: 'kid done' });
+      const returned = t.call('spawn', { name: 'kid', task: 'answer', model: modelOf('kid'), systemPrompt: 'p', sync: true }, t.first);
+      await until(() => t.h.gates.entered.has('kid'), "kid's run");
+      await t.failLead();
+      t.h.adapter.script('lead', { wait: 'lead-2' });
+      await t.second('lead');
+      await t.kidEnds();
+      await returned;
+      await copied(t);
+      await leadEnds(t);
+      expectOneCopyRead(t);
+      expect(heldFor(t.h, t.first)).toHaveLength(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  /** lead has launched kid, and kid sub; kid and sub are retried, and then lead, the agent above kid, returns. */
-  const aboveEnds = async (t: Awaited<ReturnType<typeof boot>>) => {
-    t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' });
-    expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
-    await until(() => t.h.gates.entered.has('kid'), "kid's run");
-    t.h.adapter.script('sub', { wait: 'sub' }, { wait: 'sub-2' }, { text: 'sub done' });
-    expect((await t.launch('spawn', 'sub', t.records('kid')[0]!.name)).success).toBe(true);
-    await until(() => t.h.gates.entered.has('sub'), "sub's run");
-    await t.fail('kid', 1, 'kid');
-    await t.fail('sub', 1, 'sub');
-    t.retry();
-    await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
-    t.retry();
-    await until(() => t.h.gates.entered.has('sub-2'), "sub's second attempt");
-    t.h.adapter.script('lead', { text: 'lead done' });
-    t.h.gates.release('lead-1');
-    await t.leadReturns();
-  };
-  const kidsRows = (t: Awaited<ReturnType<typeof boot>>) =>
-    JSON.stringify(t.h.framework.getAgent(t.records('kid')[1]!.name)!.getContextManager().getAllMessages());
-
-  test('reaches the running attempt when the run that returns it was retried again after the agent above had ended too', async () => {
+  test('from a run that was waiting for a slot as its launcher failed is copied too', async () => {
     const t = await boot();
     try {
-      await aboveEnds(t);
-      await t.fail('sub', 2, 'sub-2');
-      t.retry();
-      await until(() => t.records('sub')[2]?.ended !== undefined, "sub's third attempt");
-      await until(() => kidsRows(t).includes('sub done'), "sub's result to reach kid's second attempt");
-      expect(parentWas(t.h)).not.toContain('sub done');
+      t.subagent.setConcurrency(1);
+      await t.spawnKid();
+      await t.failLead();
+      t.h.adapter.script('lead', { wait: 'lead-2' });
+      await t.second('lead');
+      expect(t.records('kid')).toHaveLength(0);
+      t.subagent.setConcurrency(2);
+      await t.kidEnds();
+      await copied(t);
+      await leadEnds(t);
+      expectOneCopyRead(t);
+      expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  test("goes to the agent that adopted the run once the agent above its launcher had ended, though the launcher's run goes on", async () => {
+  test("isn't copied to the attempt that launched the run itself", async () => {
     const t = await boot();
     try {
-      await aboveEnds(t);
-      expect((await t.call('adopt', { name: 'sub' })).success).toBe(true);
-      t.h.gates.release('sub-2');
-      await until(() => parentWas(t.h).includes('sub done'), "the adopter's result");
-      expect(kidsRows(t)).not.toContain('sub done');
+      await t.failLead();
+      t.h.adapter.script('lead', { wait: 'lead-2' });
+      await t.second('lead');
+      t.h.adapter.script('kid', { text: 'kid done' });
+      expect((await t.launch('spawn', 'kid', t.records('lead')[1]!.name)).success).toBe(true);
+      await until(() => rowsOf(t, 'lead').includes('kid done'), "kid's result");
+      await leadEnds(t);
+      const request = t.h.adapter.wireOf('lead').at(-1);
+      expect(timesIn(request, 'kid done')).toBe(1);
+      expect(request).not.toContain(COPY);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  test('is given to the next attempt too, when the running one had read it and then failed', async () => {
+  test('stays with the agent above when the attempt that read the copy fails for good', async () => {
     const t = await boot();
     try {
       await bothRetried(t);
-      const second = t.h.framework.getAgent(t.records('lead')[1]!.name)!.getContextManager();
       t.h.gates.release('kid-2');
-      await until(() => JSON.stringify(second.getAllMessages()).includes('kid done'), "kid's result to reach lead's second attempt");
-      await t.fail('lead', 2, 'lead-2');
-      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
-      t.h.adapter.script('lead', { text: 'lead done' });
-      t.retry();
-      await t.leadReturns();
-      expect(t.records('lead')).toHaveLength(3);
-      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
-      expect(parentWas(t.h)).not.toContain('kid done');
+      await copied(t);
+      const stream = t.h.adapter.stream;
+      t.h.adapter.stream = async (req, cb) => {
+        if (req.model !== modelOf('lead')) return stream(req, cb);
+        t.h.adapter.requests.push({ agent: 'lead', request: req });
+        throw new Error('invalid request');
+      };
+      t.h.gates.release('lead-2');
+      await until(() => t.h.rowWith('parent', "[Subagent 'lead' failed]") !== undefined, "lead's failure");
+      expectOneCopyRead(t);
+      expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  test('goes to the launcher that failed for good and was resumed', async () => {
+  test("goes to the manager between launcher and resident, and an unread copy to nobody", async () => {
     const t = await boot();
     try {
-      t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' }, { text: 'kid done' });
-      expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
-      await until(() => t.h.gates.entered.has('kid'), "kid's run");
+      // 'lead' is the manager: it launched 'mid', which launched 'kid'.
+      t.h.adapter.script('mid', { wait: 'mid' }, { wait: 'mid-2' });
+      expect((await t.launch('spawn', 'mid', t.first)).success).toBe(true);
+      await until(() => t.h.gates.entered.has('mid'), "mid's run");
+      await t.launchRetried('kid', t.records('mid')[0]!.name);
+      await t.fail('mid', 1, 'mid');
+      await t.fail('kid', 1, 'kid');
+      await t.second('mid');
+      await t.second('kid');
+      t.h.gates.release('kid-2');
+      await until(() => rowsOf(t, 'mid').includes(COPY), "mid's copy");
+      t.subagent.cancelSubagent('mid');
+      await until(() => t.records('mid')[1]!.ended !== undefined, "mid's end");
+      await until(() => rowsOf(t, 'lead').includes("[Subagent 'mid' "), "mid's outcome");
+      expect(timesIn(rowsOf(t, 'lead'), 'kid done')).toBe(1);
+      expect(parentWas(t.h)).not.toContain('kid done');
+      expect(t.h.framework.listHeldMail()).toEqual([]);
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
+  test('goes to the agent that adopted the run, and a copy to the launcher', async () => {
+    const t = await boot();
+    try {
+      await bothRetried(t, 'spawn', async () => { expect((await t.call('adopt', { name: 'kid' })).success).toBe(true); });
+      t.h.gates.release('kid-2');
+      await copied(t);
+      await leadEnds(t);
+      expectOneCopyRead(t);
+      expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
+  test('is copied to a launcher that failed for good and was resumed', async () => {
+    const t = await boot();
+    try {
+      await t.launchRetried('kid');
       const stream = t.h.adapter.stream;
       t.h.adapter.stream = async (req, cb) => {
         if (req.model === modelOf('lead')) throw new Error('invalid request');
@@ -375,103 +380,34 @@ describe("a result for a run whose launching attempt has ended", () => {
       await until(() => t.h.rowWith('parent', "[Subagent 'lead' failed]") !== undefined, "lead's failure");
       t.h.adapter.stream = stream;
       await t.fail('kid', 1, 'kid');
-      t.retry();
-      await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
-      t.h.adapter.script('lead', { wait: 'lead-again' }, { text: 'lead done' });
+      await t.second('kid');
+      t.h.adapter.script('lead', { wait: 'lead-2' });
       expect((await t.call('resume', { name: 'lead' })).success).toBe(true);
-      await until(() => t.h.gates.entered.has('lead-again'), "lead's resumed run");
-      const resumed = t.h.framework.getAgent(t.first)!.getContextManager();
+      await until(() => t.h.gates.entered.has('lead-2'), "lead's resumed run");
       t.h.gates.release('kid-2');
-      await until(() => t.records('kid')[1]?.ended !== undefined, "kid's end");
-      await until(() => JSON.stringify(resumed.getAllMessages()).includes('kid done'), "kid's result to reach lead");
-      t.h.gates.release('lead-again');
-      await t.leadReturns();
-      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
-      expect(parentWas(t.h)).not.toContain('kid done');
-    } finally { await t.h.cleanup(); }
-  }, 20_000);
-
-  test('goes to the resident when the running attempt ends before it has read it', async () => {
-    const t = await boot();
-    try {
-      await bothRetried(t);
-      const second = t.h.framework.getAgent(t.records('lead')[1]!.name)!.getContextManager();
-      t.h.gates.release('kid-2');
-      await until(() => JSON.stringify(second.getAllMessages()).includes('kid done'), "kid's result to reach lead's second attempt");
-      t.subagent.cancelSubagent('lead');
-      await until(() => parentWas(t.h).includes('kid done'), "the resident's copy");
+      await copied(t);
+      await leadEnds(t);
+      expectOneCopyRead(t);
       expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
-  test('is not coming after a restart, and the agent above is told so', async () => {
-    const t = await boot();
-    const dir = mkdtempSync(join(tmpdir(), 'subagent-retried-restart-'));
-    let next: AgentFramework | undefined;
-    try {
-      await bothRetried(t);
-      const kid = t.records('kid')[1]!.name;
-      // The store as a hard kill leaves it.
-      (t.h.framework as unknown as { store: { sync(): void } }).store.sync();
-      cpSync(t.h.storePath, join(dir, 'store'), { recursive: true });
-      next = await AgentFramework.create({
-        storePath: join(dir, 'store'),
-        membrane: new Membrane(new ScriptedAdapter(), { formatter: new NativeFormatter() }),
-        agents: [{ name: 'parent', model: modelOf('parent'), systemPrompt: 'You are parent.', maxTokens: 256 }],
-        modules: [new SubagentModule({ provider: 'mock', parentAgentName: 'parent' }) as unknown as Module],
-      });
-      expect(next.getAgentRecord(kid)!.ended?.reason).toBe('host-restart');
-      const told = next.getAgent('parent')!.getContextManager().getAllMessages()
-        .filter((m) => (m.metadata as { dendrite?: { event?: string } } | undefined)?.dendrite?.event === 'interrupted');
-      expect(JSON.stringify(told.map((m) => m.content))).toContain(kid);
-    } finally {
-      await next?.stop().catch(() => {});
-      rmSync(dir, { recursive: true, force: true });
-      await t.h.cleanup();
-    }
-  }, 20_000);
-
-  test('reaches the running attempt when the run that returns it was still waiting for a slot as its launcher failed', async () => {
-    const t = await boot();
-    try {
-      t.subagent.setConcurrency(1);
-      await t.spawnKid();
-      expect(t.records('kid')).toHaveLength(0);
-      await t.failLead();
-      await secondAttempt(t);
-      t.subagent.setConcurrency(2);
-      await t.kidEnds();
-      await reachesLead(t);
-    } finally { await t.h.cleanup(); }
-  }, 20_000);
-
-  test('goes to the agent above, woken, when the launching run ends before the retried run that returns it', async () => {
+  test('is delivered once, as before, where the copy fails to store', async () => {
     const t = await boot();
     try {
       await bothRetried(t);
-      t.h.adapter.script('lead', { text: 'lead done' });
-      t.h.gates.release('lead-2');
-      await t.leadReturns();
+      const cm = t.h.framework.getAgent(t.records('lead')[1]!.name)!.getContextManager();
+      const addMessage = cm.addMessage.bind(cm);
+      let refused = 0;
+      cm.addMessage = ((...args: Parameters<typeof addMessage>) => {
+        if (JSON.stringify(args[1]).includes(COPY)) { refused++; throw new Error('store refused'); }
+        return addMessage(...args);
+      }) as typeof cm.addMessage;
       t.h.gates.release('kid-2');
-      const last = () => t.h.adapter.wireOf('parent').at(-1);
-      await until(() => timesIn(last(), 'kid done') > 0, "the parent's wake for it");
-      expect(timesIn(last(), "[Subagent 'kid' returned, for 'lead', which has ended]\\n\\nkid done")).toBe(1);
-      expect(t.h.framework.listHeldMail()).toEqual([]);
-    } finally { await t.h.cleanup(); }
-  }, 20_000);
-
-  test('of a sync launch that was retried reaches the running attempt', async () => {
-    const t = await boot();
-    try {
-      t.h.adapter.script('kid', { wait: 'kid' }, { text: 'kid done' });
-      const returned = t.call('spawn', { name: 'kid', task: 'answer', model: modelOf('kid'), systemPrompt: 'p', sync: true }, t.first);
-      await until(() => t.h.gates.entered.has('kid'), "kid's run");
-      await t.failLead();
-      await t.fail('kid', 1, 'kid');
-      await secondAttempt(t);
-      t.retry();
-      await returned;
-      await reachesLead(t);
+      await until(() => refused > 0, 'the copy to be refused');
+      await leadEnds(t);
+      expect(t.h.adapter.wireOf('lead').at(-1)).not.toContain('kid done');
+      expect(timesIn(parentWas(t.h), 'kid done')).toBe(1);
     } finally { await t.h.cleanup(); }
   }, 20_000);
 });

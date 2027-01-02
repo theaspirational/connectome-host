@@ -1,8 +1,6 @@
-- When a subagent's attempt fails and its run is retried, the results of
-  subagents that an earlier attempt launched now reach the attempt that is
-  running when they come, and the ones after it (#902). Before, such a result
-  was only held, or, from a subagent that was itself retried or first got a
-  slot after the launching attempt had ended, went to the agent above. A held
-  result stays held too, like those that come between two attempts (#469). One
-  that used to go to the agent above still does if it comes while no attempt
-  of its launcher's run is running.
+- When a subagent's attempt fails and its run is retried, an attempt that is
+  running when the result of a subagent launched by an earlier one comes is now
+  given a copy of it, for its next request (#902). Before, it didn't see the
+  result. The result itself goes where it did: it is held for the attempt that
+  ended, or goes to the agent above if the inner subagent was itself retried,
+  or got its slot, after that end.
