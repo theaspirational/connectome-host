@@ -1045,16 +1045,6 @@ function giveBackWhenCreated(creating: Promise<{ cleanup: () => void }>, name: s
   );
 }
 
-/** A result for a run whose launching attempt has ended, kept until the run ends (SubagentModule.keepForRun). */
-interface KeptResult {
-  /** Gives it to the attempt named, and answers the mail's id where it went as mail. */
-  give: (attempt: string) => string | undefined;
-  /** Delivers it where an ended run's results go. */
-  byRoute: () => void;
-  /** The attempt it was given to last. */
-  given?: { contextManager: ContextManager; mailId?: string };
-}
-
 export class SubagentModule implements Module {
   readonly name = 'subagent';
 
@@ -1105,11 +1095,6 @@ export class SubagentModule implements Module {
   private liveSubagents = new Map<string, LiveSubagentState>();
   private frameworkNameIndex = new Map<string, string>();
   private runOfAttempt = new Map<string, string>();
-  /** By run: the results its next attempts are still to be given (keepForRun). */
-  private keptResults = new Map<string, KeptResult[]>();
-  /** By run: the ended attempt that launched it, where an attempt of its own began after that one ended, so that its
-   *  record names an agent further up (attemptEdges). */
-  private endedLauncherOf = new Map<string, string>();
   private callIdIndex = new Map<string, string>();
   private streamSubscribers = new Map<string, Set<SubagentStreamCallback>>();
   private lastInputTokens = new Map<string, number>();
@@ -1278,8 +1263,6 @@ export class SubagentModule implements Module {
     // framework.stop() rejects every ephemeral run before it stops modules,
     // so no attempt is live here.
     for (const name of [...this.cancellationHandles.keys()]) this.stopTree(name, { kind: 'killed' });
-    // The runs stopped here settle after this, when nothing can be written.
-    for (const run of [...this.keptResults.keys()]) this.forgetAttempts(run, false);
     this.ctx = null;
   }
 
@@ -1848,7 +1831,6 @@ export class SubagentModule implements Module {
     let fired: Error | null = null;
     const promise = new Promise<never>((_, r) => { reject = r; });
     promise.catch(() => { });
-    this.endedLauncherOf.delete(name);
     const handle: CancellationHandle = { reject: (err: Error) => { fired ??= err; reject(err); }, ...reachedBy };
     this.cancellationHandles.set(name, handle);
     return {
@@ -1911,59 +1893,24 @@ export class SubagentModule implements Module {
     if (entry) entry.parent = undefined;
   }
 
-  /** The run has ended. What was kept for it goes where an ended run's results go, unless the run completed and its
-   *  last attempt read it. */
-  private forgetAttempts(name: string, completed: boolean): void {
+  private forgetAttempts(name: string): void {
     for (const [agentName, run] of this.runOfAttempt) if (run === name) this.runOfAttempt.delete(agentName);
-    const kept = this.keptResults.get(name) ?? [];
-    this.keptResults.delete(name);
-    for (const result of kept) {
-      if (!completed || !this.wasRead(result)) this.deliverKept(name, result.byRoute);
-    }
   }
 
-  /** The run's current attempt, if agent-framework lists it: it lists an attempt's agent only while that attempt runs. */
-  private listedAttempt(run: string): LiveSubagentState | undefined {
-    const live = this.liveSubagents.get(run);
-    return live && this.ctx?.getAgents().some((agent) => agent.name === live.frameworkAgentName) ? live : undefined;
-  }
-
-  /** Keep a result for a run that goes on after the attempt that launched its sender ended (#469). Each attempt starts
-   *  with a window of its own, so the current one is given it now, and each later one once it is listed. */
-  private keepForRun(run: string, result: KeptResult): void {
-    this.keptResults.set(run, [...(this.keptResults.get(run) ?? []), result]);
-    this.giveKept(run, [result]);
-  }
-
-  private giveKept(run: string, kept = this.keptResults.get(run) ?? []): void {
-    const attempt = this.listedAttempt(run);
-    if (!attempt) return;
-    for (const result of kept) {
-      this.deliverKept(run, () => {
-        result.given = undefined;
-        const mailId = result.give(attempt.frameworkAgentName);
-        result.given = { contextManager: attempt.contextManager, ...(mailId !== undefined ? { mailId } : {}) };
-      });
-    }
-  }
-
-  private deliverKept(run: string, deliver: () => void): void {
-    try {
-      deliver();
-    } catch (err) {
-      console.error(`[subagent] delivering a result kept for '${run}': ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  /** Whether the last attempt given the result had it in its window. agent-framework passes a module's row that wasn't
-   *  read on to the primary itself, but not mail. */
-  private wasRead({ given }: KeptResult): boolean {
-    if (!given || given.mailId === undefined) return given !== undefined;
-    try {
-      const [row] = given.contextManager.queryMessages({ metadata: { 'dendrite.mailId': given.mailId } }).messages;
-      return row !== undefined && given.contextManager.windowStatusOf(row.id) === 'in';
-    } catch {
-      return false;
+  /**
+   * Put into a new attempt's window what is held as mail for its run's earlier
+   * attempts, which have ended (#469). A copy: the mail stays held and can
+   * still be adopted, since delivering it would release it, and an attempt that
+   * then failed would take it along. So each later attempt is given it too.
+   * Called right before runEphemeralToCompletion, which registers the attempt
+   * before its first await, so no result held before then is missed.
+   */
+  private copyHeldResults(framework: AgentFramework, agent: Agent, run: string): void {
+    const earlier = new Set([...this.runOfAttempt].filter(([name, of]) => of === run && name !== agent.name).map(([name]) => name));
+    if (earlier.size === 0) return;
+    for (const mail of framework.listHeldMail().filter((m) => earlier.has(m.to))) {
+      const head = { type: 'text' as const, text: '[This came for an earlier attempt at your task, after that attempt had ended.]' };
+      storeOwnRow(agent, 'user', [head, ...mail.content as ContentBlock[]], hostNoteMetadata('held-for-earlier-attempt'));
     }
   }
 
@@ -2745,36 +2692,8 @@ export class SubagentModule implements Module {
     launcher: string | undefined,
     launcherShown: string | undefined,
   ): void {
-    const byRoute = (): void => this.deliverByRoute(name, outcome, body, from, launcher, launcherShown);
-    const fw = this.framework;
-    const record: AgentRecord | null = from !== undefined && fw ? fw.getAgentRecord(from) : null;
-    const listed = new Set(this.ctx!.getAgents().map((agent) => agent.name));
-    const run = [this.endedLauncherOf.get(name), record?.relationships.resultTo?.to ?? launcher]
-      .map((agent) => (agent === undefined || listed.has(agent) ? undefined : this.runOfAttempt.get(agent)))
-      .find((goingOn) => goingOn !== undefined);
-    if (run === undefined) return byRoute();
-    const forWhom = `, for '${run}': launched by an earlier attempt`;
-    this.keepForRun(run, {
-      byRoute,
-      give: (attempt) => {
-        if (fw && record) {
-          const content = [{ type: 'text' as const, text: `[Subagent '${name}' ${outcome}${forWhom}]\n\n${body}` }];
-          return fw.sendAgentMessage(record.name, attempt, content, { wake: true }).mailId;
-        }
-        this.tellLauncher(attempt, undefined, name, outcome, body, forWhom);
-        return undefined;
-      },
-    });
-  }
-
-  private deliverByRoute(
-    name: string,
-    outcome: 'returned' | 'failed',
-    body: string,
-    from: string | undefined,
-    launcher: string | undefined,
-    launcherShown: string | undefined,
-  ): void {
+    const ctx = this.ctx!;
+    const reason = `subagent-${outcome === 'returned' ? 'completed' : 'failed'}:${name}`;
     const parentAgentName = launcher ?? UNNAMED_LAUNCHER;
     const fw = this.framework;
     const record: AgentRecord | null = from !== undefined && fw ? fw.getAgentRecord(from) : null;
@@ -2799,15 +2718,11 @@ export class SubagentModule implements Module {
         console.error(`[subagent] ${name}'s ${outcome === 'returned' ? 'result' : 'failure'} by its route: ${err instanceof Error ? err.message : String(err)}; telling ${to} directly`);
       }
     }
-    if (to === parentAgentName) this.tellLauncher(launcher, launcherShown, name, outcome, body);
-    else this.tellLauncher(to, this.shownName(to), name, outcome, body, forEnded);
-  }
-
-  private tellLauncher(launcher: string | undefined, launcherShown: string | undefined, name: string, outcome: 'returned' | 'failed', body: string, forWhom?: string): void {
-    const wake = this.addForLauncher(launcher, launcherShown, name, outcome, body, forWhom);
+    const wake = to === parentAgentName
+      ? this.addForLauncher(launcher, launcherShown, name, outcome, body)
+      : this.addForLauncher(to, this.shownName(to), name, outcome, body, forEnded);
     if (wake === null) return;
-    const reason = `subagent-${outcome === 'returned' ? 'completed' : 'failed'}:${name}`;
-    this.ctx!.pushEvent({ type: 'inference-request', agentName: wake, reason, source: 'subagent' });
+    ctx.pushEvent({ type: 'inference-request', agentName: wake, reason, source: 'subagent' });
   }
 
   private noteHeld(name: string, outcome: 'returned' | 'failed', to: string): void {
@@ -2837,14 +2752,22 @@ export class SubagentModule implements Module {
       say(forWhom ?? (launcher === this.config.parentAgentName ? '' : `, for '${shown}'`), launcher);
       return launcher;
     }
-    // The launcher has ended, and its run, if it was an attempt (an attempt
-    // whose run goes on is keepForRun's): the row is written for the nearest
-    // agent up the launcher's tree that agent-framework lists, else for the
-    // primary, and wakes nobody (#291). agent-framework refuses a write for an
-    // agent it doesn't list, and written for no agent, the row would be
-    // stamped for every resident, so each of them would be shown a run that
-    // was none of theirs.
-    const why = `, for '${shown}', which has ended`;
+    // agent-framework lists an attempt's agent only while that attempt runs,
+    // and refuses a write for an agent it doesn't list.
+    const run = this.runOfAttempt.get(launcher);
+    if (run !== undefined) {
+      const current = this.liveSubagents.get(run)?.frameworkAgentName;
+      if (current !== undefined && listed.has(current)) {
+        say(`, for '${shown}': launched by an earlier attempt`, current);
+        return current;
+      }
+    }
+    // The launcher, or the attempt that launched the run, has ended: the row
+    // is written for the nearest agent up the launcher's tree that
+    // agent-framework lists, else for the primary, and wakes nobody (#291).
+    // Written for no agent, it would be stamped for every resident, so each
+    // of them would be shown a run that was none of theirs.
+    const why = run !== undefined ? `, for '${shown}': launched by an attempt that has ended` : `, for '${shown}', which has ended`;
     const reader = this.nearestListedAbove(launcher, listed);
     if (reader !== undefined) say(why, reader);
     else say(why);
@@ -2899,7 +2822,7 @@ export class SubagentModule implements Module {
     return run === undefined ? undefined : this.parentMap.get(run);
   }
 
-  private attemptEdges(name: string, run: RunProgress, launched: string | undefined, sync: boolean | undefined): { parent: string; resultTo: { to: string; as: 'tool-result' | 'message' } } | null {
+  private attemptEdges(run: RunProgress, launched: string | undefined, sync: boolean | undefined): { parent: string; resultTo: { to: string; as: 'tool-result' | 'message' } } | null {
     if (launched === undefined) return null;
     const fw = this.framework;
     const firstRoute = { to: launched, as: sync ? 'tool-result' as const : 'message' as const };
@@ -2911,8 +2834,6 @@ export class SubagentModule implements Module {
       seen.add(at);
       const record: AgentRecord | null = fw.getAgentRecord(at);
       if (!record || !record.ended) { parent = at; break; }
-      // Its result is for that agent's run where the run goes on, whoever its parent is then (deliverOutcome).
-      if (this.runOfAttempt.has(at) && !this.runOfAttempt.has(this.endedLauncherOf.get(name) ?? '')) this.endedLauncherOf.set(name, at);
       at = record.orphaned?.formerParent.agent ?? record.relationships.spawnedBy;
     }
     if (parent === undefined) {
@@ -3269,7 +3190,6 @@ export class SubagentModule implements Module {
     try {
       const adopted = fw.reparentAgent(record.name, caller, { by: caller });
       if (this.cancellationHandles.has(name)) this.followParent(name, caller);
-      this.endedLauncherOf.delete(name);
       return { success: true, data: { adopted: input.name, agent: record.name, parent: caller, resultTo: adopted.relationships.resultTo ?? null } };
     } catch (err) {
       return { success: false, isError: true, error: `Nothing was adopted: ${err instanceof Error ? err.message : String(err)}` };
@@ -3445,7 +3365,7 @@ export class SubagentModule implements Module {
     } finally {
       cancel.dispose();
       this.releaseSlot(slot);
-      this.forgetAttempts(name, entry.status === 'completed');
+      this.forgetAttempts(name);
       this.persistState();
     }
   }
@@ -3531,7 +3451,7 @@ export class SubagentModule implements Module {
         // A spawn is a registered worker (Dendrite): its record names who
         // spawned it and where its result goes, so an ended caller's result
         // is held as mail rather than lost, and the tree shows the edge.
-        const edges = this.attemptEdges(input.name, run, launch.parentAgent?.name, input.sync);
+        const edges = this.attemptEdges(run, launch.parentAgent?.name, input.sync);
         if (edges && edges.parent !== launch.parentAgent?.name) this.followParent(input.name, edges.parent);
         const { name: _specName, ...spec } = workerSpec(agentName, {
           ...(edges ? { spawnedBy: edges.parent, resultTo: edges.resultTo } : {}),
@@ -3584,19 +3504,19 @@ export class SubagentModule implements Module {
 
           if (deadline !== undefined && monotonicNow() >= deadline) throw this.timedOut('spawn', executionTimeoutMs!);
 
+          this.copyHeldResults(framework, agent, input.name);
           run.started = true;
-          const running = this.withTimeout(
-            framework.runEphemeralToCompletion(agent, contextManager, this.watchdogsFor(deadline)),
-            input.name,
-            'spawn',
-            executionTimeoutMs,
-            deadline,
-            () => this.stopRun(agent),
-          );
-          // agent-framework lists the attempt before runEphemeralToCompletion's
-          // first await, so its first request carries what was kept for it.
-          this.giveKept(input.name);
-          let { speech, toolCallsCount } = await Promise.race([running, cancel.promise]);
+          let { speech, toolCallsCount } = await Promise.race([
+            this.withTimeout(
+              framework.runEphemeralToCompletion(agent, contextManager, this.watchdogsFor(deadline)),
+              input.name,
+              'spawn',
+              executionTimeoutMs,
+              deadline,
+              () => this.stopRun(agent),
+            ),
+            cancel.promise,
+          ]);
 
           const returned = this.returnedResults.get(input.name);
           if (returned) {
@@ -3661,7 +3581,7 @@ export class SubagentModule implements Module {
     } finally {
       this.releaseSlot(slot);
       cancel.dispose();
-      this.forgetAttempts(input.name, entry.status === 'completed');
+      this.forgetAttempts(input.name);
       this.persistState();
     }
   }
@@ -3726,7 +3646,7 @@ export class SubagentModule implements Module {
         // removed. A shared branch would
         // need the fork to run the parent's strategy class; a subagent runs
         // its own, so the copy stays, and `deriveAgent` is for later.
-        const edges = this.attemptEdges(input.name, run, parentAgent?.name, input.sync);
+        const edges = this.attemptEdges(run, parentAgent?.name, input.sync);
         if (edges && edges.parent !== parentAgent?.name) this.followParent(input.name, edges.parent);
         const spec = parentAgent && edges
           ? (() => {
@@ -3890,19 +3810,19 @@ export class SubagentModule implements Module {
 
           if (deadline !== undefined && monotonicNow() >= deadline) throw this.timedOut('fork', executionTimeoutMs!);
 
+          this.copyHeldResults(framework, agent, input.name);
           run.started = true;
-          const running = this.withTimeout(
-            framework.runEphemeralToCompletion(agent, contextManager, this.watchdogsFor(deadline)),
-            input.name,
-            'fork',
-            executionTimeoutMs,
-            deadline,
-            () => this.stopRun(agent),
-          );
-          // agent-framework lists the attempt before runEphemeralToCompletion's
-          // first await, so its first request carries what was kept for it.
-          this.giveKept(input.name);
-          let { speech, toolCallsCount } = await Promise.race([running, cancel.promise]);
+          let { speech, toolCallsCount } = await Promise.race([
+            this.withTimeout(
+              framework.runEphemeralToCompletion(agent, contextManager, this.watchdogsFor(deadline)),
+              input.name,
+              'fork',
+              executionTimeoutMs,
+              deadline,
+              () => this.stopRun(agent),
+            ),
+            cancel.promise,
+          ]);
 
           const returned = this.returnedResults.get(input.name);
           if (returned) {
@@ -3967,7 +3887,7 @@ export class SubagentModule implements Module {
     } finally {
       this.releaseSlot(slot);
       cancel.dispose();
-      this.forgetAttempts(input.name, entry.status === 'completed');
+      this.forgetAttempts(input.name);
       this.persistState();
     }
   }
