@@ -126,6 +126,7 @@ export interface PresentedHost {
   adapter: ScriptedAdapter;
   gates: GateModule;
   traces: TraceEvent[];
+  storePath: string;
   /** The agent's stored row whose text starts with `prefix`, the newest such. */
   rowWith(agent: string, prefix: string): StoredMessage | undefined;
   /** Whether the row is in the agent's window. */
@@ -180,6 +181,7 @@ export async function bootPresentedHost(opts: {
     adapter,
     gates,
     traces,
+    storePath: join(dir, 'store'),
     rowWith: (agent, prefix) => framework.getAgent(agent)!.getContextManager().getAllMessages()
       .filter((m) => textOf(m).startsWith(prefix)).at(-1),
     inWindow: (agent, id) => framework.getAgent(agent)!.getContextManager().ordinalOf(id) !== undefined,
