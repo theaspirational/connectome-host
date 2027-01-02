@@ -130,16 +130,26 @@ describe('/session new', () => {
     }, 120_000);
   }
 
+  test('takes the dna/ that is committed now, not the draft over it', async () => {
+    await ok(at.host('A fictional hello'));
+    const file = fs.readdirSync(join(bundle, 'dna'))[0]!;
+    at.write(`bundle/dna/${file}`, 'Changed and committed by somebody.\n');
+    git('add', '-A');
+    git('commit', '-qm', 'Other words');
+    at.write(`bundle/dna/${file}`, 'A draft.\n');
+    await ok(at.host('/session new\n/session'));
+    expect(fs.readFileSync(join(at.root, active().memory!, 'dna', file), 'utf8')).toBe('Changed and committed by somebody.\n');
+  }, 60_000);
+
   test('that cannot make the memory says why, leaves nothing and goes on with the session', async () => {
     await ok(at.host('A fictional hello'));
-    const dna = `bundle/dna/${fs.readdirSync(join(bundle, 'dna'))[0]}`;
-    at.write(dna, 'Changed and committed by somebody.\n');
+    fs.symlinkSync('memory.md', join(bundle, 'protocols/other.md'));
     git('add', '-A');
-    git('commit', '-qm', 'Another identity');
-    git('checkout', '-q', 'HEAD~', '--', 'dna');
+    git('commit', '-qm', 'A link in the start set');
     const { sessions } = index();
     const out = await ok(at.host('/session new\n/session'));
-    expect(out).toContain('A new session wasn\'t made: the dna/ that');
+    expect(out).toContain('A new session wasn\'t made: ');
+    expect(out).toContain('has a link in its start set');
     expect(memoryLine(out)).toBe(bundle);
     expect([Object.keys(index().sessions), made(), fs.readdirSync(at.root).filter(name => name.endsWith('.new'))]).toEqual([Object.keys(sessions), [], []]);
   }, 60_000);
@@ -171,24 +181,19 @@ describe('a session with a memory of its own', () => {
     expect(memoryLine(out)).toBe(bundle);
   }, 60_000);
 
-  test('is switched away from only to a memory whose dna/ the recipe pins; otherwise the running session goes on, also after a restart', async () => {
+  test('is switched away from to a memory whose dna/ was changed meanwhile, but not to one that can not be opened', async () => {
     const second = index().activeSessionId;
     fs.appendFileSync(join(bundle, 'dna/20-disclosure.md'), '\nA line of another time.\n');
     git('commit', '-qam', 'another dna');
-    const out = await ok(at.host(`/session switch ${first()}\n/session`));
-    expect(out).toContain(`Switch refused: the dna/ in ${bundle} is not the one the recipe pins, which ${join(at.root, active().memory!)} has.`);
-    expect(out).toContain('The running session continues.');
-    expect(index().activeSessionId).toBe(second);
-    await ok(at.host('/session'));
-    // Nor does it hold up an update: nobody opens it until somebody switches to it.
     const said: string[] = [];
     const cwd = process.cwd();
     process.chdir(at.root);
     try {
       expect(await auditStores([at.data], (line) => said.push(line), { recipe: 'recipe.json' })).toBe(0);
     } finally { process.chdir(cwd); }
-    expect(said.join('\n')).toContain('is not the one the recipe pins');
-    git('revert', '--no-edit', 'HEAD');
+    expect(said.join('\n')).not.toContain('dna/');
+    expect(memoryLine(await ok(at.host(`/session switch ${first()}\n/session`)))).toBe(bundle);
+    expect(memoryLine(await ok(at.host(`/session switch ${second}\n/session`)))).toBe(join(at.root, active().memory!));
     // A link in its place opens no bundle.
     fs.renameSync(bundle, `${bundle}.moved`);
     fs.symlinkSync(`${bundle}.moved`, bundle);

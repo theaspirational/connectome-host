@@ -152,6 +152,7 @@ bundle in use:
   last commit before OKFy's first write;
 - `dna/`, `protocols/`, `.gitignore`, `meta/purpose.md` and
   `meta/extraction-plan.md` as they are committed now, with a new `bundle_uid`.
+  From then on each bundle has a `dna/` of its own.
 
 It is a repository of its own with one commit and the local Git settings of
 the old one, without its remotes: nothing can push it over the old backup, and
