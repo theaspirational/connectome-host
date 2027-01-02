@@ -1911,13 +1911,14 @@ export class SubagentModule implements Module {
    * Put into a new attempt's window what is held as mail for its run's earlier
    * attempts, which have ended (#469). A copy: the mail stays held and can
    * still be adopted, since delivering it would release it, and an attempt that
-   * then failed would take it along. So each later attempt is given it too,
-   * as it is what was written for an earlier one with none held (#902).
+   * then failed would take it along. So each later attempt is given it too.
+   * Results written straight to an earlier attempt, with no mail held
+   * (writtenForRun), are given to each later one as well (#902).
    * Called right before runEphemeralToCompletion, which registers the attempt
    * before its first await, so no result held before then is missed.
    *
    * `promptTokens` is the checked first prompt's estimate. An item that would
-   * take the prompt over its room is left held, since past it the attempt's own
+   * take the prompt over its room is left out (mail stays held), since past it the attempt's own
    * task could be folded out of the request, or the request refused.
    */
   private copyHeldResults(framework: AgentFramework, agent: Agent, launch: SubagentLaunch, run: string, promptTokens: number): void {
@@ -2902,8 +2903,10 @@ export class SubagentModule implements Module {
       if (primary === undefined || !record || record.ended) return null;
       parent = primary;
     }
-    // Kept through a further retry under the same agent.
-    if (parent !== start) this.passedOver.set(name, { attempt: start, above: parent });
+    // The launching attempt stays the one it's for when the agent above has ended too.
+    const before = this.passedOver.get(name);
+    const attempt = before?.above === start ? before.attempt : start;
+    if (attempt !== parent) this.passedOver.set(name, { attempt, above: parent });
     const route = previous?.relationships.resultTo;
     if (route && route.to === parent) return { parent, resultTo: { ...route } };
     return { parent, resultTo: parent === launched && !previous ? firstRoute : { to: parent, as: 'message' } };

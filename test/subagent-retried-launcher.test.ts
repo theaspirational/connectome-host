@@ -298,29 +298,47 @@ describe("a result for a run whose launching attempt has ended", () => {
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
+  /** lead has launched kid, and kid sub; kid and sub are retried, and then lead, the agent above kid, returns. */
+  const aboveEnds = async (t: Awaited<ReturnType<typeof boot>>) => {
+    t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' });
+    expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
+    await until(() => t.h.gates.entered.has('kid'), "kid's run");
+    t.h.adapter.script('sub', { wait: 'sub' }, { wait: 'sub-2' }, { text: 'sub done' });
+    expect((await t.launch('spawn', 'sub', t.records('kid')[0]!.name)).success).toBe(true);
+    await until(() => t.h.gates.entered.has('sub'), "sub's run");
+    await t.fail('kid', 1, 'kid');
+    await t.fail('sub', 1, 'sub');
+    t.retry();
+    await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
+    t.retry();
+    await until(() => t.h.gates.entered.has('sub-2'), "sub's second attempt");
+    t.h.adapter.script('lead', { text: 'lead done' });
+    t.h.gates.release('lead-1');
+    await t.leadReturns();
+  };
+  const kidsRows = (t: Awaited<ReturnType<typeof boot>>) =>
+    JSON.stringify(t.h.framework.getAgent(t.records('kid')[1]!.name)!.getContextManager().getAllMessages());
+
+  test('reaches the running attempt when the run that returns it was retried again after the agent above had ended too', async () => {
+    const t = await boot();
+    try {
+      await aboveEnds(t);
+      await t.fail('sub', 2, 'sub-2');
+      t.retry();
+      await until(() => t.records('sub')[2]?.ended !== undefined, "sub's third attempt");
+      await until(() => kidsRows(t).includes('sub done'), "sub's result to reach kid's second attempt");
+      expect(parentWas(t.h)).not.toContain('sub done');
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
   test("goes to the agent that adopted the run once the agent above its launcher had ended, though the launcher's run goes on", async () => {
     const t = await boot();
     try {
-      // lead is the agent above kid, which launches sub; kid and sub are retried.
-      t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' });
-      expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
-      await until(() => t.h.gates.entered.has('kid'), "kid's run");
-      t.h.adapter.script('sub', { wait: 'sub' }, { wait: 'sub-2' }, { text: 'sub done' });
-      expect((await t.launch('spawn', 'sub', t.records('kid')[0]!.name)).success).toBe(true);
-      await until(() => t.h.gates.entered.has('sub'), "sub's run");
-      await t.fail('kid', 1, 'kid');
-      await t.fail('sub', 1, 'sub');
-      t.retry();
-      await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
-      t.retry();
-      await until(() => t.h.gates.entered.has('sub-2'), "sub's second attempt");
-      t.h.adapter.script('lead', { text: 'lead done' });
-      t.h.gates.release('lead-1');
-      await t.leadReturns();
+      await aboveEnds(t);
       expect((await t.call('adopt', { name: 'sub' })).success).toBe(true);
       t.h.gates.release('sub-2');
       await until(() => parentWas(t.h).includes('sub done'), "the adopter's result");
-      expect(JSON.stringify(t.h.framework.getAgent(t.records('kid')[1]!.name)!.getContextManager().getAllMessages())).not.toContain('sub done');
+      expect(kidsRows(t)).not.toContain('sub done');
     } finally { await t.h.cleanup(); }
   }, 20_000);
 

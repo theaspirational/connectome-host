@@ -4,5 +4,5 @@
   was only held, or, from a subagent that was itself retried or first got a
   slot after the launching attempt had ended, went to the agent above. A held
   result stays held too, like those that come between two attempts (#469). One
-  from such a retried subagent still goes to the agent above if it comes while
-  no attempt of its launcher's run is running.
+  that used to go to the agent above still does if it comes while no attempt
+  of its launcher's run is running.
