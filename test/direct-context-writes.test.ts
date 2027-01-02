@@ -190,10 +190,11 @@ const ALLOWED: Array<{ file: string; call: string; count: number; why: string }>
   {
     file: 'src/modules/subagent-module.ts',
     call: 'storeOwnRow',
-    count: 7,
+    count: 8,
     why: "A spawn's or fork's seed rows (its orientation and task, a fork's copy of its parent's context and the fork " +
-      'pair), stored in the child\'s own context before its run registers it: no turn of the child is alive, and the ' +
-      'run presents them as it takes the child on.',
+      "pair, and on a retry a copy of what is held for the run's earlier attempts, #469), stored in the child's own " +
+      'context before its run registers it: no turn of the child is alive, and the run presents them as it takes the ' +
+      'child on.',
   },
 ];
 
