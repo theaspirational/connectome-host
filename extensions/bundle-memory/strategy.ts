@@ -22,6 +22,7 @@ import {
   committedDna, DNA_TAKEN_KIND, DNA_UNCOMMITTED_KIND, DNA_UNUSABLE_KIND, diskDna, dnaDraft, dnaTaken, dnaTakenText, NO_DNA, validDnaInUse, verifiedDna,
   type CommittedDna, type DnaTaken,
 } from './dna-in-use.js';
+import { plainLine } from './memory-edits.js';
 import type { InitialBaselineResult, InitialBaselineState } from './initial-baseline.js';
 import { acceptInitialBaseline } from './initial-baseline.js';
 import {
@@ -1552,6 +1553,8 @@ export class BundleMemoryStrategy implements ContextStrategy {
     this.coordinator.onTurnEnded = tooLong => this.v1TurnEnded(tooLong);
     this.coordinator.endTopic = topic => this.endTopic(topic);
     this.coordinator.bindHandoffWakeTaker((through) => this.v1TakeHandoffWake(through));
+    // A window that a Review has settled begins with the next turn.
+    this.coordinator.windowStart = () => (this.state.v1WindowMove ? this.state.v1WindowMove.throughSequence + 1 : this.state.anchor);
     this.storageFault = false;
     if (publications) {
       this.coordinator.publications = publications;
@@ -6905,7 +6908,14 @@ export class BundleMemoryStrategy implements ContextStrategy {
       else this.coordinator.tell(DNA_UNUSABLE_KIND, `The DNA committed at ${head.slice(0, 12)} is not taken: ${faults}. The agent goes on with the DNA ` +
         'that it has. Correct the file and commit it, and the next window takes it', { commit: head, faults: found.faults.slice(0, 5) });
     }
+    this.noteFaults(tree, faults);
     return found.dna !== null && found.dna.sha256 !== known.sha256 ? found.dna : null;
+  }
+
+  /** For the agent to tell its person. `tree`: dna/ as the commit has it, so that another one is told as another. */
+  private noteFaults(tree: string, faults: string | null): void {
+    this.coordinator.dnaFaultNote = faults === null ? null : { about: [`dna-unusable:${sha256Text(tree)}`],
+      text: this.coordinator.reviewPrompts.text('memoryDnaUnusable', { faults: plainLine(faults) }) };
   }
 
   /** Says once that dna/ has changes nobody committed: they are in no window. */
@@ -6953,6 +6963,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       this.dnaFaultTold = found.faults.slice(0, 5).join('; ');
       this.coordinator.tell(DNA_UNUSABLE_KIND, `Of the DNA committed at ${head.slice(0, 12)} the agent has only what can be used: ${this.dnaFaultTold}. ` +
         'Correct the file and commit it, and the next window takes it', { commit: head, faults: found.faults.slice(0, 5) });
+      this.noteFaults(store.committedTrees(head).dna, this.dnaFaultTold);
     } else if (bound !== null) {
       this.coordinator.tell(DNA_TAKEN_KIND, `The DNA committed at ${head.slice(0, 12)} is in use; the one that this conversation ran with before is not in the memory any more`);
     }
@@ -10031,6 +10042,7 @@ export class BundleMemoryStrategy implements ContextStrategy {
       text = dnaTakenText(taken);
     } catch { /* Git does not say whose it is */ }
     this.coordinator.tell(DNA_TAKEN_KIND, text, taken ? { ...taken, files: taken.files.slice(0, 20) } : undefined);
+    this.coordinator.tellAgent(`dna-taken:${to.sha256}:${to.commit}`, this.coordinator.reviewPrompts.text('memoryDnaTaken', { change: plainLine(text) }));
   }
 
   private toEntries(messages: readonly StoredMessage[]): ContextEntry[] {

@@ -1033,6 +1033,29 @@ const specs: Record<string, ReviewPromptSpec> = {
   handoffWake: {
     text: '[host] Automatic wake after your context window was renewed. Nobody wrote to you, and nothing new is asked. Read the timeline record at the start of this window. If it names an unfinished step that someone already asked for and you can do its next part yourself, continue it, and settle open details as "Keep going" says. Leave a step that you hold back, or that waits for an answer or a result. If nothing else is left, end this turn with no reply and no tool call. Do not redo what is done; if the outcome of an earlier action is unknown, check it first.',
   },
+  // What the agent is told of its own memory, for it to tell its person (memory-edits.ts). Stored once, with no turn of its own.
+  memoryEdits: {
+    text: '[host] In the folder of your memory there are edits that nobody has committed: {files}. You do not have them: your memory is what is committed in Git.{held} ' +
+      'Your person may not know this, so tell them in your next reply, in one or two short sentences: which files, and that the edits have to be committed to come into use, or undone. ' +
+      'Then go on with the work, and do not wait for an answer. Commit or undo them yourself only if your person asks you to. This message needs no reply or turn of its own.',
+    vars: ['files', 'held'],
+    required: ['files'],
+  },
+  memoryEditsCore: { text: ' As long as core/ has such an edit, no Memory Review can write anything: say that too.' },
+  memoryDnaTaken: {
+    text: '[host] {change}. DNA is the fixed instructions that your owner writes, and it stands at the top of this window. ' +
+      'Tell your person in your next reply, in one short sentence, that it is in use: the commit, its author and the files. Then go on with the work. ' +
+      'This message needs no reply or turn of its own.',
+    vars: ['change'],
+    required: ['change'],
+  },
+  memoryDnaUnusable: {
+    text: '[host] The DNA that is committed in your memory cannot be used as it is: {faults}. You go on without that change. ' +
+      'Your person may not know this, so tell them in your next reply, in one or two short sentences: which file, what is wrong with it, and that it has to be corrected and committed to come into use, or undone. ' +
+      'Then go on with the work, and do not wait for an answer. Correct it yourself only if your person asks you to. This message needs no reply or turn of its own.',
+    vars: ['faults'],
+    required: ['faults'],
+  },
   // The note that opens a window with the latest timeline record (or a handoff): the Host adds latestTimelineNewer when
   // the record was written while the conversation went on, then "]" and the record.
   latestTimelineEntry: {
@@ -1182,7 +1205,8 @@ export function hostText(key: string, summaries = false): string | undefined {
 
 /** What a window holds, in the order it stands there. The texts of the Reviews follow, as they are listed above. */
 const WINDOW_TEXTS = ['dnaPreamble', 'corePreamble', 'memoryStart', 'memoryStartKept', 'historySearch', 'latestTimelineEntry', 'latestTimelineNewer',
-  'latestTimelineKept', 'skipNote', 'handoffWake', 'windowCompaction.ask', 'windowCompaction.earlier', 'windowCompaction.note', 'reminder', 'reminderNow', 'reminderLate', 'reminderBroken'];
+  'latestTimelineKept', 'skipNote', 'handoffWake', 'windowCompaction.ask', 'windowCompaction.earlier', 'windowCompaction.note',
+  'memoryEdits', 'memoryEditsCore', 'memoryDnaTaken', 'memoryDnaUnusable', 'reminder', 'reminderNow', 'reminderLate', 'reminderBroken'];
 
 /** Every text the Host has, in the order an agent meets them. */
 export function hostTexts(summaries = false): Record<string, string> {

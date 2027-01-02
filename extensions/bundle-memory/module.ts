@@ -20,6 +20,7 @@ import { V1_TIMELINE_TOOL_NAME, readV1Timeline } from './timeline-read.js';
 import { V1_HANDOFF_WAKE_EVENT, handoffWakeMessage } from './handoff-wake.js';
 import { MainReads } from './main-reads.js';
 import { REMINDER_EVENT, REMINDER_KIND, RuleReminders } from './reminders.js';
+import { editsListed, INCOMING_EVENTS, MEMORY_NOTE_EVENT, MEMORY_NOTE_KIND, MEMORY_UNCOMMITTED_KIND, uncommittedEdits, waits } from './memory-edits.js';
 import { CONTEXT_BUDGET_EVENT, CONTEXT_BUDGET_KIND, budgetTooLargeNote } from './own-budget.js';
 import { detectPrivateTailCompactor, type PrivateTailCompactor } from './review-compaction.js';
 
@@ -83,6 +84,10 @@ export class BundleMemoryModule implements Module {
   /** What the agent is told about its context budget at the next CONTEXT_BUDGET_EVENT, and whether a request was refused as too long meanwhile. */
   private budgetNotes: string[] = [];
   private requestTooLong = false;
+  /** What the agent was told of its memory in this conversation (memory-edits.ts), by key; read from the conversation once per bundle. */
+  private toldNotes: { root: string; about: Map<string, number> } | undefined;
+  /** The pages of the last notice to the operator. */
+  private editsTold: ReadonlySet<string> = new Set();
   private endTraces: (() => void) | undefined;
   private reminders: RuleReminders | undefined;
 
@@ -95,6 +100,7 @@ export class BundleMemoryModule implements Module {
     private readonly owner?: string,
   ) {
     coordinator.packKindOf = (agentName) => this.packKindOf(agentName);
+    coordinator.askNotes = () => this.askNoteEvent();
   }
 
   /**
@@ -402,6 +408,81 @@ export class BundleMemoryModule implements Module {
     };
   }
 
+  private askNoteEvent(): void {
+    try {
+      this.ctx?.pushEvent({ type: MEMORY_NOTE_EVENT } as unknown as ProcessEvent);
+    } catch (error) {
+      console.error('[bundle-memory] the agent could not be told about its memory:', error);
+    }
+  }
+
+  /** What was told in this conversation, and at which row: a start goes by its rows, and so does a conversation that was rolled back before one. */
+  private told(): Map<string, number> | null {
+    const root = this.coordinator.config.bundlePath;
+    if (this.toldNotes?.root === root) return this.toldNotes.about;
+    const manager = this.framework?.getAgent(this.coordinator.getAgentName())?.getContextManager();
+    if (!manager) return null;
+    const count = manager.getMessageCount();
+    const near = Math.max(0, count - MAX_ROWS_SEARCHED);
+    const about = new Map<string, number>();
+    for (const { metadata, sequence } of manager.getMessageWindow(near, count - near, { resolveBlobs: false }).messages) {
+      const { kind, about: keys } = (metadata ?? {}) as { kind?: unknown; about?: unknown };
+      if (kind === MEMORY_NOTE_KIND && Array.isArray(keys)) for (const key of keys) if (typeof key === 'string') about.set(key, sequence);
+    }
+    this.toldNotes = { root, about };
+    return about;
+  }
+
+  /** gitPublication, as somebody writes: what waits for the person in the memory is in nothing the agent reads, so it is told. Once in a window:
+   *  one that began since has the agent with no word of it, and it may have forgotten to say so. */
+  private lookForEdits(): void {
+    const { coordinator } = this;
+    // While OKFy publishes, the files are ahead of the commit or behind it.
+    if (!coordinator.config.gitPublication || coordinator.isReviewInFlight() || coordinator.hasUnreconciledWrite()) return;
+    try {
+      const told = this.told();
+      if (!told) return;
+      const edits = uncommittedEdits(coordinator.store), start = coordinator.windowStart?.() ?? 0;
+      this.tellOperator(edits);
+      // Settled ones are forgotten: the next edit of that file is another one.
+      for (const [key, row] of [...told]) if (waits(key) && (row < start || (key.startsWith('edit:') && !edits.has(key.slice(5))))) told.delete(key);
+      if (coordinator.dnaFaultNote) coordinator.agentNotes.push(coordinator.dnaFaultNote);
+      for (const path of [...edits.keys()]) if (told.has(`edit:${path}`)) edits.delete(path);
+      if (edits.size === 0) return;
+      const paths = [...edits.keys()];
+      const held = paths.some(path => path.startsWith('core/')) ? coordinator.reviewPrompts.text('memoryEditsCore') : '';
+      coordinator.agentNotes.push({ about: paths.map(path => `edit:${path}`), text: coordinator.reviewPrompts.text('memoryEdits', { files: editsListed(edits), held }) });
+    } catch { /* not readable now: the next message */ }
+  }
+
+  /** The Host's own line on pages that wait for a commit, whatever the agent says. That on DNA is the strategy's. */
+  private tellOperator(edits: ReadonlyMap<string, boolean>): void {
+    const pages = new Map([...edits].filter(([path]) => !path.startsWith('dna/'))), before = this.editsTold;
+    this.editsTold = new Set(pages.keys());
+    if (pages.size === 0) { if (before.size > 0) this.coordinator.notice(`${MEMORY_UNCOMMITTED_KIND}-clear`, 'No page of the memory waits for a commit'); return; }
+    if ([...pages.keys()].every(path => before.has(path))) return;
+    const files = editsListed(pages);
+    this.coordinator.tell(MEMORY_UNCOMMITTED_KIND, `Edits in the memory that nobody has committed: ${files}. The agent does not read them until they are committed` +
+      ([...pages.keys()].some(path => path.startsWith('core/')) ? ', and no Memory Review writes anything as long as core/ has one' : ''), { files });
+  }
+
+  /** One message for each thing that this conversation was not told of, and no turn: on a person's message it stands beside that one. */
+  private settleNotes(): void {
+    const told = this.told(), agent = this.coordinator.getAgentName();
+    const manager = this.framework?.getAgent(agent)?.getContextManager();
+    if (!told || !manager || !this.ctx) return; // no conversation yet: with the next event
+    for (const { about, text } of this.coordinator.agentNotes.splice(0)) {
+      if (about.every(key => told.has(key))) continue;
+      try {
+        this.ctx.addMessage('user', [{ type: 'text', text }], { system: true, kind: MEMORY_NOTE_KIND, about: about.slice(0, 200) }, { forAgent: agent });
+        const row = manager.getMessageWindow(manager.getMessageCount() - 1, 1, { resolveBlobs: false }).messages[0]?.sequence ?? 0;
+        for (const key of about) told.set(key, row);
+      } catch (error) {
+        console.error('[bundle-memory] the agent could not be told about its memory:', error);
+      }
+    }
+  }
+
   private ownerName(): string {
     if (this.owner !== undefined) return this.owner;
     const agents = this.framework?.getAllAgents?.();
@@ -500,6 +581,11 @@ export class BundleMemoryModule implements Module {
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
     // Nothing in the event is read: what there is to do is the module's own.
     if ((event.type as string) === CONTEXT_BUDGET_EVENT) return this.settleBudget();
+    if ((event.type as string) === MEMORY_NOTE_EVENT || INCOMING_EVENTS.has(event.type as string)) {
+      if ((event.type as string) !== MEMORY_NOTE_EVENT) this.lookForEdits();
+      if (this.coordinator.agentNotes.length > 0) this.settleNotes();
+      return {};
+    }
     if ((event.type as string) === REMINDER_EVENT) return this.tellReminders((event as { again?: unknown }).again === true);
     // nativeReview.v1HandoffWake: the one event this module answers. The row is stored and the turn asked
     // for only when the bound strategy says this is the wake it asked for and nobody took it yet, so an

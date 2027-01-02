@@ -30,6 +30,7 @@ import { DEFAULT_ROLLOVER_ALERT_KIND } from './types.js';
 import type { NativeReviewFailureCode } from './review-runner.js';
 import { BundleStore, coreTextBytes, withoutCorePage } from './bundle-store.js';
 import { verifiedDna } from './dna-in-use.js';
+import type { AgentNote } from './memory-edits.js';
 import { GUIDE_CORE } from './guides.js';
 import {
   REVIEW_PASS_FAILED_CLEAR_KIND,
@@ -691,6 +692,21 @@ export class BundleMemoryCoordinator {
     console.warn(`[bundle-memory] ${message}`);
     if (this.notifyOpsFn) this.notify(kind, this.agentName, message, data);
     else this.early.push({ kind, message, ...(data ? { data } : {}) });
+  }
+
+  /** What the agent is to be told of its memory (memory-edits.ts), until the module stores it. */
+  readonly agentNotes: AgentNote[] = [];
+  /** The committed DNA that can't be used, as the last look found it: the module has the agent told of it in each window. */
+  dnaFaultNote: AgentNote | null = null;
+  /** Where the window of this conversation begins, from the bound strategy. */
+  windowStart: (() => Sequence) | null = null;
+  /** Asks the module to store them. */
+  askNotes: (() => void) | null = null;
+
+  /** One message for the agent itself, which then tells its person; `about` names the thing, and of one thing it is told once. */
+  tellAgent(about: string, text: string): void {
+    this.agentNotes.push({ about: [about], text });
+    this.askNotes?.();
   }
 
   /**

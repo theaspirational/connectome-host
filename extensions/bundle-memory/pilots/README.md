@@ -48,7 +48,8 @@ changes `core/` is. No restart, command or edit of the recipe is needed.
   the files. Whoever can commit in the bundle can change the DNA, an agent with
   a shell included; a Memory Review can't.
 - **Not committed.** It is not read. The notice `bundle-dna-uncommitted` says
-  so once, and Reviews go on.
+  so once, and Reviews go on. The agent itself gets a note on it in each window,
+  as on an edit in `core/` or `notes/`, and tells its person.
 - **Broken.** A file with another name than `NN-slug.md` or a number twice, one
   that is no UTF-8, empty, a link, or has other frontmatter than below, a
   `dna.md`, or more bytes in all than the context limit has tokens (about a

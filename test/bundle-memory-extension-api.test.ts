@@ -97,6 +97,7 @@ describe('register: the hooks that replaced the host\'s bundle-memory code', () 
       'bundle-dna-taken',
       'bundle-dna-unusable',
       'bundle-dna-uncommitted',
+      'bundle-memory-uncommitted',
     ]);
   });
 
