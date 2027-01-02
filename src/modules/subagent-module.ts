@@ -2745,25 +2745,25 @@ export class SubagentModule implements Module {
   }
 
   /**
-   * Where a result was sent to, or held for, another agent than the attempt
-   * now running of its launcher's run, as when that run was retried
-   * meanwhile, that attempt is given a copy (#902). Only added: the result
-   * stays where it went. The copy is a row in the attempt's own context,
-   * carried by its next request after a tool call. It's neither mail nor a
-   * module's write, so one that is never read isn't held, and doesn't go on
-   * to the primary. Never throws, as its caller would then deliver the
-   * result a second time.
+   * Where the attempt that launched a run has ended and a later attempt of
+   * the same launcher is running, that one is given a copy of the result
+   * (#902). Only added: the result stays where it was sent or is held. The
+   * copy is a row in the attempt's own context, which its next request after
+   * a tool call normally carries. It's neither mail nor a module's write, so
+   * one that is never read isn't held, and doesn't go on to the primary.
+   * Never throws, as its caller would then deliver the result a second time.
    */
   private copyToRunningAttempt(fw: AgentFramework, name: string, outcome: 'returned' | 'failed', body: string, launcher: string | undefined, to: string): void {
     const run = launcher === undefined ? undefined : this.runOfAttempt.get(launcher);
     const current = run === undefined ? undefined : this.liveSubagents.get(run)?.frameworkAgentName;
-    if (current === undefined || current === to) return;
+    // The launching attempt itself may have been told that the result goes elsewhere (handleResume); `to` has the result.
+    if (current === undefined || current === launcher || current === to) return;
     try {
       const agent = fw.getAgent(current);
       if (!agent) return;
       // Held back from the window until its next presentation point: its turn may be alive.
       storeOwnRow(agent, 'user', [
-        { type: 'text', text: `[A copy, since '${name}' was started for your task. The original was sent to another agent, or is held.]` },
+        { type: 'text', text: `[A copy, since '${name}' was launched by an earlier attempt at your task. The original was sent to another agent, or is held.]` },
         { type: 'text', text: `[Subagent '${name}' ${outcome}]\n\n${body}` },
       ], hostNoteMetadata('result-copy'), undefined, false);
     } catch (err) {
