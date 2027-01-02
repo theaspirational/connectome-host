@@ -373,6 +373,9 @@ const SUBAGENT_STREAM_TOKENS = 500_000;
 const DEFAULT_MESSAGE_ROOM = 96_000;
 const FRAMEWORK_DEFAULT_MAX_TOKENS = 4096;
 
+/** Heads the copy a later attempt of a run is given of what came for one that had ended. */
+const FOR_EARLIER_ATTEMPT = { type: 'text' as const, text: '[This came for an earlier attempt at your task, after that attempt had ended.]' };
+
 const UNNAMED_LAUNCHER = 'agent';
 
 interface CancellationHandle {
@@ -1096,6 +1099,8 @@ export class SubagentModule implements Module {
   private liveSubagents = new Map<string, LiveSubagentState>();
   private frameworkNameIndex = new Map<string, string>();
   private runOfAttempt = new Map<string, string>();
+  /** Attempts registered with an ended attempt as their launcher, since its run went on (attemptEdges). Kept until delivery: the outcome of a retry that isn't created is delivered from the attempt before it. */
+  private readonly launchedForRun = new Set<string>();
   private callIdIndex = new Map<string, string>();
   private streamSubscribers = new Map<string, Set<SubagentStreamCallback>>();
   private lastInputTokens = new Map<string, number>();
@@ -1917,9 +1922,11 @@ export class SubagentModule implements Module {
     const messageRoom = contextBudgetTokens === undefined ? DEFAULT_MESSAGE_ROOM : contextBudgetTokens - launch.maxTokens;
     const messageTokens = agent.getContextManager().getRenderStats()?.total.tokens ?? Infinity;
     let room = Math.min(messageRoom - messageTokens, this.maxPromptTokens - promptTokens);
-    for (const mail of framework.listHeldMail().filter((m) => earlier.has(m.to))) {
-      const head = { type: 'text' as const, text: '[This came for an earlier attempt at your task, after that attempt had ended.]' };
-      const content = [head, ...mail.content as ContentBlock[]];
+    const held = framework.listHeldMail().filter((m) => earlier.has(m.to));
+    for (const mail of held) {
+      // deliverOutcome's copy for a running attempt, held too where that attempt ended before it landed: the original is enough.
+      if (held.some((original) => mail.causedBy?.includes(original.id))) continue;
+      const content = [FOR_EARLIER_ATTEMPT, ...mail.content as ContentBlock[]];
       // At context-manager's densest rate, and whole where the message cap would cut it, so it's never priced under what it takes.
       const tokens = jsonTokenEstimator(JSON.stringify(content));
       if (tokens > room) {
@@ -1929,6 +1936,15 @@ export class SubagentModule implements Module {
       room -= tokens;
       storeOwnRow(agent, 'user', content, hostNoteMetadata('held-for-earlier-attempt'));
     }
+  }
+
+  /** The attempt now running of the run that `attempt`, which has ended, was one of. None between two attempts: copyHeldResults runs right before the next is registered. */
+  private runningAttemptAfter(fw: AgentFramework, attempt: string): string | undefined {
+    const run = this.runOfAttempt.get(attempt);
+    const current = run === undefined ? undefined : this.liveSubagents.get(run)?.frameworkAgentName;
+    if (current === undefined || current === attempt) return undefined;
+    const record = fw.getAgentRecord(current);
+    return record && !record.ended ? current : undefined;
   }
 
   private endQueued(name: string, err: SubagentTerminated, run?: RunProgress): SubagentResult {
@@ -2715,20 +2731,27 @@ export class SubagentModule implements Module {
     const fw = this.framework;
     const record: AgentRecord | null = from !== undefined && fw ? fw.getAgentRecord(from) : null;
     const route = record?.relationships.resultTo;
-    const to = route?.to ?? parentAgentName;
+    // An attempt launched for a run that has since ended returns to the agent above it.
+    const forRun = from !== undefined && this.launchedForRun.delete(from);
+    const above = fw && forRun && route && !this.runOfAttempt.has(route.to) && fw.getAgentRecord(route.to)?.ended ? this.takerFrom(fw, route.to) : undefined;
+    const to = above ?? route?.to ?? parentAgentName;
     const toRecord: AgentRecord | null = fw ? fw.getAgentRecord(to) : null;
     const launcherRecord: AgentRecord | null = launcher !== undefined && fw ? fw.getAgentRecord(launcher) : null;
     const forEnded = launcherRecord?.ended !== undefined && to !== parentAgentName ? `, for '${launcherShown ?? launcher}', which has ended` : undefined;
     if (fw && record) {
       const content = [{ type: 'text' as const, text: `[Subagent '${name}' ${outcome}${forEnded ?? ''}]\n\n${body}` }];
       try {
-        if (route?.as === 'message') {
-          const delivered = fw.deliverAgentResult(record.name, content);
-          if (!delivered.delivered) this.noteHeld(name, outcome, delivered.to);
-          return;
-        }
-        if (toRecord) {
-          if (!fw.sendAgentMessage(record.name, to, content, { wake: true }).delivered) this.noteHeld(name, outcome, to);
+        if (toRecord || route?.as === 'message') {
+          const sent = route?.as === 'message' && to === route.to
+            ? fw.deliverAgentResult(record.name, content)
+            : fw.sendAgentMessage(record.name, to, content, { wake: true });
+          if (sent.delivered) return;
+          // Held for an ended attempt. Where a later one of its run is
+          // running, that one is given a copy and wakes (#902); the original
+          // stays held, for the attempt after it should it fail.
+          const running = this.runningAttemptAfter(fw, to);
+          if (running !== undefined) fw.sendAgentMessage(record.name, running, [FOR_EARLIER_ATTEMPT, ...content], { wake: true, causedBy: [sent.mailId] });
+          this.noteHeld(name, outcome, to, running);
           return;
         }
       } catch (err) {
@@ -2742,10 +2765,11 @@ export class SubagentModule implements Module {
     ctx.pushEvent({ type: 'inference-request', agentName: wake, reason, source: 'subagent' });
   }
 
-  private noteHeld(name: string, outcome: 'returned' | 'failed', to: string): void {
+  private noteHeld(name: string, outcome: 'returned' | 'failed', to: string, copiedTo?: string): void {
     console.error(
       `[subagent] '${name}' ${outcome}, and its ${outcome === 'returned' ? 'result' : 'failure'} is held as mail for '${to}', ` +
-      `${this.framework?.getAgentRecord(to)?.ended !== undefined ? 'which has ended' : 'which this host isn\'t running now'}; subagent--list counts it on '${name}'.`,
+      `${this.framework?.getAgentRecord(to)?.ended !== undefined ? 'which has ended' : 'which this host isn\'t running now'}; subagent--list counts it on '${name}'.` +
+      (copiedTo !== undefined ? ` A copy went to '${copiedTo}', the run's current attempt.` : ''),
     );
   }
 
@@ -2803,8 +2827,9 @@ export class SubagentModule implements Module {
    * attemptEdges climbs the same tree by other rules, and for one run the
    * two can name different agents. It picks a retry attempt's parent and
    * resultTo, where the attempt's result goes when the attempt ends, which
-   * the registry records with it. So it follows the registry's records alone,
-   * takes the first agent whose record is missing or hasn't ended, and falls
+   * the registry records with it. So it follows the registry's records, takes
+   * the first agent whose record is missing or hasn't ended, or an ended
+   * attempt itself where its run goes on (its mail is held for the run), and falls
    * back to the module's parentAgentName, or to no parent once that has
    * ended. This rule picks the reader of one row written now, for a run with
    * no route (addForLauncher): it takes only an agent agent-framework
@@ -2839,26 +2864,34 @@ export class SubagentModule implements Module {
     return run === undefined ? undefined : this.parentMap.get(run);
   }
 
-  private attemptEdges(run: RunProgress, launched: string | undefined, sync: boolean | undefined): { parent: string; resultTo: { to: string; as: 'tool-result' | 'message' } } | null {
+  /**
+   * The nearest agent from `start` up that takes a result: one that hasn't
+   * ended, or an ended attempt whose run goes on (#902), for which it's held
+   * and copied to the run's later attempts; agent-framework admits an attempt
+   * launched by it as its orphan. Else the module's parentAgentName.
+   */
+  private takerFrom(fw: AgentFramework, start: string): string | undefined {
+    const seen = new Set<string>();
+    for (let at: string | undefined = start; at !== undefined && !seen.has(at);) {
+      seen.add(at);
+      const record: AgentRecord | null = fw.getAgentRecord(at);
+      if (!record || !record.ended || this.runOfAttempt.has(at)) return at;
+      at = record.orphaned?.formerParent.agent ?? record.relationships.spawnedBy;
+    }
+    const primary = this.config.parentAgentName;
+    const record = primary !== undefined ? fw.getAgentRecord(primary) : null;
+    return record && !record.ended ? primary : undefined;
+  }
+
+  private attemptEdges(agentName: string, run: RunProgress, launched: string | undefined, sync: boolean | undefined): { parent: string; resultTo: { to: string; as: 'tool-result' | 'message' } } | null {
     if (launched === undefined) return null;
     const fw = this.framework;
     const firstRoute = { to: launched, as: sync ? 'tool-result' as const : 'message' as const };
     if (!fw) return { parent: launched, resultTo: firstRoute };
     const previous = run.agentName !== undefined ? fw.getAgentRecord(run.agentName) : null;
-    const seen = new Set<string>();
-    let parent: string | undefined;
-    for (let at: string | undefined = previous?.relationships.spawnedBy ?? launched; at !== undefined && !seen.has(at);) {
-      seen.add(at);
-      const record: AgentRecord | null = fw.getAgentRecord(at);
-      if (!record || !record.ended) { parent = at; break; }
-      at = record.orphaned?.formerParent.agent ?? record.relationships.spawnedBy;
-    }
-    if (parent === undefined) {
-      const primary = this.config.parentAgentName;
-      const record = primary !== undefined ? fw.getAgentRecord(primary) : null;
-      if (primary === undefined || !record || record.ended) return null;
-      parent = primary;
-    }
+    const parent = this.takerFrom(fw, previous?.relationships.spawnedBy ?? launched);
+    if (parent === undefined) return null;
+    if (fw.getAgentRecord(parent)?.ended) this.launchedForRun.add(agentName);
     const route = previous?.relationships.resultTo;
     if (route && route.to === parent) return { parent, resultTo: { ...route } };
     return { parent, resultTo: parent === launched && !previous ? firstRoute : { to: parent, as: 'message' } };
@@ -3468,7 +3501,7 @@ export class SubagentModule implements Module {
         // A spawn is a registered worker (Dendrite): its record names who
         // spawned it and where its result goes, so an ended caller's result
         // is held as mail rather than lost, and the tree shows the edge.
-        const edges = this.attemptEdges(run, launch.parentAgent?.name, input.sync);
+        const edges = this.attemptEdges(agentName, run, launch.parentAgent?.name, input.sync);
         if (edges && edges.parent !== launch.parentAgent?.name) this.followParent(input.name, edges.parent);
         const { name: _specName, ...spec } = workerSpec(agentName, {
           ...(edges ? { spawnedBy: edges.parent, resultTo: edges.resultTo } : {}),
@@ -3663,7 +3696,7 @@ export class SubagentModule implements Module {
         // removed. A shared branch would
         // need the fork to run the parent's strategy class; a subagent runs
         // its own, so the copy stays, and `deriveAgent` is for later.
-        const edges = this.attemptEdges(run, parentAgent?.name, input.sync);
+        const edges = this.attemptEdges(agentName, run, parentAgent?.name, input.sync);
         if (edges && edges.parent !== parentAgent?.name) this.followParent(input.name, edges.parent);
         const spec = parentAgent && edges
           ? (() => {
@@ -3674,7 +3707,8 @@ export class SubagentModule implements Module {
                 ...(executionTimeoutMs !== undefined ? { deadlineMs: executionTimeoutMs } : {}),
                 metadata: this.launchMetadata(launch, input, childDepth),
               });
-              if (edges.parent === parentAgent.name) return rest;
+              // The registry refuses a context source that has ended.
+              if (edges.parent === parentAgent.name && !framework.getAgentRecord(parentAgent.name)?.ended) return rest;
               const { inherit: _from, ...registrable } = rest;
               return registrable;
             })()
