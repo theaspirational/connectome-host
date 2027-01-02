@@ -911,7 +911,7 @@ const NETWORK_SERVER_FIELDS = ['url', 'transport', 'token', 'tokenTransport', 'c
 /**
  * Writes a server that runs a command to the file, for `/mcp add` and the Web
  * UI's "+ add". Over an existing id it replaces `command` and `args`, which
- * travel as one unit, and `env` and `toolPrefix` where they're given. The
+ * travel as one unit, and `env` and `toolPrefix` where they're not empty. The
  * entry's other settings stay, but for those of a `url` server, which the
  * command takes the place of. Returns what to tell whoever added it.
  */

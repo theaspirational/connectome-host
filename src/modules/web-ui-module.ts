@@ -2116,10 +2116,10 @@ export class WebUiModule implements Module {
           // The list that follows looks much the same after an update, so say
           // that the id was there already.
           if (updated) {
-            this.send(client, { type: 'command-result', lines: messages.map((text) => ({ text, style: 'system' as const })) });
+            this.send(client, { type: 'command-result', ...echoed(parsed), lines: messages.map((text) => ({ text, style: 'system' as const })) });
           }
         } catch (err) {
-          this.send(client, { type: 'error', message: `mcpl-add failed: ${err instanceof Error ? err.message : String(err)}` });
+          this.send(client, { type: 'error', ...echoed(parsed), message: `mcpl-add failed: ${err instanceof Error ? err.message : String(err)}` });
           return;
         }
         this.sendMcplList(client);

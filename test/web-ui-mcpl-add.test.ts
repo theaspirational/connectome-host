@@ -24,19 +24,21 @@ describe("the Web UI's + add", () => {
     else if (existsSync(DEFAULT_CONFIG_PATH)) unlinkSync(DEFAULT_CONFIG_PATH);
   });
 
-  /** Sends what the form sends; gives the entry it left and the lines the page was told. */
+  /** Sends what the form sends; gives the entry it left, and what the page was told. */
   async function add(input: { id: string; command: string; args?: string[]; env?: Record<string, string>; toolPrefix?: string }) {
     const page = await host.operator();
-    page.ws.send(JSON.stringify({ type: 'mcpl-add', ...input }));
+    page.ws.send(JSON.stringify({ type: 'mcpl-add', ...input, corrId: 'mcpl-add' }));
     await page.until('mcpl-list');
-    const said = page.framesOf('command-result')
-      .flatMap((frame) => (frame.lines as Array<{ text: string }>).map((line) => line.text));
+    const replies = page.framesOf('command-result');
+    const said = replies.flatMap((frame) => (frame.lines as Array<{ text: string }>).map((line) => line.text));
     page.ws.close();
-    return { entry: JSON.parse(readFileSync(DEFAULT_CONFIG_PATH, 'utf-8')).mcplServers[input.id], said };
+    return { entry: JSON.parse(readFileSync(DEFAULT_CONFIG_PATH, 'utf-8')).mcplServers[input.id], said, replies };
   }
 
   test('over an existing id replaces the command line and keeps the other settings', async () => {
-    const { entry, said } = await add({ id: 'files', command: 'files-server-v2' });
+    const { entry, said, replies } = await add({ id: 'files', command: 'files-server-v2' });
+    // By this the page knows to show its chat, whatever its list of servers holds.
+    expect(replies.map((frame) => frame.corrId)).toEqual(['mcpl-add']);
     const { args: _args, ...kept } = files;
     expect(entry).toEqual({ ...kept, command: 'files-server-v2' });
     expect(said).toEqual(['Updated server "files". Restart to apply.', '  (kept env: FILES_TOKEN, FILES_MODE)']);
@@ -60,6 +62,14 @@ describe("the Web UI's + add", () => {
       'Updated server "net". Restart to apply.',
       '  (removed, since the server now runs a command: url, token, tokenTransport)',
     ]);
+  });
+
+  test('marks a failure as the answer to the add', async () => {
+    writeFileSync(DEFAULT_CONFIG_PATH, '{');
+    const page = await host.operator();
+    page.ws.send(JSON.stringify({ type: 'mcpl-add', id: 'files', command: 'files-server', corrId: 'mcpl-add' }));
+    expect(await page.until('error')).toMatchObject({ corrId: 'mcpl-add' });
+    page.ws.close();
   });
 
   test('adds a new id as the form gave it, with no reply but the list', async () => {

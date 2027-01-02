@@ -1060,10 +1060,13 @@ export interface RequestBranchesMessage {
 
 /** Add an MCPL server entry to mcpl-servers.json, or update the one with
  *  this id, as `/mcp add` does: `command` and `args` are replaced, `env` and
- *  `toolPrefix` only when given, and other settings stay (a `url` server's
- *  url settings are removed). Restart is required for the host to pick up the
- *  change; the response is a fresh `mcpl-list` so the SPA reflects the new
- *  state, after a `command-result` that says so when an entry was updated. */
+ *  `toolPrefix` only when given and not empty (`mcpl-set-env` with `{}` clears
+ *  env), and other settings stay (a `url` server's url settings are removed).
+ *  Restart is required for the host to pick up the change; the response is a
+ *  fresh `mcpl-list` so the SPA reflects the new state, after a
+ *  `command-result` that says so when an entry was updated. That reply, or
+ *  the `error` when the file couldn't be read or written, carries the
+ *  `corrId`. */
 export interface McplAddMessage {
   type: 'mcpl-add';
   id: string;
@@ -1071,6 +1074,7 @@ export interface McplAddMessage {
   args?: string[];
   env?: Record<string, string>;
   toolPrefix?: string;
+  corrId?: string;
 }
 
 export interface McplRemoveMessage {
@@ -1480,7 +1484,8 @@ export function isClientMessage(value: unknown): value is WebUiClientMessage {
         && isNonEmptyString(v.command)
         && isOptionalStringArray(v.args)
         && isOptionalStringMap(v.env)
-        && (v.toolPrefix === undefined || isNonEmptyString(v.toolPrefix));
+        && (v.toolPrefix === undefined || isNonEmptyString(v.toolPrefix))
+        && isOptionalNonEmptyString(v.corrId);
     case 'mcpl-remove':
       return isValidMcplId(v.id);
     case 'mcpl-set-env':

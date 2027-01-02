@@ -990,6 +990,11 @@ export function App() {
       }
       handleStreamMessage(msg);
       if (takeForChild(msg)) return;
+      // "+ add" is answered in words only when it updated an entry, which the
+      // page's list may not have shown, or failed. Both go to the chat.
+      if ((msg.type === 'command-result' || msg.type === 'error') && msg.corrId === 'mcpl-add') {
+        batch(() => { openChat(null); setMobilePane('main'); });
+      }
       handleServerMessage(msg, wire, {
         applyWelcome,
         applyAppended: parent.store,
@@ -1475,11 +1480,7 @@ export function App() {
                 toolClasses={mcplToolClasses()}
                 readOnly={panelScope() !== 'local'}
                 onRefresh={refreshMcpl}
-                onAdd={(input) => {
-                  // An update is reported in the host's chat, so show it.
-                  if (mcplServers().some((s) => s.id === input.id)) batch(() => { openChat(null); setMobilePane('main'); });
-                  wire.send({ type: 'mcpl-add', ...input });
-                }}
+                onAdd={(input) => wire.send({ type: 'mcpl-add', ...input, corrId: 'mcpl-add' })}
                 onRemove={(id) => wire.send({ type: 'mcpl-remove', id })}
                 onSetEnv={(id, env) => wire.send({ type: 'mcpl-set-env', id, env })}
               />
