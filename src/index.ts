@@ -723,7 +723,7 @@ agents: [withToolIsolation(agentConfig, isolated)],
 
     // An agent-framework without the heartbeat ignores modules.heartbeat: the
     // agent then has no heartbeat or reminders at all, which is said here.
-    if (heartbeatOptions && !framework.getAllTools().some((tool) => tool.name.startsWith('heartbeat--'))) {
+    if (heartbeatOptions && ![...framework.getAllTools().map((tool) => tool.name), ...framework.listWithheldTools?.() ?? []].some((name) => name.startsWith('heartbeat--'))) {
       console.warn('[heartbeat] modules.heartbeat is on, but this agent-framework has no heartbeat (it came after 0.27.0), so the '
         + 'agent has no heartbeat or reminders. Update agent-framework, or turn modules.heartbeat off and run heartbeat-mcpl '
         + 'under mcpServers.heartbeat.');
