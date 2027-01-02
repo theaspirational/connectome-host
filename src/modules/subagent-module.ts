@@ -1101,6 +1101,8 @@ export class SubagentModule implements Module {
   private runOfAttempt = new Map<string, string>();
   /** By run: the ended attempt it was launched by, and the agent above it that its record names in that one's place (attemptEdges). Until its outcome is delivered. */
   private readonly passedOver = new Map<string, { attempt: string; above: string }>();
+  /** By launcher's run: the results deliverOutcome wrote for a running attempt of it with none held, for the attempts after that one. */
+  private readonly writtenForRun = new Map<string, ContentBlock[][]>();
   private callIdIndex = new Map<string, string>();
   private streamSubscribers = new Map<string, Set<SubagentStreamCallback>>();
   private lastInputTokens = new Map<string, number>();
@@ -1902,13 +1904,15 @@ export class SubagentModule implements Module {
 
   private forgetAttempts(name: string): void {
     for (const [agentName, run] of this.runOfAttempt) if (run === name) this.runOfAttempt.delete(agentName);
+    this.writtenForRun.delete(name);
   }
 
   /**
    * Put into a new attempt's window what is held as mail for its run's earlier
    * attempts, which have ended (#469). A copy: the mail stays held and can
    * still be adopted, since delivering it would release it, and an attempt that
-   * then failed would take it along. So each later attempt is given it too.
+   * then failed would take it along. So each later attempt is given it too,
+   * as it is what was written for an earlier one with none held (#902).
    * Called right before runEphemeralToCompletion, which registers the attempt
    * before its first await, so no result held before then is missed.
    *
@@ -1924,14 +1928,17 @@ export class SubagentModule implements Module {
     const messageTokens = agent.getContextManager().getRenderStats()?.total.tokens ?? Infinity;
     let room = Math.min(messageRoom - messageTokens, this.maxPromptTokens - promptTokens);
     const held = framework.listHeldMail().filter((m) => earlier.has(m.to));
-    for (const mail of held) {
+    const results = held
       // deliverOutcome's copy for a running attempt, held too where that attempt ended before it landed: the original is enough.
-      if (held.some((original) => mail.causedBy?.includes(original.id))) continue;
-      const content = [FOR_EARLIER_ATTEMPT, ...mail.content as ContentBlock[]];
+      .filter((mail) => !held.some((original) => mail.causedBy?.includes(original.id)))
+      .map((mail) => ({ content: mail.content as ContentBlock[], left: `what '${mail.from.agent}' sent an earlier attempt of '${run}' doesn't fit in the next one's first prompt; it stays held as mail for '${mail.to}'.` }));
+    for (const written of this.writtenForRun.get(run) ?? []) results.push({ content: written, left: `a result that an earlier attempt of '${run}' was given doesn't fit in the next one's first prompt.` });
+    for (const { content: result, left } of results) {
+      const content = [FOR_EARLIER_ATTEMPT, ...result];
       // At context-manager's densest rate, and whole where the message cap would cut it, so it's never priced under what it takes.
       const tokens = jsonTokenEstimator(JSON.stringify(content));
       if (tokens > room) {
-        console.error(`[subagent] what '${mail.from.agent}' sent an earlier attempt of '${run}' doesn't fit in the next one's first prompt; it stays held as mail for '${mail.to}'.`);
+        console.error(`[subagent] ${left}`);
         continue;
       }
       room -= tokens;
@@ -1939,11 +1946,11 @@ export class SubagentModule implements Module {
     }
   }
 
-  /** The attempt now running of the run that `attempt`, which has ended, was one of. None between two attempts. */
-  private runningAttemptAfter(fw: AgentFramework, attempt: string): string | undefined {
+  /** The attempt now running of the run that `attempt` is one of. None between two attempts. */
+  private runningAttemptOf(fw: AgentFramework, attempt: string): string | undefined {
     const run = this.runOfAttempt.get(attempt);
     const current = run === undefined ? undefined : this.liveSubagents.get(run)?.frameworkAgentName;
-    return current !== undefined && current !== attempt && fw.getAgent(current) ? current : undefined;
+    return current !== undefined && fw.getAgent(current) ? current : undefined;
   }
 
   private endQueued(name: string, err: SubagentTerminated, run?: RunProgress): SubagentResult {
@@ -2740,9 +2747,13 @@ export class SubagentModule implements Module {
     // but that one's run has an attempt running: it's written for that one
     // (#902), and goes to the primary if it ends unread (addForLauncher).
     // Where the run was adopted since, the record names the adopter instead.
-    const launching = fw && passed && passed.above === route?.to && this.runningAttemptAfter(fw, passed.attempt) !== undefined ? passed.attempt : undefined;
-    if (fw && record && launching === undefined) {
-      const content = [{ type: 'text' as const, text: `[Subagent '${name}' ${outcome}${forEnded ?? ''}]\n\n${body}` }];
+    const launching = fw && passed && passed.above === route?.to && this.runningAttemptOf(fw, passed.attempt) !== undefined ? passed.attempt : undefined;
+    const textFor = (forWhom = '') => [{ type: 'text' as const, text: `[Subagent '${name}' ${outcome}${forWhom}]\n\n${body}` }];
+    if (launching !== undefined) {
+      const run = this.shownName(launching);
+      this.writtenForRun.set(run, [...(this.writtenForRun.get(run) ?? []), textFor()]);
+    } else if (fw && record) {
+      const content = textFor(forEnded);
       try {
         if (route?.as === 'message' || toRecord) {
           const sent = route?.as === 'message'
@@ -2755,7 +2766,7 @@ export class SubagentModule implements Module {
           // stays for the one after it. The copy is that mail passed on, in
           // the ended attempt's name: adopting the sender then collects only
           // the original.
-          const running = this.runningAttemptAfter(fw, to);
+          const running = this.runningAttemptOf(fw, to);
           if (running !== undefined) fw.sendAgentMessage(to, running, [FOR_EARLIER_ATTEMPT, ...content], { wake: true, causedBy: [sent.mailId] });
           return;
         }
@@ -2891,10 +2902,8 @@ export class SubagentModule implements Module {
       if (primary === undefined || !record || record.ended) return null;
       parent = primary;
     }
-    const before = this.passedOver.get(name);
-    const attempt = before?.above === start ? before.attempt : start;
-    if (attempt !== parent) this.passedOver.set(name, { attempt, above: parent });
-    else this.passedOver.delete(name);
+    // Kept through a further retry under the same agent.
+    if (parent !== start) this.passedOver.set(name, { attempt: start, above: parent });
     const route = previous?.relationships.resultTo;
     if (route && route.to === parent) return { parent, resultTo: { ...route } };
     return { parent, resultTo: parent === launched && !previous ? firstRoute : { to: parent, as: 'message' } };

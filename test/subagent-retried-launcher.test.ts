@@ -324,6 +324,55 @@ describe("a result for a run whose launching attempt has ended", () => {
     } finally { await t.h.cleanup(); }
   }, 20_000);
 
+  test('is given to the next attempt too, when the running one had read it and then failed', async () => {
+    const t = await boot();
+    try {
+      await bothRetried(t);
+      const second = t.h.framework.getAgent(t.records('lead')[1]!.name)!.getContextManager();
+      t.h.gates.release('kid-2');
+      await until(() => JSON.stringify(second.getAllMessages()).includes('kid done'), "kid's result to reach lead's second attempt");
+      await t.fail('lead', 2, 'lead-2');
+      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
+      t.h.adapter.script('lead', { text: 'lead done' });
+      t.retry();
+      await t.leadReturns();
+      expect(t.records('lead')).toHaveLength(3);
+      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
+      expect(parentWas(t.h)).not.toContain('kid done');
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
+  test('goes to the launcher that failed for good and was resumed', async () => {
+    const t = await boot();
+    try {
+      t.h.adapter.script('kid', { wait: 'kid' }, { wait: 'kid-2' }, { text: 'kid done' });
+      expect((await t.launch('spawn', 'kid', t.first)).success).toBe(true);
+      await until(() => t.h.gates.entered.has('kid'), "kid's run");
+      const stream = t.h.adapter.stream;
+      t.h.adapter.stream = async (req, cb) => {
+        if (req.model === modelOf('lead')) throw new Error('invalid request');
+        return stream(req, cb);
+      };
+      t.h.gates.release('lead-1');
+      await until(() => t.h.rowWith('parent', "[Subagent 'lead' failed]") !== undefined, "lead's failure");
+      t.h.adapter.stream = stream;
+      await t.fail('kid', 1, 'kid');
+      t.retry();
+      await until(() => t.h.gates.entered.has('kid-2'), "kid's second attempt");
+      t.h.adapter.script('lead', { wait: 'lead-again' }, { text: 'lead done' });
+      expect((await t.call('resume', { name: 'lead' })).success).toBe(true);
+      await until(() => t.h.gates.entered.has('lead-again'), "lead's resumed run");
+      const resumed = t.h.framework.getAgent(t.first)!.getContextManager();
+      t.h.gates.release('kid-2');
+      await until(() => t.records('kid')[1]?.ended !== undefined, "kid's end");
+      await until(() => JSON.stringify(resumed.getAllMessages()).includes('kid done'), "kid's result to reach lead");
+      t.h.gates.release('lead-again');
+      await t.leadReturns();
+      expect(timesIn(t.h.adapter.wireOf('lead').at(-1), 'kid done')).toBe(1);
+      expect(parentWas(t.h)).not.toContain('kid done');
+    } finally { await t.h.cleanup(); }
+  }, 20_000);
+
   test('goes to the resident when the running attempt ends before it has read it', async () => {
     const t = await boot();
     try {
