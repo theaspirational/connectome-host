@@ -66,7 +66,7 @@ describe('where a Review starts', () => {
     const updated = await reopen(h, { contextBudgetTokens: undefined, limits: LIMITS });
     await updated.turn('After.');
     expect(updated.fw.getAgentRuntimeSettings(AGENT).effectiveContextBudgetTokens).toBe(87_500);
-    await until(() => updated.row('is over the hard limit that your person set') !== undefined, 'the agent was not told');
+    await until(() => updated.row('is over the hard limit that is set for your context') !== undefined, 'the agent was not told');
   }, 60_000);
 });
 

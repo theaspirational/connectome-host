@@ -580,7 +580,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   },
   // A Review that /newtopic started (new-topic.ts). {record}: newTopicRecord where the pass is asked for a Timeline record, or nothing.
   newTopic: {
-    text: 'The person you work for ended this topic with the command /newtopic: this Review closes it, and what comes next is about ' +
+    text: 'The person who wrote the command /newtopic ended this topic: this Review closes it, and what comes next is about ' +
       'something else. Your next window does not keep the last messages of this one.{record} Something still unfinished stays open: ' +
       'write what it waits for.',
     vars: ['record'],
@@ -1033,26 +1033,26 @@ const specs: Record<string, ReviewPromptSpec> = {
   handoffWake: {
     text: '[host] Automatic wake after your context window was renewed. Nobody wrote to you, and nothing new is asked. Read the timeline record at the start of this window. If it names an unfinished step that someone already asked for and you can do its next part yourself, continue it, and settle open details as "Keep going" says. Leave a step that you hold back, or that waits for an answer or a result. If nothing else is left, end this turn with no reply and no tool call. Do not redo what is done; if the outcome of an earlier action is unknown, check it first.',
   },
-  // What the agent is told of its own memory, for it to tell its person (memory-edits.ts). Stored once, with no turn of its own.
+  // What the agent is told of its own memory, for it to tell the people it works with (memory-edits.ts). Stored with no turn of its own.
   memoryEdits: {
     text: '[host] In the folder of your memory there are edits that nobody has committed: {files}. You do not have them: your memory is what is committed in Git.{held} ' +
-      'Your person may not know this, so tell them in your next reply, in one or two short sentences: which files, and that the edits have to be committed to come into use, or undone. ' +
-      'Then go on with the work, and do not wait for an answer. Commit or undo them yourself only if your person asks you to. This message needs no reply or turn of its own.',
+      'The people who look after you may not know this. In your next reply to them or, where you do not know who they are, to those you work with, say in one or two short sentences which files these are, and that the edits have to be committed to come into use, or undone. Where outsiders read along, leave the file names out. ' +
+      'Then go on with the work, and do not wait for an answer. Commit or undo them yourself only if the people who look after you ask for it. This message needs no reply or turn of its own.',
     vars: ['files', 'held'],
     required: ['files'],
   },
   memoryEditsCore: { text: ' As long as core/ has such an edit, no Memory Review can write anything: say that too.' },
   memoryDnaTaken: {
-    text: '[host] {change}. DNA is the fixed instructions that your owner writes, and it stands at the top of this window. ' +
-      'Tell your person in your next reply, in one short sentence, that it is in use: the commit, its author and the files. Then go on with the work. ' +
+    text: '[host] {change}. DNA is your fixed instructions, which the people who look after you write, and it stands at the top of this window. ' +
+      'In your next reply to them or, where you do not know who they are, to those you work with, say in one short sentence that it is in use: the commit, its author and the files. Where outsiders read along, leave these out. Then go on with the work. ' +
       'This message needs no reply or turn of its own.',
     vars: ['change'],
     required: ['change'],
   },
   memoryDnaUnusable: {
     text: '[host] The DNA that is committed in your memory cannot be used as it is: {faults}. You go on without that change. ' +
-      'Your person may not know this, so tell them in your next reply, in one or two short sentences: which file, what is wrong with it, and that it has to be corrected and committed to come into use, or undone. ' +
-      'Then go on with the work, and do not wait for an answer. Correct it yourself only if your person asks you to. This message needs no reply or turn of its own.',
+      'The people who look after you may not know this. In your next reply to them or, where you do not know who they are, to those you work with, say in one or two short sentences which file it is, what is wrong with it, and that it has to be corrected and committed to come into use, or undone. Where outsiders read along, leave the file name out. ' +
+      'Then go on with the work, and do not wait for an answer. Correct it yourself only if the people who look after you ask for it. This message needs no reply or turn of its own.',
     vars: ['faults'],
     required: ['faults'],
   },
@@ -1086,7 +1086,7 @@ const specs: Record<string, ReviewPromptSpec> = {
   // {history} of the notes above, only where the recipe gives the agent the history module's search; else nothing.
   historySearch: { text: ' You can find older messages with history--search.' },
   // The headings of the memory pack in the system text: the DNA, then the core files, each under "## core/<path>.md".
-  dnaPreamble: { text: '# DNA\nYour owner wrote this, and only your owner changes it.' },
+  dnaPreamble: { text: '# DNA\nThe people who look after you wrote this, and only they change it.' },
   // {tag}: the generation the pack carries (none by default).
   corePreamble: { text: CORE_PREAMBLE.timeline, summaries: CORE_PREAMBLE.summaries, vars: ['tag'] },
   // The pass writes the summary of its own earlier rounds: what it concluded, so that nothing is thought out twice.

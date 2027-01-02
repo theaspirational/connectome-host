@@ -65,5 +65,5 @@ export const budgetTooLargeNote = (own: number, recipe: number): string =>
   'You can set another one with agent_settings.';
 
 export const budgetOverHardNote = (own: number, hard: number): string =>
-  `Your context_budget_tokens of ${own} is over the hard limit that your person set for your context. So that limit, ${hard}, is in force. ` +
+  `Your context_budget_tokens of ${own} is over the hard limit that is set for your context. So that limit, ${hard}, is in force. ` +
   'You can set a lower one with agent_settings.';

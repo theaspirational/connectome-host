@@ -1,7 +1,7 @@
 /**
- * gitPublication: what the agent is told of its own memory, so that it can tell its person where they talk: an edit in the memory's
+ * gitPublication: what the agent is told of its own memory, so that it can tell the people it works with: an edit in the memory's
  * folder that nobody committed, which it can't see otherwise, DNA that came into use, and DNA that can't be used. Each is one stored
- * message with no turn of its own: it is read with the next one, and it has the agent tell its person. What still waits for the person
+ * message with no turn of its own: it is read with the next one, and it has the agent say so. What still waits for somebody
  * as another window begins is told again there. It names files and never holds what is in them.
  */
 import type { BundleStore } from './bundle-store.js';
@@ -14,7 +14,7 @@ export const MEMORY_NOTE_KIND = 'bundle-memory-note';
 export const INCOMING_EVENTS: ReadonlySet<string> = new Set(['external-message', 'api:message', 'mcpl:channel-incoming', 'mcpl:push-event']);
 /** The notice for the operator, which hangs on no model: pages of core/ or notes/ that nobody committed. That of DNA is DNA_UNCOMMITTED_KIND. */
 export const MEMORY_UNCOMMITTED_KIND = 'bundle-memory-uncommitted';
-/** What its person has to settle: told again in each window. */
+/** What somebody has to settle: told again in each window. */
 export const waits = (about: string): boolean => about.startsWith('edit:') || about.startsWith('dna-unusable:');
 const MAX_NAMED = 8;
 

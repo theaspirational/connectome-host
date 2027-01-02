@@ -250,7 +250,7 @@ export const OWN_SETTINGS = [
     example: 100_000,
     words: 'The size of your context, in tokens, from which a Memory Review starts beside your work, and a little earlier in a pause.' +
       ' A lower value keeps your context shorter and cheaper, and reviews more often. A higher one keeps more of it word for word.' +
-      ' It must be below the hard limit that your person set (`agent.contextHardLimit`). One so close to it that messages would have to wait for the Review counts as a lower one.' +
+      ' It must be below the hard limit that is set for your context (`agent.contextHardLimit`). One so close to it that messages would have to wait for the Review counts as a lower one.' +
       ' A fork or a subagent of yours that works long sums up its older messages from the same size.',
   },
   {

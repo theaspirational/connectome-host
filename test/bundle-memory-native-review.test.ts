@@ -19602,8 +19602,8 @@ describe.if(HAS_SHARED_ROUND)('v1 ordinary admission at 80%', () => {
     // 76_365 at context-manager's price, which counts no message framing (76_386 with it): the core pack carries the body of core/standing.md without its frontmatter (25 more with it); the pack's
     // "# DNA" and "# Core memory" headings are 11 more than its earlier one heading (76_375).
     // (76_316 before the port onto upstream main, whose own system and tool text adds 59.)
-    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (memory-tools.ts). 1_066 more: the Host's own text over the core (memory-words.ts).
-    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 77_355, capTokens: 70_000,
+    // 76_289: 76 less, the definition of okfy_write, which ordinary turns no longer see (memory-tools.ts). 1_212 more: the Host's own text over the core (memory-words.ts).
+    expect(h.strategy.getLastOrdinaryAdmission()).toEqual({ admitted: false, actualTokens: 77_501, capTokens: 70_000,
       configuredLimitTokens: LIMIT_70K });
   }, 60_000);
 

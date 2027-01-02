@@ -29,8 +29,8 @@ test('an edit that nobody committed is told with the message that comes next, on
   await settled(h, 1);
   expect(notes(h)[0]).toContain('nobody has committed: notes/draft.md.');
   expect(notes(h)[0]).not.toContain('core/');
-  expect(notes(h)[0]).toContain('tell them in your next reply');
-  expect(notes(h)[0]).toContain('have to be committed to come into use, or undone. Then go on with the work');
+  expect(notes(h)[0]).toContain('In your next reply to them or, where you do not know who they are, to those you work with, say');
+  expect(notes(h)[0]).toContain('have to be committed to come into use, or undone. Where outsiders read along, leave the file names out. Then go on with the work');
   expect(lines(h)).toEqual(['Edits in the memory that nobody has committed: notes/draft.md. The agent does not read them until they are committed']);
   expect(last(h)).toContain('nobody has committed: notes/draft.md.');
   expect(JSON.stringify(h.cm.getAllMessages())).not.toContain('SECRET WORDS');

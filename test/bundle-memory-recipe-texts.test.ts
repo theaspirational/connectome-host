@@ -47,7 +47,7 @@ describe('the requests of an agent and of its Reviews', () => {
       expect(other).toEqual(one);
       const all = one.join('\n');
       // What an agent reads, and the kinds of Review that the fixture's memory can have: its stand-in for OKFy has no list for step 2 of an Idle Review.
-      for (const words of ['Keep going: your person may be away', 'What must you know before you would think to search?',
+      for (const words of ['Keep going: the people you work with may be away', 'What must you know before you would think to search?',
         ...(summaries ? ['Use the time to keep your memory short'] : ['Three short parts:', 'your context window was renewed', 'Your latest timeline record', 'Gap Review source'])]) expect(all).toContain(words);
     }, 120_000);
   }
@@ -62,7 +62,7 @@ test('a text of a person\'s own takes the place of the Host\'s, and only that on
   expect(all).toContain('- Look for birthdays.');
   expect(all).not.toContain('# DNA');
   expect(all).not.toContain('What must you know before you would think to search?');
-  expect(all).toContain('Keep going: your person may be away');
+  expect(all).toContain('Keep going: the people you work with may be away');
 }, 120_000);
 
 test('scripts/recipe-texts.ts writes them in the order of the Host, and says where a recipe has others', () => {
@@ -82,5 +82,5 @@ test('scripts/recipe-texts.ts writes them in the order of the Host, and says whe
     expect(run('--check', file)).toEqual([1, `${file} has other texts than this Host: /extensions/bundle-memory/config/prompts/dnaPreamble\n`]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
   const plain = withHostTexts({ agent: { systemPrompt: 'x', strategy: { type: 'autobiographical' } }, subconscious: { reader: 'forks' } }) as any;
-  expect([plain.agent.systemPrompt.slice(0, 30), plain.subconscious.voice.slice(-31)]).toEqual(['You are a personal assistant. ', ' You write nothing in the chat.']);
+  expect([plain.agent.systemPrompt.slice(0, 30), plain.subconscious.voice.slice(-31)]).toEqual(['You are an assistant. Use the ', ' You write nothing in the chat.']);
 });

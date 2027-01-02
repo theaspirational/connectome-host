@@ -328,7 +328,7 @@ describe('an agent that must go on', () => {
       expect(answer.join(' ')).not.toMatch(/timeline|same window/iu);
       expect(h.strategy.getState().reviewedThroughSequence > before).toBe(!fails);
       const review = JSON.stringify(h.of('review')[0]!.messages);
-      expect(review).toContain('ended this topic with the command /newtopic');
+      expect(review).toContain('wrote the command /newtopic ended this topic');
       expect(review).toContain('The harbor next.');
       expect(review).not.toContain('Your timeline record is all');
       const next = said(await h.turn('And then?', false));

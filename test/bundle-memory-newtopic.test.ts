@@ -48,7 +48,7 @@ describe('/newtopic', () => {
       'The new window opens with the next message: with the Timeline record of the old topic, and without the last messages of the old topic.',
     ].join('\n'));
     const review = said(h.requests('review')[0]!);
-    expect(review).toContain('ended this topic with the command /newtopic');
+    expect(review).toContain('wrote the command /newtopic ended this topic');
     expect(review).toContain('Your timeline record is all that the next window shows');
     expect(review).not.toContain('With the command they wrote');
     await h.turn('FOUR: something else.');
