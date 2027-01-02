@@ -3051,6 +3051,12 @@ export function settingTakes(name: string): string | undefined {
   return result.success ? undefined : result.error.issues[0]?.message;
 }
 
+export function parseToolLifecycle(value: unknown, where: string): RecipeToolLifecycle {
+  const result = toolLifecycleSchema.safeParse(value, { error: words });
+  if (result.success) return result.data;
+  throw new Error(faultMessage(result.error.issues, value, { kind: 'literal' }, toolLifecycleSchema, (at) => (at === '' ? where : `${where}.${at}`), where));
+}
+
 /**
  * `value`, a server's settings from mcpl-servers.json, checked as a recipe's
  * own server is. A fault's message starts at `where` and prints no string

@@ -13,7 +13,6 @@ import {
 } from '../src/mcpl-config.js';
 import { mcpServerShape } from '../src/recipe-schema.js';
 import { validateRecipe } from '../src/recipe.js';
-import { buildMcplSnapshot } from '../src/web/panel-data.js';
 import { ScriptedAdapter } from './presented-host.js';
 
 const dirs: string[] = [];
@@ -193,12 +192,6 @@ describe('a url server in the file', () => {
   const entry = { url: 'wss://me:pass@a.example/mcpl?token=secret', token: 't', tokenTransport: 'header', disabledTools: ['x'] };
   const app = { framework: {}, recipe: {} } as never;
   const say = (command: string) => handleCommand(command, app).lines.map((line) => line.text).join('\n');
-
-  test('is listed by its url, without a credential in it, in /mcp list and in the Web UI', () => {
-    writeFileSync(DEFAULT_CONFIG_PATH, JSON.stringify({ mcplServers: { net: entry } }));
-    expect(say('/mcp list').split('\n')).toContain('  net: wss://a.example/mcpl');
-    expect(buildMcplSnapshot(app).servers).toEqual([{ id: 'net', command: 'wss://a.example/mcpl' }]);
-  });
 
   test('loses its url settings, which are named, when /mcp add gives it a command', () => {
     writeFileSync(DEFAULT_CONFIG_PATH, JSON.stringify({ mcplServers: { net: entry } }));

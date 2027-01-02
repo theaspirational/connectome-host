@@ -31,6 +31,7 @@
   defines itself takes, `tokenCommand` in the file, `command`, `args` and `env`
   in the recipe's entry, and keys the host doesn't know. `/mcp add` with a
   command over a `url` entry removes its url settings and names them.
-  **Unchanged:** servers that the recipe defines itself, the agent's own
-  overlay, and file entries that no recipe names, which no longer stop the start
-  when a setting in them is malformed.
+  File entries that no recipe names are no longer checked, so a malformed
+  setting in one no longer stops the start.
+  **Unchanged:** servers that the recipe defines itself, and the agent's own
+  overlay.

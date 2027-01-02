@@ -900,18 +900,6 @@ export function overlayWarnings(
   return lines;
 }
 
-/** What a file entry starts or dials, for display: its command, or its url
- *  without the user, password and query, which can hold a credential. */
-export function serverFileTarget(entry: ServerFileEntry): string {
-  if (entry.command !== undefined || entry.url === undefined) return entry.command ?? '';
-  try {
-    const url = new URL(entry.url);
-    return `${url.protocol}//${url.host}${url.pathname}`;
-  } catch {
-    return '(a url that can\'t be read)';
-  }
-}
-
 export function readMcplServersFile(configPath: string): Record<string, ServerFileEntry> {
   if (!existsSync(configPath)) return {};
   return (parseServersFile(configPath) as McplServersFile).mcplServers ?? {};

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { buildFrameworkAgentConfig } from '../src/framework-agent-config.js';
 import { buildFrameworkStrategy } from '../src/framework-strategy.js';
 import { loadMcplServers } from '../src/mcpl-config.js';
+import { parseToolLifecycle } from '../src/recipe-schema.js';
 import {
   loadRecipeDocument, loadSavedRecipe, readRecipeDocument, saveRecipe, unknownRecipeKeys, validateRecipe,
 } from '../src/recipe.js';
@@ -555,5 +556,10 @@ describe('connectome-servers file', () => {
       '- mcpl-servers.json: mcplServers.x.toolLifecycle.observe has unknown key "tool" (did you mean "tools"?); it takes tools, classes and conversations.',
       '- mcpl-servers.json: mcplServers.x.toolLifecycle.maxInputBytes must be a positive integer, got 0.',
     ].join('\n'));
+  });
+
+  test('parseToolLifecycle still checks a toolLifecycle alone, for code outside the host', () => {
+    expect(parseToolLifecycle({ observe: {} }, 'mine')).toEqual({ observe: {} });
+    expect(refusal(() => parseToolLifecycle({ maxInputBytes: 0 }, 'mine'))).toBe('mine.maxInputBytes must be a positive integer, got 0.');
   });
 });

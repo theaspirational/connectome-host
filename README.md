@@ -387,9 +387,10 @@ registry's whole value, lists included (`RECIPE_OVERRIDABLE_SERVER_FIELDS` in
 The registry's `token` and `access` aren't used where the recipe's entry gives
 a `token`, `access` or `tokenCommand` of its own, or a `url` other than the one
 in the registry's entry. Where only the recipe gives a `url`, they are used for
-it. One line at start names each setting that is ignored, in either file. A registry entry that a recipe names gets the checks a recipe's own
-server gets, so a malformed setting stops the start. `${NAME}` is filled in
-only in a recipe: the registry's values are used as written.
+it. One line at start names each setting that is ignored, in either file. A
+registry entry that a recipe names gets the checks a recipe's own server gets,
+so a malformed setting stops the start. `${NAME}` is filled in only in a
+recipe: the registry's values are used as written.
 An id-only entry the registry doesn't define is a startup error. Changes take
 effect on restart.
 
